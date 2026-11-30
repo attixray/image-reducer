@@ -1,0 +1,14 @@
+**/bin/
+**/obj/
+/build/
+/out/
+/artifacts/
+.vs/
+.nuget/
+.dotnet/
+.tools/
+.vscode/
+vcpkg_installed/
+*.user
+__pycache__/
+*.pyc

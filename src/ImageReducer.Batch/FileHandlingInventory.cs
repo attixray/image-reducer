@@ -1,0 +1,433 @@
+using System.Buffers.Binary;
+using System.Text;
+using System.Text.RegularExpressions;
+
+namespace ImageReducer.Batch.Files;
+
+public static partial class FileInventory
+{
+    private const int HeaderBytes = 16 * 1024;
+    private const int CompanionBytes = 256 * 1024;
+    private static readonly HashSet<string> OtherImageExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".png", ".apng", ".heic", ".heif", ".hif", ".avif", ".tif", ".tiff", ".bmp", ".gif", ".psd", ".psb", ".ico", ".svg",
+        ".cr2", ".cr3", ".crw", ".arw", ".srf", ".sr2", ".nef", ".nrw", ".raf", ".dng", ".orf", ".rw2", ".rwl", ".pef", ".dcr",
+        ".kdc", ".erf", ".mrw", ".raw", ".srw", ".x3f", ".3fr", ".fff", ".iiq", ".mos", ".mef", ".gpr", ".j2k", ".jp2", ".jpe", ".jfif"
+    };
+
+    /// <summary>A single folder maps its children to the output root. Independent folders in a mixed selection receive their own top-level leaf names.</summary>
+    /// <remarks>Request full source verification before a plan that may remove large files. Read-only copy plans use bounded fingerprints.</remarks>
+    public static Task<InventorySnapshot> ScanAsync(IReadOnlyList<string> sources, string? outputRoot, bool recursive,
+        IProgress<int>? progress, CancellationToken ct, IProgress<string>? folderProgress = null, bool fullSourceVerification = false) => Task.Run(async () =>
+    {
+        var scan = new Scan(sources, outputRoot, recursive, progress, folderProgress, fullSourceVerification);
+        return await scan.RunAsync(ct).ConfigureAwait(false);
+    }, ct);
+
+    private sealed class Scan(IReadOnlyList<string> sources, string? outputRoot, bool recursive, IProgress<int>? progress,
+        IProgress<string>? folderProgress, bool fullSourceVerification)
+    {
+        private readonly string? output = string.IsNullOrWhiteSpace(outputRoot) ? null : FilePaths.Normalize(outputRoot);
+        private readonly List<InventoryIssue> issues = [];
+        private readonly List<DirectorySnapshot> directories = [];
+        private readonly List<Entry> entries = [];
+        private readonly Dictionary<string, StringComparer> comparers = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, string> directoryKeys = new(StringComparer.Ordinal);
+        private readonly HashSet<string> entryKeys = new(StringComparer.Ordinal);
+        private readonly HashSet<FileIdentity> directoryIds = [];
+        private int discovered;
+
+        internal async Task<InventorySnapshot> RunAsync(CancellationToken ct)
+        {
+            var selectedFiles = new List<string>();
+            var selectedFolders = new List<string>();
+            var selectedPaths = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var source in sources)
+            {
+                ct.ThrowIfCancellationRequested();
+                try
+                {
+                    var path = FilePaths.Normalize(source);
+                    var attr = FilePaths.Attributes(path);
+                    if (attr is null || attr.Value.HasFlag(FileAttributes.ReparsePoint) || attr.Value.HasFlag(FileAttributes.Device))
+                        throw new IOException("The selected path is missing or is a reparse point or device.");
+                    if (Excluded(path)) throw new IOException("The selected path overlaps the output folder and was skipped.");
+                    var folder = attr.Value.HasFlag(FileAttributes.Directory);
+                    using var guard = folder ? FilePaths.GuardDirectory(path) : FilePaths.GuardParent(path);
+                    var list = folder ? selectedFolders : selectedFiles;
+                    if (selectedPaths.Add(Key(path))) list.Add(path);
+                }
+                catch (Exception ex) when (FilePaths.Recoverable(ex)) { issues.Add(new InventoryIssue(source, ex.Message)); }
+            }
+
+            // Start with outer folders so explicitly selected descendants reuse the same relative mapping.
+            selectedFolders.Sort((a, b) => a.Length.CompareTo(b.Length));
+            var rootsByFolder = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var folder in selectedFolders) rootsByFolder.Add(Key(folder), FindSelectedRoot(folder, rootsByFolder) ?? folder);
+            var independentFolders = selectedFolders.Where(x => rootsByFolder[Key(x)] == x).ToArray();
+            if (independentFolders.Length > 1 && output is not null)
+            {
+                foreach (var candidates in independentFolders.GroupBy(Path.GetFileName, ComparerFor(output)).Where(x => x.Count() > 1))
+                    issues.Add(new InventoryIssue(output, $"Selected folders share the output folder name «{candidates.Key}»: {string.Join(", ", candidates)}"));
+            }
+            var selectedDirectoryEntries = new Dictionary<string, string[]>(StringComparer.Ordinal);
+            foreach (var folder in selectedFolders)
+            {
+                ct.ThrowIfCancellationRequested();
+                var root = rootsByFolder[Key(folder)];
+                await WalkAsync(folder, root, independentFolders.Length > 1, rootsByFolder, selectedDirectoryEntries, ct).ConfigureAwait(false);
+            }
+
+            foreach (var path in selectedFiles)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (entryKeys.Contains(Key(path))) continue;
+                var parent = Path.GetDirectoryName(path)!;
+                folderProgress?.Report(parent);
+                var root = FindSelectedRoot(path, rootsByFolder);
+                var relative = root is null ? Path.GetFileName(path) : Relative(root, path, independentFolders.Length > 1);
+                await AddEntryAsync(path, relative, true, ct).ConfigureAwait(false);
+                var parentKey = Key(parent);
+                if (selectedDirectoryEntries.ContainsKey(parentKey)) continue;
+                try
+                {
+                    using var guard = FilePaths.GuardDirectory(parent);
+                    directories.Add(FilePaths.ReadDirectory(parent, Path.GetDirectoryName(relative) ?? ".", true));
+                    selectedDirectoryEntries.Add(parentKey, Directory.EnumerateFileSystemEntries(parent).ToArray());
+                }
+                catch (Exception ex) when (FilePaths.Recoverable(ex)) { issues.Add(new InventoryIssue(parent, ex.Message)); }
+            }
+
+            foreach (var group in entries.GroupBy(x => Key(Path.GetDirectoryName(x.Item.FilePath)!), StringComparer.Ordinal).ToArray())
+            {
+                ct.ThrowIfCancellationRequested();
+                var staged = group.ToList();
+                if (!selectedDirectoryEntries.TryGetValue(group.Key, out var siblings)) continue;
+                var comparer = ComparerFor(Path.GetDirectoryName(staged[0].Item.FilePath)!);
+                var selectedNames = staged.Select(x => Path.GetFileName(x.Item.FilePath)).ToHashSet(comparer);
+                var associationKeys = staged.SelectMany(x => AssociationKeys(Path.GetFileName(x.Item.FilePath))).ToHashSet(comparer);
+                var relativeParent = Path.GetDirectoryName(staged[0].Item.RelativePath) ?? "";
+                foreach (var sibling in siblings)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var name = Path.GetFileName(sibling);
+                    if (selectedNames.Contains(name) || !AssociationKeys(name).Any(associationKeys.Contains) || Excluded(sibling)) continue;
+                    var candidate = await InspectAsync(sibling, Path.Combine(relativeParent, name), false, ct).ConfigureAwait(false);
+                    if (candidate is not null) staged.Add(candidate);
+                }
+                await AssociateAsync(staged, comparer, ct).ConfigureAwait(false);
+                entries.AddRange(staged.Where(x => !x.Item.IsSelected && x.Item.GroupId is not null));
+            }
+
+            ct.ThrowIfCancellationRequested();
+            return new InventorySnapshot(selectedFolders.Concat(selectedFiles).ToArray(), output, entries.Select(x => x.Item).ToArray(),
+                directories.ToArray(), issues.ToArray());
+        }
+
+        private async Task WalkAsync(string start, string root, bool includeRoot, IReadOnlyDictionary<string, string> rootsByFolder,
+            IDictionary<string, string[]> folderEntries, CancellationToken ct)
+        {
+            var pending = new Stack<string>();
+            pending.Push(start);
+            while (pending.TryPop(out var path))
+            {
+                ct.ThrowIfCancellationRequested();
+                var folderKey = Key(path);
+                if (folderEntries.ContainsKey(folderKey) || Excluded(path)) continue;
+                folderProgress?.Report(path);
+                try
+                {
+                    using var guard = FilePaths.GuardDirectory(path);
+                    var directory = FilePaths.ReadDirectory(path, Relative(root, path, includeRoot), rootsByFolder.ContainsKey(folderKey));
+                    if (directory.Identity is { } identity && !directoryIds.Add(identity)) continue;
+                    directories.Add(directory);
+                    var siblings = new List<string>();
+                    foreach (var child in Directory.EnumerateFileSystemEntries(path))
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        if (Excluded(child)) continue;
+                        var attributes = FilePaths.Attributes(child);
+                        if (attributes is null) continue;
+                        if (attributes.Value.HasFlag(FileAttributes.ReparsePoint) || attributes.Value.HasFlag(FileAttributes.Device))
+                        {
+                            issues.Add(new InventoryIssue(child, "Skipped a reparse point or device."));
+                            siblings.Add(child);
+                            continue;
+                        }
+                        if (attributes.Value.HasFlag(FileAttributes.Directory))
+                        {
+                            if (recursive) pending.Push(child);
+                            continue;
+                        }
+                        siblings.Add(child);
+                        await AddEntryAsync(child, Relative(root, child, includeRoot), true, ct, parentGuarded: true).ConfigureAwait(false);
+                    }
+                    folderEntries[folderKey] = siblings.ToArray();
+                }
+                catch (Exception ex) when (FilePaths.Recoverable(ex)) { issues.Add(new InventoryIssue(path, ex.Message)); }
+            }
+        }
+
+        private async Task AddEntryAsync(string path, string relative, bool selected, CancellationToken ct, bool parentGuarded = false)
+        {
+            if (!entryKeys.Add(Key(path))) return;
+            var entry = await InspectAsync(path, relative, selected, ct, parentGuarded).ConfigureAwait(false);
+            if (entry is null) return;
+            entries.Add(entry);
+            progress?.Report(++discovered);
+        }
+
+        private async Task<Entry?> InspectAsync(string path, string relative, bool selected, CancellationToken ct, bool parentGuarded = false)
+        {
+            var extension = Path.GetExtension(path);
+            var isCompanion = IsCompanionExtension(extension);
+            try
+            {
+                var attr = FilePaths.Attributes(path);
+                if (attr is null || attr.Value.HasFlag(FileAttributes.Directory)) return null;
+                using var guard = parentGuarded ? null : FilePaths.GuardParent(path);
+                await using var file = FilePaths.OpenRead(path);
+                var stamp = await FileSnapshot.CaptureAsync(file, path, fullSourceVerification, ct, streams: fullSourceVerification).ConfigureAwait(false);
+                var header = new byte[(int)Math.Min(stamp.Bytes, HeaderBytes)];
+                await file.ReadExactlyAsync(header, ct).ConfigureAwait(false);
+                var signature = Classify(header);
+                var kind = isCompanion ? ImageKind.Companion : signature;
+                string? reason = null;
+                if (!isCompanion && signature == ImageKind.OtherFile && (IsSupportedExtension(extension) || OtherImageExtensions.Contains(extension)))
+                {
+                    kind = ImageKind.Uncertain;
+                    reason = "The extension indicates an image, but its signature could not be verified.";
+                }
+                if (kind == ImageKind.Uncertain && reason is null) reason = "The header may identify an image. The file is protected.";
+                return new Entry(new InventoryItem(relative, path, kind, stamp, reason,
+                    CompanionStatus: isCompanion ? CompanionStatus.Unmatched : CompanionStatus.None, IsSelected: selected));
+            }
+            catch (Exception ex) when (FilePaths.Recoverable(ex))
+            {
+                return new Entry(new InventoryItem(relative, path, isCompanion ? ImageKind.Companion : ImageKind.Uncertain, null,
+                    $"Could not read the file safely: {ex.Message}", CompanionStatus: isCompanion ? CompanionStatus.Unmatched : CompanionStatus.None, IsSelected: selected));
+            }
+        }
+
+        private async Task AssociateAsync(List<Entry> staged, StringComparer comparer, CancellationToken ct)
+        {
+            var byName = staged.Where(IsImage).ToLookup(x => Path.GetFileName(x.Item.FilePath), comparer);
+            var byStem = staged.Where(IsImage).ToLookup(x => Path.GetFileNameWithoutExtension(x.Item.FilePath), comparer);
+            var membersByGroup = new Dictionary<string, HashSet<Entry>>(StringComparer.Ordinal);
+            foreach (var sidecar in staged.Where(x => x.Item.Kind == ImageKind.Companion))
+            {
+                ct.ThrowIfCancellationRequested();
+                var basename = Path.GetFileNameWithoutExtension(sidecar.Item.FilePath);
+                var byFullName = byName[basename].ToArray();
+                var possible = byFullName.Length > 0 ? byFullName : byStem[basename].ToArray();
+                if (possible.Length == 0)
+                {
+                    sidecar.Item = sidecar.Item with { Reason = sidecar.Item.Reason ?? "Unmatched companion file; retained at source." };
+                    continue;
+                }
+                if (!sidecar.Item.IsSelected && possible.All(x => !x.Item.IsSelected)) continue;
+                var group = possible[0].Item.GroupId ?? possible[0].Item.FilePath;
+                var status = possible.Length == 1 && possible[0].Item.Snapshot is not null && sidecar.Item.Snapshot is not null
+                    ? CompanionStatus.Confirmed : CompanionStatus.Ambiguous;
+                if (status == CompanionStatus.Confirmed && IsMovie(sidecar.Item.FilePath))
+                {
+                    var stillId = await ReadIdentifierAsync(possible[0].Item, ct).ConfigureAwait(false);
+                    var movieId = await ReadIdentifierAsync(sidecar.Item, ct).ConfigureAwait(false);
+                    if (stillId is null || movieId is null || stillId != movieId) status = CompanionStatus.Ambiguous;
+                }
+                var groupIds = possible.Select(x => x.Item.GroupId).OfType<string>().Distinct(StringComparer.Ordinal).ToArray();
+                var groupMembers = new HashSet<Entry>(possible) { sidecar };
+                foreach (var groupId in groupIds)
+                    if (membersByGroup.Remove(groupId, out var existing)) groupMembers.UnionWith(existing);
+                if (groupMembers.Any(x => x.Item.CompanionStatus == CompanionStatus.Ambiguous)) status = CompanionStatus.Ambiguous;
+                var reason = status == CompanionStatus.Ambiguous ? "Companion association could not be verified. The group is protected." : "Associated companion must stay with its image.";
+                foreach (var entry in groupMembers)
+                    entry.Item = entry.Item with { GroupId = group, CompanionStatus = status, Reason = entry.Item.Snapshot is null ? entry.Item.Reason : reason };
+                membersByGroup.Add(group, groupMembers);
+            }
+        }
+
+        private bool Excluded(string path) => output is not null && (FilePaths.SamePath(path, output) || FilePaths.IsUnder(path, output));
+
+        private StringComparer ComparerFor(string path)
+        {
+            if (!comparers.TryGetValue(path, out var comparer)) comparers[path] = comparer = FilePaths.GetNameComparer(path);
+            return comparer;
+        }
+
+        private string Key(string path)
+        {
+            var parent = Path.GetDirectoryName(path);
+            if (parent is null) return OperatingSystem.IsWindows() ? path.ToUpperInvariant() : path;
+            if (!directoryKeys.TryGetValue(parent, out var key)) directoryKeys[parent] = key = Key(parent);
+            var name = Path.GetFileName(path);
+            if (ComparerFor(parent) == StringComparer.OrdinalIgnoreCase) name = name.ToUpperInvariant();
+            return key + "\0" + name;
+        }
+
+        private string? FindSelectedRoot(string path, IReadOnlyDictionary<string, string> rootsByFolder)
+        {
+            for (var parent = Path.GetDirectoryName(path); parent is not null; parent = Path.GetDirectoryName(parent))
+                if (rootsByFolder.TryGetValue(Key(parent), out var root)) return root;
+            return null;
+        }
+
+        private static string Relative(string root, string path, bool includeRoot)
+        {
+            var relative = Path.GetRelativePath(root, path);
+            var name = Path.GetFileName(root);
+            if (!includeRoot) return relative;
+            if (name.Length == 0) name = Path.GetPathRoot(root)!.TrimEnd('\\', '/').Replace(':', '_').Replace('\\', '_');
+            return relative == "." ? name : Path.Combine(name, relative);
+        }
+    }
+
+    private sealed class Entry(InventoryItem item) { internal InventoryItem Item { get; set; } = item; }
+
+    private static bool IsImage(Entry entry) => entry.Item.Kind is ImageKind.Jpeg or ImageKind.WebP or ImageKind.Jxl or ImageKind.OtherImage
+        || (entry.Item.Kind == ImageKind.Uncertain && (OtherImageExtensions.Contains(Path.GetExtension(entry.Item.FilePath)) || IsSupportedExtension(Path.GetExtension(entry.Item.FilePath))));
+
+    private static string[] AssociationKeys(string name)
+    {
+        var stem = Path.GetFileNameWithoutExtension(name);
+        return IsCompanionExtension(Path.GetExtension(name)) ? [stem, Path.GetFileNameWithoutExtension(stem)] : [name, stem];
+    }
+
+    private static bool IsSupportedExtension(string extension) => extension.ToLowerInvariant() is ".jpg" or ".jpeg" or ".webp" or ".jxl";
+    private static bool IsCompanionExtension(string extension) => extension.ToLowerInvariant() is ".xmp" or ".aae" or ".mov";
+    private static bool IsMovie(string path) => Path.GetExtension(path).Equals(".mov", StringComparison.OrdinalIgnoreCase);
+
+    internal static IEnumerable<string> FindPossibleCompanions(InventoryItem item)
+    {
+        if (item.Kind is not (ImageKind.Jpeg or ImageKind.WebP or ImageKind.Jxl or ImageKind.OtherImage)) yield break;
+        var path = item.FilePath;
+        var parent = Path.GetDirectoryName(path)!;
+        var name = Path.GetFileName(path);
+        var stem = Path.GetFileNameWithoutExtension(path);
+        var comparer = FilePaths.GetNameComparer(parent);
+        if (comparer == StringComparer.OrdinalIgnoreCase)
+        {
+            foreach (var extension in new[] { ".xmp", ".aae", ".mov" })
+            {
+                var byName = Path.Combine(parent, name + extension);
+                var byStem = Path.Combine(parent, stem + extension);
+                if (FilePaths.Attributes(byName) is { } full && !full.HasFlag(FileAttributes.Directory)) yield return byName;
+                if (!comparer.Equals(byName, byStem) && FilePaths.Attributes(byStem) is { } basic &&
+                    !basic.HasFlag(FileAttributes.Directory) && StemMatches())
+                    yield return byStem;
+            }
+        }
+        else
+        {
+            foreach (var candidate in Directory.EnumerateFiles(parent))
+            {
+                if (!IsCompanionExtension(Path.GetExtension(candidate))) continue;
+                var key = Path.GetFileNameWithoutExtension(candidate);
+                if (comparer.Equals(key, name) || comparer.Equals(key, stem) && StemMatches()) yield return candidate;
+            }
+        }
+
+        bool StemMatches()
+        {
+            var competingFullName = Path.Combine(parent, stem);
+            return FilePaths.Attributes(competingFullName) is not { } existing || existing.HasFlag(FileAttributes.Directory) ||
+                !IsPotentialPrimary(competingFullName);
+        }
+    }
+
+    internal static IEnumerable<string> PossibleCompetingPrimaries(InventoryItem companion, IEnumerable<InventoryItem> members)
+    {
+        var path = companion.FilePath;
+        var parent = Path.GetDirectoryName(path)!;
+        var key = Path.GetFileNameWithoutExtension(path);
+        var comparer = FilePaths.GetNameComparer(parent);
+        // An approved exact full-name match takes priority over every same-stem image.
+        if (members.Any(item => (item.Kind is ImageKind.Jpeg or ImageKind.WebP or ImageKind.Jxl or ImageKind.OtherImage) &&
+            comparer.Equals(Path.GetFileName(item.FilePath), key))) yield break;
+        var options = new EnumerationOptions { MatchType = MatchType.Win32, AttributesToSkip = 0, IgnoreInaccessible = false };
+        foreach (var candidate in Directory.EnumerateFiles(parent, key + ".*", options))
+        {
+            var extension = Path.GetExtension(candidate);
+            if (IsCompanionExtension(extension) || (!comparer.Equals(Path.GetFileName(candidate), key) &&
+                !comparer.Equals(Path.GetFileNameWithoutExtension(candidate), key)) ||
+                members.Any(item => FilePaths.SamePath(item.FilePath, candidate))) continue;
+            if (IsPotentialPrimary(candidate)) yield return candidate;
+        }
+    }
+
+    private static bool IsPotentialPrimary(string path)
+    {
+        var extension = Path.GetExtension(path);
+        if (IsSupportedExtension(extension) || OtherImageExtensions.Contains(extension)) return true;
+        using var file = FilePaths.OpenRead(path);
+        var buffer = new byte[(int)Math.Min(HeaderBytes, file.Length)];
+        file.ReadExactly(buffer);
+        return Classify(buffer) is ImageKind.Jpeg or ImageKind.WebP or ImageKind.Jxl or ImageKind.OtherImage;
+    }
+
+    private static ImageKind Classify(ReadOnlySpan<byte> header)
+    {
+        if (header.StartsWith(new byte[] { 0xFF, 0xD8, 0xFF })) return ImageKind.Jpeg;
+        if (header.StartsWith(new byte[] { 0xFF, 0x0A }) || header.StartsWith("\0\0\0\x0C"u8) && header.Length >= 12
+            && header.Slice(4, 4).SequenceEqual("JXL "u8) && header.Slice(8, 4).SequenceEqual(new byte[] { 0x0D, 0x0A, 0x87, 0x0A })) return ImageKind.Jxl;
+        if (header.StartsWith("RIFF"u8) && header.Length >= 12 && header.Slice(8, 4).SequenceEqual("WEBP"u8)) return ImageKind.WebP;
+        if (header.StartsWith(new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A }) || header.StartsWith("GIF87a"u8)
+            || header.StartsWith("GIF89a"u8) || header.StartsWith("II*\0"u8) || header.StartsWith("MM\0*"u8)
+            || header.StartsWith("II+\0"u8) || header.StartsWith("MM\0+"u8) || header.StartsWith("FUJIFILMCCD-RAW"u8)
+            || header.StartsWith("IIRO"u8) || header.StartsWith("IIRS"u8) || header.StartsWith("IIU\0"u8) || header.StartsWith("FOVb"u8)
+            || header.StartsWith("8BPS"u8) || header.StartsWith("\0\0\x01\0"u8) || header.StartsWith("\0\0\0\x0CjP  "u8)
+            || (header.Length >= 14 && header.StartsWith("BM"u8) && header[6..10].SequenceEqual("\0\0\0\0"u8))) return ImageKind.OtherImage;
+        if (header.Length >= 8 && header.Slice(4, 4).SequenceEqual("ftyp"u8))
+        {
+            var boxLength = Math.Min(BinaryPrimitives.ReadUInt32BigEndian(header), (uint)header.Length);
+            for (var offset = 8; offset + 4 <= boxLength; offset += 4)
+            {
+                if (offset == 12) continue; // This word is the minor version, between the major and compatible brands.
+                var brand = Encoding.ASCII.GetString(header.Slice(offset, 4));
+                if (brand is "avif" or "avis" or "heic" or "heix" or "hevc" or "hevx" or "heim" or "heis" or "hevm" or "hevs"
+                    or "mif1" or "msf1" or "MiHB" or "crx " or "cr3 " or "jxl ") return ImageKind.OtherImage;
+            }
+            return ImageKind.Uncertain;
+        }
+        if (header.StartsWith(new byte[] { 0xFF, 0xD8 }) || header.StartsWith(new byte[] { 0x89, 0x50, 0x4E, 0x47 })
+            || header.StartsWith("GIF8"u8) || header.StartsWith("FUJIFILM"u8) || header.StartsWith("RIFF"u8) && header.Length < 12)
+            return ImageKind.Uncertain;
+        if (header[..Math.Min(header.Length, 4096)].IndexOf("<svg"u8) >= 0) return ImageKind.OtherImage;
+        return ImageKind.OtherFile;
+    }
+
+    private static async Task<Guid?> ReadIdentifierAsync(InventoryItem item, CancellationToken ct)
+    {
+        try
+        {
+            using var guard = FilePaths.GuardParent(item.FilePath);
+            await using var file = FilePaths.OpenRead(item.FilePath);
+            var snapshot = await FileSnapshot.CaptureAsync(file, item.FilePath, item.Snapshot?.Sha256 is not null, ct).ConfigureAwait(false);
+            if (item.Snapshot is null || !item.Snapshot.Matches(snapshot)) return null;
+            var buffer = new byte[(int)Math.Min(CompanionBytes, file.Length)];
+            await file.ReadExactlyAsync(buffer, ct).ConfigureAwait(false);
+            var id = FindIdentifier(buffer);
+            if (id is not null || file.Length <= buffer.Length) return id;
+            file.Position = file.Length - buffer.Length;
+            await file.ReadExactlyAsync(buffer, ct).ConfigureAwait(false);
+            return FindIdentifier(buffer);
+        }
+        catch (Exception ex) when (FilePaths.Recoverable(ex)) { return null; }
+    }
+
+    private static Guid? FindIdentifier(byte[] bytes)
+    {
+        var content = Encoding.ASCII.GetString(bytes);
+        foreach (var name in new[] { "com.apple.quicktime.content.identifier", "apple-fi:AssetIdentifier", "apple-fi:ContentIdentifier" })
+        {
+            var offset = content.IndexOf(name, StringComparison.OrdinalIgnoreCase);
+            if (offset < 0) continue;
+            var match = GuidPattern().Match(content.Substring(offset + name.Length, Math.Min(1024, content.Length - offset - name.Length)));
+            if (match.Success && Guid.TryParse(match.Value, out var guid)) return guid;
+        }
+        return null;
+    }
+
+    [GeneratedRegex("[A-Fa-f0-9]{8}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{12}", RegexOptions.CultureInvariant)]
+    private static partial Regex GuidPattern();
+}

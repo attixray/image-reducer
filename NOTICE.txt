@@ -1,0 +1,12 @@
+Image Reducer
+
+This Source Code Form is subject to the terms of the Mozilla Public
+License, v. 2.0. If a copy of the MPL was not distributed with this
+file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+The accompanying LICENSE contains the license for Image Reducer.
+The Image Reducer source code is available at:
+https://github.com/attixray/image-reducer
+
+Third-party notices are at docs/ThirdParty.md in the source repository
+and licenses/ThirdParty.md in the Windows distribution.

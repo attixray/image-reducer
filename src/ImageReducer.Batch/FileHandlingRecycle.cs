@@ -1,0 +1,217 @@
+using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
+using System.Security;
+using System.Text;
+using Microsoft.Win32;
+
+namespace ImageReducer.Batch.Files;
+
+internal sealed record RecycleResult(bool Confirmed, string? Reason = null);
+internal sealed record DestinationRecycler(Func<string, string?> UnavailableReason, Func<string, FileSnapshot, Task<RecycleResult>> SendAsync)
+{
+    internal static readonly DestinationRecycler WindowsShell = new(WindowsRecycle.UnavailableReason, WindowsRecycle.SendAsync);
+}
+
+internal static class WindowsRecycle
+{
+    internal static string? UnavailableReason(string path)
+    {
+        if (!OperatingSystem.IsWindows() || path.StartsWith(@"\\", StringComparison.Ordinal) ||
+            Path.GetPathRoot(path) is not { Length: > 0 } root || new DriveInfo(root).DriveType != DriveType.Fixed)
+            return "Recycling requires a supported local Windows volume.";
+        return RecyclingDisabled(root) ? "The Recycle Bin is disabled for this drive in Windows." : null;
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static bool RecyclingDisabled(string root)
+    {
+        // The Shell still has the final say. Use the user's drive preference to explain disabled choices up front.
+        const string bitBucket = @"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket";
+        const string volumePrefix = @"\\?\Volume";
+        try
+        {
+            using var preferences = Registry.CurrentUser.OpenSubKey(bitBucket);
+            var volumeName = new StringBuilder(64);
+            if (GetVolumeNameForVolumeMountPointW(root, volumeName, (uint)volumeName.Capacity))
+            {
+                var name = volumeName.ToString();
+                if (name.StartsWith(volumePrefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    using var drive = preferences?.OpenSubKey(@"Volume\" + name[volumePrefix.Length..].TrimEnd('\\'));
+                    if (drive?.GetValue("NukeOnDelete") is int disabled) return disabled != 0;
+                }
+            }
+            return preferences?.GetValue("NukeOnDelete") is int allDisabled && allDisabled != 0;
+        }
+        catch (Exception ex) when (ex is SecurityException or UnauthorizedAccessException or IOException) { return false; }
+    }
+
+    internal static Task<RecycleResult> SendAsync(string path, FileSnapshot approved)
+    {
+        if (!OperatingSystem.IsWindows() || path.StartsWith(@"\\", StringComparison.Ordinal))
+            return Task.FromResult(new RecycleResult(false, "Recycling requires a supported local Windows volume."));
+        var result = new TaskCompletionSource<RecycleResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var thread = new Thread(() =>
+        {
+            try { result.TrySetResult(OperatingSystem.IsWindows() ? Send(path, approved) : new RecycleResult(false, "Windows Shell recycling is unavailable.")); }
+            catch (Exception ex) when (FilePaths.Recoverable(ex) || ex is COMException) { result.TrySetResult(new RecycleResult(false, ex.Message)); }
+            catch (Exception ex) { result.TrySetException(ex); }
+        }) { IsBackground = true, Name = "Image Reducer Recycle Bin" };
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        return result.Task;
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static RecycleResult Send(string path, FileSnapshot approved)
+    {
+        if (UnavailableReason(path) is { } reason) return new RecycleResult(false, reason);
+        var root = Path.GetPathRoot(path)!;
+        var info = new RecycleBinInfo { Size = Marshal.SizeOf<RecycleBinInfo>() };
+        var query = SHQueryRecycleBinW(root, ref info);
+        if (query != 0) return ShellFailure("Querying the Recycle Bin", query);
+        var iid = typeof(IShellItem).GUID;
+        var parsed = SHCreateItemFromParsingName(path, IntPtr.Zero, ref iid, out var item);
+        if (parsed != 0 || item is null) return ShellFailure("Resolving the file in the Windows Shell", parsed);
+        IFileOperation? operation = null;
+        try
+        {
+            var type = Type.GetTypeFromCLSID(new Guid("3AD05575-8857-4850-9277-11B85BDB8E09"), throwOnError: true)!;
+            operation = (IFileOperation)Activator.CreateInstance(type)!;
+            const uint quiet = 0x0004, noErrorUi = 0x0400, earlyFailure = 0x00100000, recycle = 0x00080000, noConfirmation = 0x0010, allowUndo = 0x0040;
+            var flags = operation.SetOperationFlags(quiet | noErrorUi | earlyFailure | recycle | noConfirmation | allowUndo);
+            if (flags != 0) return ShellFailure("Requesting Shell recycling", flags);
+            var sink = new DeleteSink(path, approved);
+            var queued = operation.DeleteItem(item, sink);
+            if (queued != 0) return ShellFailure("Queueing the Shell recycle operation", queued);
+            var performed = operation.PerformOperations();
+            if (sink.Failure is not null) return new RecycleResult(false, sink.Failure);
+            if (performed != 0) return ShellFailure("Performing the Shell recycle operation", performed);
+            var abortCheck = operation.GetAnyOperationsAborted(out var aborted);
+            if (abortCheck != 0) return ShellFailure("Checking Shell recycle completion", abortCheck);
+            if (aborted || !sink.Confirmed) return new RecycleResult(false, "The Windows Shell did not return a Recycle Bin item.");
+            return new RecycleResult(true);
+        }
+        finally
+        {
+            if (operation is not null) Marshal.ReleaseComObject(operation);
+            Marshal.ReleaseComObject(item);
+        }
+    }
+
+    private static RecycleResult ShellFailure(string operation, int status) => new(false, $"{operation} returned 0x{status:X8}.");
+
+    [ComVisible(true)]
+    [ClassInterface(ClassInterfaceType.None)]
+    private sealed class DeleteSink(string path, FileSnapshot approved) : IProgressSink
+    {
+        private const int Abort = unchecked((int)0x80004004);
+        private bool validated;
+        internal bool Confirmed { get; private set; }
+        internal string? Failure { get; private set; }
+
+        public int PreDeleteItem(uint flags, IntPtr item)
+        {
+            const uint recycleIfPossible = 0x80;
+            if ((flags & recycleIfPossible) == 0 || item == IntPtr.Zero || validated)
+            {
+                Failure = $"The Windows Shell did not identify the operation as recycling (0x{flags:X8}).";
+                return Abort;
+            }
+            try
+            {
+                using var file = FilePaths.OpenRead(path, shareDelete: true);
+                var actual = FileSnapshot.CaptureAsync(file, path, true, CancellationToken.None, streams: approved.NamedStreams is not null)
+                    .GetAwaiter().GetResult();
+                validated = approved.Matches(actual) && approved.StreamsMatch(actual);
+                if (!validated) Failure = "The file changed before the Windows Shell could recycle it.";
+                return validated ? 0 : Abort;
+            }
+            catch (Exception ex) when (FilePaths.Recoverable(ex)) { Failure = ex.Message; return Abort; }
+        }
+
+        public int PostDeleteItem(uint flags, IntPtr item, int result, IntPtr newItem)
+        {
+            Confirmed = validated && result >= 0 && item != IntPtr.Zero && newItem != IntPtr.Zero;
+            if (!Confirmed) Failure ??= $"The Windows Shell returned 0x{result:X8} without confirming a Recycle Bin item.";
+            return Confirmed ? 0 : Abort;
+        }
+
+        public int StartOperations() => 0;
+        public int FinishOperations(int result) => 0;
+        public int PreRenameItem(uint flags, IntPtr item, IntPtr name) => Abort;
+        public int PostRenameItem(uint flags, IntPtr item, IntPtr name, int result, IntPtr newItem) => Abort;
+        public int PreMoveItem(uint flags, IntPtr item, IntPtr folder, IntPtr name) => Abort;
+        public int PostMoveItem(uint flags, IntPtr item, IntPtr folder, IntPtr name, int result, IntPtr newItem) => Abort;
+        public int PreCopyItem(uint flags, IntPtr item, IntPtr folder, IntPtr name) => Abort;
+        public int PostCopyItem(uint flags, IntPtr item, IntPtr folder, IntPtr name, int result, IntPtr newItem) => Abort;
+        public int PreNewItem(uint flags, IntPtr folder, IntPtr name) => Abort;
+        public int PostNewItem(uint flags, IntPtr folder, IntPtr name, IntPtr template, uint attributes, int result, IntPtr newItem) => Abort;
+        public int UpdateProgress(uint total, uint done) => 0;
+        public int ResetTimer() => 0;
+        public int PauseTimer() => 0;
+        public int ResumeTimer() => 0;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RecycleBinInfo { internal int Size; internal long Bytes, Items; }
+
+    [ComImport, Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IShellItem { }
+
+    [ComImport, Guid("947AAB5F-0A5C-4C13-B4D6-4BF7836FC9F8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IFileOperation
+    {
+        [PreserveSig] int Advise(IntPtr sink, out uint cookie);
+        [PreserveSig] int Unadvise(uint cookie);
+        [PreserveSig] int SetOperationFlags(uint flags);
+        [PreserveSig] int SetProgressMessage(IntPtr message);
+        [PreserveSig] int SetProgressDialog(IntPtr dialog);
+        [PreserveSig] int SetProperties(IntPtr properties);
+        [PreserveSig] int SetOwnerWindow(IntPtr owner);
+        [PreserveSig] int ApplyPropertiesToItem(IntPtr item);
+        [PreserveSig] int ApplyPropertiesToItems(IntPtr items);
+        [PreserveSig] int RenameItem(IntPtr item, IntPtr name, IntPtr sink);
+        [PreserveSig] int RenameItems(IntPtr items, IntPtr name);
+        [PreserveSig] int MoveItem(IntPtr item, IntPtr folder, IntPtr name, IntPtr sink);
+        [PreserveSig] int MoveItems(IntPtr items, IntPtr folder);
+        [PreserveSig] int CopyItem(IntPtr item, IntPtr folder, IntPtr name, IntPtr sink);
+        [PreserveSig] int CopyItems(IntPtr items, IntPtr folder);
+        [PreserveSig] int DeleteItem(IShellItem item, IProgressSink sink);
+        [PreserveSig] int DeleteItems(IntPtr items);
+        [PreserveSig] int NewItem(IntPtr folder, uint attributes, IntPtr name, IntPtr template, IntPtr sink);
+        [PreserveSig] int PerformOperations();
+        [PreserveSig] int GetAnyOperationsAborted([MarshalAs(UnmanagedType.Bool)] out bool aborted);
+    }
+
+    [ComImport, Guid("04B0F1A7-9490-44BC-96E1-4296A31252E2"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IProgressSink
+    {
+        [PreserveSig] int StartOperations();
+        [PreserveSig] int FinishOperations(int result);
+        [PreserveSig] int PreRenameItem(uint flags, IntPtr item, IntPtr name);
+        [PreserveSig] int PostRenameItem(uint flags, IntPtr item, IntPtr name, int result, IntPtr newItem);
+        [PreserveSig] int PreMoveItem(uint flags, IntPtr item, IntPtr folder, IntPtr name);
+        [PreserveSig] int PostMoveItem(uint flags, IntPtr item, IntPtr folder, IntPtr name, int result, IntPtr newItem);
+        [PreserveSig] int PreCopyItem(uint flags, IntPtr item, IntPtr folder, IntPtr name);
+        [PreserveSig] int PostCopyItem(uint flags, IntPtr item, IntPtr folder, IntPtr name, int result, IntPtr newItem);
+        [PreserveSig] int PreDeleteItem(uint flags, IntPtr item);
+        [PreserveSig] int PostDeleteItem(uint flags, IntPtr item, int result, IntPtr newItem);
+        [PreserveSig] int PreNewItem(uint flags, IntPtr folder, IntPtr name);
+        [PreserveSig] int PostNewItem(uint flags, IntPtr folder, IntPtr name, IntPtr template, uint attributes, int result, IntPtr newItem);
+        [PreserveSig] int UpdateProgress(uint total, uint done);
+        [PreserveSig] int ResetTimer();
+        [PreserveSig] int PauseTimer();
+        [PreserveSig] int ResumeTimer();
+    }
+
+    [DllImport("shell32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
+    private static extern int SHQueryRecycleBinW(string root, ref RecycleBinInfo info);
+
+    [DllImport("kernel32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetVolumeNameForVolumeMountPointW(string path, StringBuilder name, uint capacity);
+
+    [DllImport("shell32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
+    private static extern int SHCreateItemFromParsingName(string path, IntPtr bindContext, ref Guid id, [MarshalAs(UnmanagedType.Interface)] out IShellItem? item);
+}

@@ -1,0 +1,52 @@
+namespace ImageReducer.Batch.Files;
+
+public enum ImageKind { Jpeg, WebP, Jxl, OtherImage, OtherFile, Companion, Uncertain }
+public enum CompanionStatus { None, Confirmed, Ambiguous, Unmatched }
+public enum PublicationMode { CopyOriginal, MoveOriginal, EncodedCopy, EncodedMove, InPlace, RecycleOnly }
+public enum SourceDisposition { Keep, Recycle, DeletePermanently }
+public enum PublicationStatus { Published, PublishedSourceRetained, Recycled, Skipped, Failed, RecoveryRequired }
+public enum DestinationCollisionChoice { SkipThis, SkipAll, OverwriteThis, OverwriteAll, AbortConversion }
+
+public sealed record FileTimes(DateTime CreationUtc, DateTime ModifiedUtc, DateTime AccessUtc);
+public sealed record FileIdentity(ulong Volume, ulong High, ulong Low);
+public sealed record NamedDataStream(string Name, long Bytes, string Sha256);
+public sealed partial record FileSnapshot(long Bytes, FileTimes Times, FileIdentity? Identity, long? ChangeTime, string? Sha256, string? SampleSha256 = null)
+{
+    public NamedDataStream[]? NamedStreams { get; init; }
+}
+public sealed record DirectorySnapshot(string Path, string RelativePath, FileTimes Times, FileIdentity? Identity, bool IsSelectedRoot);
+public sealed record InventoryIssue(string Path, string Reason);
+
+public sealed record InventoryItem(
+    string RelativePath, string FilePath, ImageKind Kind, FileSnapshot? Snapshot, string? Reason = null,
+    string? GroupId = null, CompanionStatus CompanionStatus = CompanionStatus.None, bool IsSelected = true);
+
+public sealed record InventorySnapshot(
+    IReadOnlyList<string> Sources, string? OutputRoot, IReadOnlyList<InventoryItem> Items,
+    IReadOnlyList<DirectorySnapshot> Directories, IReadOnlyList<InventoryIssue> Issues);
+
+public sealed record DestinationRequest(string FilePath, string RelativePath, bool IsUnchanged);
+public sealed record DestinationReservation(string FilePath, string? RelativePath, string? Reason);
+public sealed record DestinationCollision(string SourcePath, FileSnapshot Source, string DestinationPath,
+    FileSnapshot? Existing, long OutputBytes, string? OverwriteUnavailable)
+{
+    public bool CanOverwrite => Existing is not null && OverwriteUnavailable is null;
+    public bool OutputSizePending { get; internal init; }
+}
+
+public sealed record PublicationRequest(
+    InventoryItem Item, string? CandidatePath, PublicationMode Mode, string DestinationRelativePath,
+    SourceDisposition Disposition = SourceDisposition.Keep, FileSnapshot? CandidateSnapshot = null,
+    bool AllowExplicitCompanionOmission = false, FileSnapshot? VerifiedSource = null)
+{
+    internal FileSnapshot? ApprovedExistingDestination { get; init; }
+}
+
+public sealed record PublicationResult(
+    InventoryItem Item, PublicationStatus Status, string? DestinationPath, string Reason,
+    long OutputBytes = 0, long RecycledBytes = 0, string? RecoveryPath = null)
+{
+    public long DestinationRecycledBytes { get; init; }
+}
+
+public sealed record FinalizeResult(int RemovedDirectories, IReadOnlyList<InventoryIssue> Issues);

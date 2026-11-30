@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/ImageReducer.Batch/ImageReducer.Batch.csproj" />
+    <Project Path="src/ImageReducer.App/ImageReducer.App.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/DecisionTests/DecisionTests.csproj" />
+    <Project Path="tests/FileSafety/FileSafety.csproj" />
+  </Folder>
+</Solution>

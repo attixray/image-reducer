@@ -1,0 +1,47 @@
+cmake_minimum_required(VERSION 3.24)
+project(ImageReducerWorker VERSION 1.0.0 LANGUAGES CXX)
+
+find_package(JPEG REQUIRED)
+find_package(libjpeg-turbo CONFIG REQUIRED)
+find_package(WebP CONFIG REQUIRED)
+find_package(PNG REQUIRED)
+find_package(lcms2 CONFIG REQUIRED)
+find_package(nlohmann_json CONFIG REQUIRED)
+find_package(hwy CONFIG REQUIRED)
+find_package(unofficial-brotli CONFIG REQUIRED)
+find_package(Threads REQUIRED)
+find_path(JXL_INCLUDE_DIR NAMES jxl/encode.h REQUIRED)
+find_library(JXL_LIB NAMES jxl REQUIRED)
+find_library(JXL_CMS_LIB NAMES jxl_cms REQUIRED)
+find_library(JXL_THREADS_LIB NAMES jxl_threads REQUIRED)
+find_path(ZIMG_INCLUDE_DIR NAMES zimg.h REQUIRED)
+find_library(ZIMG_LIB NAMES zimg REQUIRED)
+
+add_executable(ImageReducer.Worker
+    worker/main.cpp worker/codecs.cpp worker/metadata.cpp worker/resize.cpp worker/resize_zimg.cpp)
+target_compile_features(ImageReducer.Worker PRIVATE cxx_std_20)
+target_compile_definitions(ImageReducer.Worker PRIVATE IMAGE_REDUCER_VERSION="${PROJECT_VERSION}")
+target_include_directories(ImageReducer.Worker PRIVATE "${JXL_INCLUDE_DIR}" "${ZIMG_INCLUDE_DIR}")
+target_link_libraries(ImageReducer.Worker PRIVATE
+    JPEG::JPEG $<IF:$<TARGET_EXISTS:libjpeg-turbo::turbojpeg>,libjpeg-turbo::turbojpeg,libjpeg-turbo::turbojpeg-static>
+    WebP::libwebpmux WebP::webpdemux WebP::webp PNG::PNG
+    nlohmann_json::nlohmann_json "${JXL_LIB}" "${JXL_CMS_LIB}" "${JXL_THREADS_LIB}" "${ZIMG_LIB}" hwy::hwy
+    unofficial::brotli::brotlienc unofficial::brotli::brotlidec lcms2::lcms2 Threads::Threads)
+if(MSVC)
+    target_compile_options(ImageReducer.Worker PRIVATE /W4 /utf-8 /EHsc)
+    target_compile_definitions(ImageReducer.Worker PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
+    if(VCPKG_TARGET_TRIPLET STREQUAL "x64-windows-imagereducer" OR VCPKG_TARGET_TRIPLET STREQUAL "x64-windows-static")
+        set_property(TARGET ImageReducer.Worker PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    endif()
+    target_link_options(ImageReducer.Worker PRIVATE "/MANIFESTINPUT:${CMAKE_CURRENT_SOURCE_DIR}/worker/worker.manifest")
+else()
+    target_compile_options(ImageReducer.Worker PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+install(TARGETS ImageReducer.Worker RUNTIME DESTINATION .)
+
+if("exiv2-prototype" IN_LIST VCPKG_MANIFEST_FEATURES)
+    find_package(exiv2 CONFIG REQUIRED)
+    target_sources(ImageReducer.Worker PRIVATE worker/exiv_audit.cpp)
+    target_compile_definitions(ImageReducer.Worker PRIVATE IMAGE_REDUCER_EXIV2_AUDIT)
+    target_link_libraries(ImageReducer.Worker PRIVATE Exiv2::exiv2lib)
+endif()

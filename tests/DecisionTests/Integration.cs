@@ -1,0 +1,391 @@
+using System.Buffers.Binary;
+using System.Security.Cryptography;
+using ImageReducer.Batch;
+using ImageReducer.Batch.Files;
+
+internal static class Integration
+{
+    private static readonly byte[] Jpeg = Convert.FromBase64String("/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAYEBAUEBAYFBQUGBgYHCQ4JCQgICRINDQoOFRIWFhUSFBQXGiEcFxgfGRQUHScdHyIjJSUlFhwpLCgkKyEkJST/2wBDAQYGBgkICREJCREkGBQYJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCT/wAARCAAwAEADASIAAhEBAxEB/8QAFwABAQEBAAAAAAAAAAAAAAAABAUGCP/EACcQAAAEBAUFAQEAAAAAAAAAAAECAwQAESExEhMiI5EkYbHB4VKh/8QAGQEBAQADAQAAAAAAAAAAAAAABAYBBQgH/8QAKhEAAAMECAcBAAAAAAAAAAAAAgQRAAESIQMTMUFRYXGBYnOiscHR8ML/2gAMAwEAAhEDEQA/AOdm7O2lrx8hZGMziOQU3cp5BxMIc3Z20tePkLIxmcRyCm7lPIOJhHoNbFRBcizwXHhH23xAWNztaeVlIwbSxaWIOIPcKBvl4dxVOf7LfxDyspGDaWLSxBxB7hQN8vDuKpz/AGW/iD0xmBw5pZle7lp0+H78qaVPvbTyoYygGampWxy09wojKZB20Ddi0HmkPKhjKAZqalbHLT3CiMpkHbQN2LQeaQSlMxvFNZa3aj86XNQFjVn3pp6TCRR6cQpcFJj5hTdnbS64+Q9JhpHpxClwUmPmFN2dtLrj5BK2AQZJsn4B2e1AWN5tlG7O2lrx8hZGMzjsFN3KeQcTCHN2dtLXj5CyMZnHYKbuU8g4mEZrYqILkWeC48I+2+PPhY3O1p5WUjBtLFpYg4g9woG+Xh3FU5/st/EPKykYNpYtLEHEHuFA3y8O4qnP9lv4g9MZgcO6zK93LTp8PoCppU+9tPKhjKAZqalZyOWnuFEZTIIZaBuxaDzSHlQxlAM1NSs5HLT3CiMpkEMtA3YtB5pBaU1G8U1lrdqPzpc1AWNIn3pgJMZFHpxClwUmIf2Et2dtLrj5FBJjpHpxClwUmPmEt2dtLrj5BK2EQZJsn4B2e1AWN5tlG7O2lrx8hZGMziOQU3cp5BxMIc3Z20tePkLIxmcRyCm7lPIOJhGa2KiC5FnguPCPtvjz2WNztaeVlI4bSxaWIOIPcKBvl4dxVOf7LfxDyspGDaWLSxBxB7hQN8vDuKpz/Zb+IPTGIHDusyvdy06fD6AqaVPvbTyoYygGampWxy09wojKZB20Ddi0HmkPKhjKAZqalbHLT3CiMpkEMtA3YtB5pBKU1G8U1lrdqPzpc1AWNIn3pgJMNI9OIUuCkxD+wluztpdcfIoJMJEHpxClwUmPmEt2dtLrj5BK2AQZJsn4B2e1AWN5t//Z");
+    public static async Task RunAsync(int? maxCpuCores, bool exerciseRecycleBin)
+    {
+        using var fixture = new TemporaryDirectory();
+        var sources = Path.Combine(fixture.Path, "源 képek");
+        Directory.CreateDirectory(sources);
+        var file = Path.Combine(sources, "tó.jpeg");
+        await File.WriteAllBytesAsync(file, Jpeg);
+        var digest = SHA256.HashData(Jpeg);
+        var engine = new BatchEngine(Path.Combine(fixture.Path, "journal"));
+        var copy = new BatchSettings { Mode = "copy", Sources = [file], OutputFolder = Path.Combine(fixture.Path, "output"),
+            PreventSleep = false, MaxCpuCores = maxCpuCores };
+        var archive = Presets.All.Single(x => x.Name == "Lossless JXL Archive") with { ForceFormat = true, JxlEffort = 3 };
+        var plan = await engine.ScanAsync(copy, archive, null, default);
+        var row = plan.Rows.Single();
+        Check(row.Action == "Process" && row.Width == 64 && row.Height == 48, "Unicode input inspection: " + row.Reason);
+        Check(!Directory.Exists(copy.OutputFolder), "Scan wrote to output.");
+        try { await engine.RunAsync(plan, false, null, default); throw new Exception("Missing approval check."); }
+        catch (InvalidOperationException) { }
+        long sampleBytes;
+        string preview;
+        byte[] fullPreviewDigest;
+        using (var sample = await engine.SampleAsync(plan, [file], null, default))
+        {
+            var it = sample.Items.Single();
+            Check(File.Exists(it.SourcePreview) && File.Exists(it.OutputPreview), "Two sample PNGs: " + it.Decision);
+            Check(it.SourceImage == new SampleImageInfo("jpeg", 64, 48) && it.OutputImage == new SampleImageInfo("jxl", 64, 48),
+                "Sample facts should describe the encoded file, including its actual format.");
+            preview = it.OutputPreview!;
+            fullPreviewDigest = SHA256.HashData(File.ReadAllBytes(preview));
+            sampleBytes = it.OutputBytes;
+            Check(it.AlternativeBytes is null && it.AlternativePreview is null, "Quick Sample duplicated the full-size winner.");
+            Check(!Directory.Exists(copy.OutputFolder), "Sample wrote to destination.");
+        }
+        Check(!File.Exists(preview), "Sample did not remove its private preview.");
+        var converted = await engine.RunAsync(plan, true, null, default);
+        var output = converted.Rows.Single();
+        Check(output.Outcome == "Published" && output.Destination?.EndsWith(".jxl") == true, "JXL publication: " + output.Reason);
+        Check(new FileInfo(output.Destination!).Length == sampleBytes, "Sample and run disagree on bytes.");
+        var copiedSourceDigest = SHA256.HashData(await File.ReadAllBytesAsync(file));
+        Check(digest.SequenceEqual(copiedSourceDigest), "Original changed during copy.");
+        try { await engine.RunAsync(plan, true, null, default); throw new Exception("Reused an approval."); }
+        catch (InvalidOperationException) { }
+        var restore = copy with { Sources = [output.Destination!], OutputFolder = Path.Combine(fixture.Path, "restored") };
+        var jpegPlan = await engine.ScanAsync(restore, archive with { OutputFormat = "jpeg" }, null, default);
+        var restored = (await engine.RunAsync(jpegPlan, true, null, default)).Rows.Single();
+        Check(restored.Outcome == "Published" && File.ReadAllBytes(restored.Destination!).SequenceEqual(Jpeg), "Byte-exact JPEG round trip: " + restored.Reason);
+        var optional = archive with { Resolution = "resize", WidthLimit = 32, HeightLimit = 32, JxlQuality = 80, OriginalSavings = 0, FullSavings = null };
+        var optionalSettings = copy with { OutputFolder = Path.Combine(fixture.Path, "optional") };
+        var optionalPlan = await engine.ScanAsync(optionalSettings, optional, null, default);
+        string alternativePreview;
+        using (var sample = await engine.SampleAsync(optionalPlan, [file], null, default))
+        {
+            var it = sample.Items.Single();
+            Check(File.Exists(it.OutputPreview) && PreviewSize(it.OutputPreview!) == (32, 24), "Optional resize did not win: " + it.Decision);
+            Check(it.AlternativeBytes == sampleBytes && File.Exists(it.AlternativePreview), "Full-size alternative bytes or preview missing: " + it.Decision);
+            Check(it.OutputImage == new SampleImageInfo("jxl", 32, 24) && it.AlternativeImage == new SampleImageInfo("jxl", 64, 48),
+                "Sample facts must follow the selected and unresized candidates.");
+            alternativePreview = it.AlternativePreview!;
+            Check(fullPreviewDigest.SequenceEqual(SHA256.HashData(File.ReadAllBytes(alternativePreview))), "Alternative preview differs from the full-size output.");
+            Check(!Directory.Exists(optionalSettings.OutputFolder), "Sample with alternative wrote to destination.");
+        }
+        Check(!File.Exists(alternativePreview), "The private alternative preview remained after disposal.");
+        foreach (var (profile, expected) in new[]
+        {
+            (archive with { AllowLossyFullJxl = true, JxlQuality = 90 }, true),
+            (archive with { AllowLossyFullJxl = true, JxlQuality = 100 }, false),
+            (archive with { AllowLossyFullJxl = true, JxlQuality = 90, OutputFormat = "original" }, false),
+            (optional with { AllowLossyFullJxl = true, JxlQuality = 100 }, false)
+        })
+        {
+            var riskPlan = await engine.ScanAsync(optionalSettings, profile, null, default);
+            Check(riskPlan.Risks.Any(risk => risk.StartsWith("Pixel encoding may be lossy.", StringComparison.Ordinal)) == expected &&
+                riskPlan.RiskGroups.Any(group => group.Title == "Possible lossy encoding") == expected,
+                "Review summary and file filters must agree about lossy encoding.");
+        }
+        var fullWinner = await engine.ScanAsync(optionalSettings, optional with { OriginalSavings = 100 }, null, default);
+        using (var sample = await engine.SampleAsync(fullWinner, [file], null, default))
+        {
+            var it = sample.Items.Single();
+            Check(it.OutputBytes == sampleBytes && File.Exists(it.OutputPreview) && PreviewSize(it.OutputPreview!) == (64, 48),
+                "Full-size output did not win against an insufficient resize: " + it.Decision);
+            Check(it.AlternativeBytes is null && it.AlternativePreview is null, "Quick Sample offered the rejected resized file as unresized.");
+        }
+        var resize = archive with { Resolution = "resize", WidthLimit = 32, HeightLimit = 32, RequireLimits = true, OutputFormat = "jpeg", JpegQuality = 85 };
+        var resizedPlan = await engine.ScanAsync(copy with { OutputFolder = Path.Combine(fixture.Path, "smaller") }, resize, null, default);
+        using (var sample = await engine.SampleAsync(resizedPlan, [file], null, default))
+        {
+            var it = sample.Items.Single();
+            Check(it.AlternativeBytes is null && it.AlternativePreview is null, "Quick Sample offered a full-size file despite mandatory limits.");
+        }
+        var small = (await engine.RunAsync(resizedPlan, true, null, default)).Rows.Single();
+        Check(small.Outcome == "Published", "Resized JPEG: " + small.Reason);
+        var checkPlan = await engine.ScanAsync(copy with { Sources = [small.Destination!], OutputFolder = Path.Combine(fixture.Path, "unused") }, archive, null, default);
+        Check(checkPlan.Rows.Single().Width == 32 && checkPlan.Rows.Single().Height == 24, "Expected 32 × 24 JPEG.");
+        var move = copy with { Mode = "move", PermanentDelete = true, OutputFolder = Path.Combine(fixture.Path, "stale") };
+        var stale = await engine.ScanAsync(move, archive, null, default);
+        await File.AppendAllTextAsync(file, "changed after approval");
+        var refused = (await engine.RunAsync(stale, true, null, default)).Rows.Single();
+        Check(refused.Outcome is "Failed" or "Skipped" && File.Exists(file) && refused.Destination == null, "Changed original was published or removed.");
+        var reportPath = Path.Combine(fixture.Path, "results.csv");
+        converted.ExportCsv(reportPath);
+        Check(File.ReadAllText(reportPath).Contains("Published"), "CSV missing outcome.");
+        var mixed = Directory.CreateDirectory(Path.Combine(fixture.Path, "mixed"));
+        for (var n = 0; n < 6; n++) File.WriteAllBytes(Path.Combine(mixed.FullName, $"photo-{n}.jpg"), Jpeg);
+        File.Copy(small.Destination!, Path.Combine(mixed.FullName, "smaller.jpg"));
+        var note = Path.Combine(mixed.FullName, "notes.txt");
+        File.WriteAllText(note, new string('!', 500));
+        File.WriteAllBytes(Path.Combine(mixed.FullName, "damaged.jpg"), [0xff, 0xd8, 0xff]);
+        var mixedOutput = Path.Combine(fixture.Path, "batch");
+        var mixedSettings = copy with { Sources = [mixed.FullName], OutputFolder = mixedOutput, Background = true };
+        var mixedProfile = archive with { TransferOtherFiles = true };
+        var multiple = await engine.ScanAsync(mixedSettings, mixedProfile, null, default);
+        var samplePaths = new[] { Path.Combine(mixed.FullName, "photo-0.jpg"), Path.Combine(mixed.FullName, "photo-1.jpg") };
+        var readyPreviews = new List<string>();
+        var progress = new ProgressRecorder(update =>
+        {
+            if (update.OriginalPreview is not { } path) return;
+            using var previewFile = File.OpenRead(path);
+            Span<byte> signature = stackalloc byte[8];
+            previewFile.ReadExactly(signature);
+            Check(signature.SequenceEqual(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 }), "Original preview was reported before its PNG was readable.");
+            readyPreviews.Add(path);
+        });
+        using (var sample = await engine.SampleAsync(multiple, samplePaths, progress, default))
+        {
+            Check(sample.Items.Count == 2 && sample.Items.All(item => File.Exists(item.SourcePreview) && File.Exists(item.OutputPreview)),
+                "Two-photo Quick Sample did not produce all previews.");
+            Check(readyPreviews.SequenceEqual(sample.Items.Select(item => item.SourcePreview)), "Live previews did not match the final source previews.");
+            string[] stages = ["Sampling", "Reading and decoding the original", "Rendering the original preview",
+                "Original preview ready", "Processing output candidates", "Rendering an output preview"];
+            var expected = sample.Items.SelectMany((item, done) => stages.Select(stage => new BatchProgress(stage, done, 2, item.Path)
+                { OriginalPreview = stage == "Original preview ready" ? item.SourcePreview : null }))
+                .Append(new("Sampling", 2, 2, ""));
+            Check(progress.Updates.SequenceEqual(expected), "Quick Sample phases or completed counts were unexpected: " +
+                string.Join(", ", progress.Updates));
+        }
+        var pause = new BatchRunControl();
+        var paused = new TaskCompletionSource<BatchProgress>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pauseRequested = false;
+        var runningProgress = new ProgressRecorder(update =>
+        {
+            if (!pauseRequested && update.Sizes is { OutputBytes: > 0 })
+            {
+                pauseRequested = true;
+                pause.Pause();
+            }
+            if (update.Stage == "Paused") paused.TrySetResult(update);
+        });
+        var running = engine.RunAsync(multiple, true, runningProgress, default, pause);
+        try
+        {
+            var atPause = await paused.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            Check(!running.IsCompleted && atPause.Done < atPause.Total && atPause.Sizes is { ProcessedInputBytes: > 0, OutputBytes: > 0 },
+                "Pausing must keep the work already completed and leave a pending batch.");
+            Check(Directory.EnumerateFiles(mixedOutput).Count() == 1, "A second file started publishing while paused.");
+        }
+        finally { pause.Resume(); }
+        var mixedReport = await running;
+        Check(mixedReport.Rows.Count == 9 && mixedReport.Rows.Count(r => r.Outcome == "Published") == 8 &&
+            Directory.GetFiles(mixedOutput, "*.jxl").Length == 7, "Mixed-source batch failed: " + string.Join(" | ", mixedReport.Rows.Select(r => r.Reason)));
+        Check(mixedReport.Volumes.Single().NetNow == -mixedReport.Rows.Sum(r => r.OutputBytes), "Copy accounting changed the original volume usage.");
+        var publishedRows = mixedReport.Rows.Where(r => r.Outcome == "Published").ToArray();
+        var average = publishedRows.Where(r => r.Path != note).Average(r => (double)r.OutputBytes / r.SourceBytes);
+        var sizes = runningProgress.Updates.Last().Sizes!;
+        Check(multiple.TotalInputBytes == publishedRows.Sum(r => r.SourceBytes) && sizes.ProcessedInputBytes == multiple.TotalInputBytes &&
+            sizes.OutputBytes == publishedRows.Sum(r => r.OutputBytes) &&
+            sizes.AverageRelativeOutputSize is { } relative && Math.Abs(relative - average) < 1e-10,
+            "The final live totals or the per-image mean do not match the published files.");
+
+        var abortFolder = Path.Combine(fixture.Path, "abort");
+        var abortPlan = await engine.ScanAsync(mixedSettings with { OutputFolder = abortFolder }, mixedProfile, null, default);
+        pause.Pause();
+        using var abort = new CancellationTokenSource();
+        var pausedBeforeStart = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var abortProgress = new ProgressRecorder(update => { if (update.Stage == "Paused") pausedBeforeStart.TrySetResult(); });
+        var aborting = engine.RunAsync(abortPlan, true, abortProgress, abort.Token, pause);
+        try { await pausedBeforeStart.Task.WaitAsync(TimeSpan.FromSeconds(15)); }
+        finally { abort.Cancel(); }
+        var aborted = await aborting.WaitAsync(TimeSpan.FromSeconds(15));
+        Check(aborted.Canceled && !Directory.Exists(abortFolder) && abortProgress.Updates.Last() is { Done: 0, Sizes.OutputBytes: 0 },
+            "Aborting while paused should stop the batch without publishing any pending files.");
+
+        var keepPlan = await engine.ScanAsync(copy with { Sources = [samplePaths[0]], Mode = "inplace" },
+            archive with { ForceFormat = false, OutputFormat = "original" }, null, default);
+        var keepProgress = new ProgressRecorder();
+        var kept = (await engine.RunAsync(keepPlan, true, keepProgress, default)).Rows.Single();
+        Check(kept.Outcome == "Kept" && keepProgress.Updates.Last().Sizes == new BatchSizeStatistics(kept.SourceBytes, kept.SourceBytes, 1),
+            "An unchanged in-place image should count as a full-size output.");
+        var bin = Directory.CreateDirectory(Path.Combine(fixture.Path, "simulated-recycle-bin")).FullName;
+        var simulatedRecycle = new DestinationRecycler(_ => null, async (path, previous) =>
+        {
+            var current = await FileSnapshot.CaptureAsync(path, default, streams: true);
+            Check(previous.Matches(current) && previous.StreamsMatch(current), "The recycle adapter was asked to remove a changed destination.");
+            File.Move(path, Path.Combine(bin, Path.GetFileName(path)));
+            return new(true);
+        });
+        var simulatedEngine = new BatchEngine(Path.Combine(fixture.Path, "simulated-recycle-journal"), simulatedRecycle);
+        await VerifyCollisionsAsync(fixture.Path, simulatedEngine, archive);
+        Check(Directory.GetFiles(bin).Length == 3, "The previous destination files did not reach the simulated bin.");
+        var interruptedRecycle = new DestinationRecycler(_ => null, (path, _) =>
+        {
+            File.Move(path, Path.Combine(bin, "unconfirmed-" + Path.GetFileName(path)));
+            return Task.FromResult(new RecycleResult(false, "Recycle confirmation was interrupted."));
+        });
+        var interruptedEngine = new BatchEngine(Path.Combine(fixture.Path, "interrupted-recycle-journal"), interruptedRecycle);
+        var collisionOutput = Path.Combine(fixture.Path, "collision-output");
+        var interruptedSettings = copy with { Sources = [Path.Combine(fixture.Path, "collision-source", "a.jpg")],
+            OutputFolder = collisionOutput };
+        var restoredTarget = Path.Combine(collisionOutput, "a.jxl");
+        var beforeInterruption = await File.ReadAllBytesAsync(restoredTarget);
+        var interruptedPlan = await interruptedEngine.ScanAsync(interruptedSettings, archive, null, default);
+        var interrupted = (await interruptedEngine.RunAsync(interruptedPlan, true, null, default, null,
+            (_, _) => Task.FromResult(DestinationCollisionChoice.OverwriteThis))).Rows.Single();
+        var afterInterruption = await File.ReadAllBytesAsync(restoredTarget);
+        Check(interrupted.Outcome == "Failed" && interrupted.DestinationRecycledBytes == 0 &&
+            File.Exists(interrupted.Path) && beforeInterruption.SequenceEqual(afterInterruption),
+            "An unconfirmed recycle did not restore the verified previous destination. " + interrupted.Reason);
+        Console.WriteLine("Collision choices, run-local decisions, checked-only review, stale target protection, simulated recycling and recovery passed.");
+
+        if (exerciseRecycleBin && OperatingSystem.IsWindows())
+        {
+            var recycleDirectory = Environment.GetEnvironmentVariable("IMAGE_REDUCER_TEST_RECYCLE_DIRECTORY") ?? fixture.Path;
+            var recycleUnavailable = WindowsRecycle.UnavailableReason(Path.GetFullPath(recycleDirectory));
+            Check(recycleUnavailable is null, "The opt-in recycle test requires a recyclable Windows volume. " + recycleUnavailable);
+            var folder = Directory.CreateDirectory(Path.Combine(Path.GetFullPath(recycleDirectory), $"ImageReducer.CollisionTest-{Guid.NewGuid():N}")).FullName;
+            try { await VerifyCollisionsAsync(folder, new BatchEngine(Path.Combine(folder, "journal")), archive); }
+            finally { Directory.Delete(folder, recursive: true); }
+            Console.WriteLine("Windows Shell confirmed recycling of all three previous destinations.");
+        }
+        Console.WriteLine("Worker integration passed: publication, previews, restore, pause, resume, abort and live size statistics.");
+    }
+
+    private static async Task VerifyCollisionsAsync(string root, BatchEngine engine, ProcessingProfile profile)
+    {
+        var source = Directory.CreateDirectory(Path.Combine(root, "collision-source")).FullName;
+        var target = Directory.CreateDirectory(Path.Combine(root, "collision-output")).FullName;
+        var inputs = new List<string>();
+        const string old = "Old output retained until an overwrite is approved.";
+        var destinations = new List<string>();
+        foreach (var name in new[] { "a", "b", "c" })
+        {
+            var path = Path.Combine(source, name + ".jpg");
+            await File.WriteAllBytesAsync(path, Jpeg);
+            inputs.Add(path);
+            destinations.Add(Path.Combine(target, name + ".jxl"));
+            await File.WriteAllTextAsync(destinations[^1], old);
+        }
+        var uncheckedFile = Path.Combine(source, "excluded.txt");
+        var genuineSkip = Path.Combine(source, "selected.txt");
+        await File.WriteAllTextAsync(uncheckedFile, "unchecked");
+        await File.WriteAllTextAsync(genuineSkip, "selected but excluded by file-handling rules");
+        var settings = new BatchSettings { Sources = [source], OutputFolder = target, ExcludedPaths = [uncheckedFile], Background = true, PreventSleep = false };
+        profile = profile with { TransferOtherFiles = false };
+        Task<BatchPlan> Plan() => engine.ScanAsync(settings, profile, null, default);
+        var plan = await Plan();
+        Check(plan.Rows.Count == 4 && plan.Rows.Single(r => r.Action == "Skip").Path == genuineSkip,
+            "Unchecked files leaked into planned skip counts.");
+        Check(plan.Rows.Where(row => row.Action == "Process").Select(row => row.ProposedOutput).Order().SequenceEqual(new[] { "a.jxl", "b.jxl", "c.jxl" }),
+            "Pre-existing files changed the planned output names.");
+        int prompts = 0;
+        BatchReport skipReport;
+        const string workerVariable = "IMAGEREDUCER_WORKER";
+        var workerPath = Environment.GetEnvironmentVariable(workerVariable);
+        try
+        {
+            // The plan is already inspected. None of the skipped collisions may start an encoder.
+            Environment.SetEnvironmentVariable(workerVariable, Path.Combine(root, "unavailable-image-worker"));
+            skipReport = await engine.RunAsync(plan, true, null, default, null, (collision, _) =>
+            {
+                Check(collision.OutputSizePending && collision.Existing?.Bytes == old.Length && destinations.Contains(collision.DestinationPath),
+                    "The pre-encode prompt did not describe the existing destination.");
+                return Task.FromResult(++prompts == 1 ? DestinationCollisionChoice.SkipThis : DestinationCollisionChoice.SkipAll);
+            });
+        }
+        finally { Environment.SetEnvironmentVariable(workerVariable, workerPath); }
+        Check(prompts == 2 && !skipReport.Canceled && skipReport.Rows.All(row => row.Outcome == "Skipped") &&
+            inputs.All(File.Exists) && destinations.All(path => File.ReadAllText(path) == old), "Skip-this or run-local skip-all changed a file.");
+
+        var alternateName = Path.Combine(target, "a.jpg");
+        await File.WriteAllTextAsync(alternateName, old);
+        var optionalNamePlan = await engine.ScanAsync(settings with { Sources = [inputs[0]] }, profile with { ForceFormat = false }, null, default);
+        var optionalName = await engine.RunAsync(optionalNamePlan, true, null, default, null, (collision, _) =>
+        {
+            Check(!collision.OutputSizePending && collision.OutputBytes > 0,
+                "The final name must be chosen by comparing candidates when either format is eligible.");
+            return Task.FromResult(DestinationCollisionChoice.SkipThis);
+        });
+        Check(optionalName.Rows.Single().Outcome == "Skipped" && await File.ReadAllTextAsync(alternateName) == old,
+            "Skipping an evaluated collision did not retain the existing file.");
+        File.Delete(alternateName);
+
+        prompts = 0;
+        var abort = await engine.RunAsync(await Plan(), true, null, default, null, (_, _) =>
+        {
+            prompts++;
+            return Task.FromResult(DestinationCollisionChoice.AbortConversion);
+        });
+        Check(prompts == 1 && abort.Canceled && abort.Rows.Any(row => row.Outcome == "Canceled") &&
+            destinations.All(path => File.ReadAllText(path) == old), "A second run reused the skip-all decision or failed to abort.");
+
+        var companion = inputs[0] + ".xmp";
+        await File.WriteAllTextAsync(companion, "companion");
+        var blocked = await engine.ScanAsync(settings with { ExcludedPaths = [uncheckedFile, companion] }, profile with { ForceFormat = false }, null, default);
+        Check(blocked.Rows.All(row => row.Path != companion) && blocked.Rows.Single(row => row.Path == inputs[0]).Action == "Skip",
+            "The plan did not protect a selected image with an unchecked companion.");
+        File.Delete(companion);
+
+        var changed = await engine.RunAsync(await Plan(), true, null, default, null, async (collision, token) =>
+        {
+            if (collision.SourcePath != inputs[0]) return DestinationCollisionChoice.SkipThis;
+            await File.WriteAllTextAsync(collision.DestinationPath, "Changed while prompt was open.", token);
+            return DestinationCollisionChoice.OverwriteThis;
+        });
+        Check(changed.Rows.Single(row => row.Path == inputs[0]).Outcome == "Failed" &&
+            await File.ReadAllTextAsync(destinations[0]) == "Changed while prompt was open.", "Overwrite did not protect a destination changed after the prompt.");
+        await File.WriteAllTextAsync(destinations[0], old);
+
+        prompts = 0;
+        var replaced = await engine.RunAsync(await Plan(), true, null, default, null, (collision, _) =>
+        {
+            Check(collision.CanOverwrite, collision.OverwriteUnavailable ?? "Expected a recyclable local destination.");
+            return Task.FromResult(++prompts == 1 ? DestinationCollisionChoice.OverwriteThis : DestinationCollisionChoice.OverwriteAll);
+        });
+        var outputs = replaced.Rows.Where(row => row.Path != genuineSkip).ToArray();
+        Check(prompts == 2 && outputs.All(row => row.Outcome == "Published" && row.DestinationRecycledBytes == old.Length && File.Exists(row.Path)) &&
+            replaced.Volumes.Single().RecycledBytes == 3 * old.Length && Directory.GetFiles(target).Order().SequenceEqual(destinations.Order()),
+            "Overwrite-this or overwrite-all did not publish and confirm recycling. " + string.Join(" | ", outputs.Select(row => row.Reason)));
+    }
+
+    private static (int Width, int Height) PreviewSize(string path)
+    {
+        using var file = File.OpenRead(path);
+        Span<byte> header = stackalloc byte[24];
+        file.ReadExactly(header);
+        return (BinaryPrimitives.ReadInt32BigEndian(header[16..20]), BinaryPrimitives.ReadInt32BigEndian(header[20..24]));
+    }
+
+    private static void Check(bool cond, string error)
+    {
+        if (!cond) throw new InvalidOperationException(error);
+    }
+
+    public static async Task ScanLargeAsync()
+    {
+        using var fixture = new TemporaryDirectory();
+        var src = Path.Combine(fixture.Path, "Library");
+        var dest = Path.Combine(fixture.Path, "Output");
+        var jpeg = Jpeg;
+        byte[] png = [137, 80, 78, 71, 13, 10, 26, 10];
+        byte[] text = "notes"u8.ToArray();
+        for (int folder = 0; folder < 100; folder++)
+        {
+            string dir = Path.Combine(src, folder.ToString("D3"));
+            Directory.CreateDirectory(dir);
+            for (int n = 0; n < 500; n++)
+            {
+                var (name, data) = n switch {
+                    0 => ("photo.jpeg", jpeg), 1 => ("photo.xmp", text), 2 => ("disguised.dat", png),
+                    _ => (n.ToString() + ".txt", text) };
+                File.WriteAllBytes(Path.Combine(dir, name), data);
+            }
+        }
+        var settings = new BatchSettings { Sources = [src], Mode = "copy", OutputFolder = dest };
+        var timer = System.Diagnostics.Stopwatch.StartNew();
+        var plan = await new BatchEngine().ScanAsync(settings, Presets.All[0], null, default);
+        Check(plan.Rows.Count == 50_000, "Expected 50,000 reviewed files.");
+        Check(plan.Rows.Count(r => r.Kind == "companion") == 100, "Missing companions.");
+        Check(plan.Rows.Count(r => r.Kind == "otherImage") == 100, "Missing disguised images.");
+        Check(plan.Rows.Count(r => r.Kind == "jpeg" && r.Action == "Transfer") == 100, "Missing unchanged primary groups.");
+        Check(!Directory.Exists(dest), "Large scan wrote to the output folder.");
+        Console.WriteLine($"Scanned and planned 50,000 actual files in {timer.Elapsed.TotalSeconds:F1}s; counts and read-only review verified.");
+    }
+}
+
+internal sealed class ProgressRecorder(Action<BatchProgress>? onReport = null) : IProgress<BatchProgress>
+{
+    public List<BatchProgress> Updates { get; } = [];
+    public void Report(BatchProgress value)
+    {
+        Updates.Add(value);
+        onReport?.Invoke(value);
+    }
+}

@@ -1,0 +1,8 @@
+{
+  "name": "zimg",
+  "version": "3.0.6",
+  "description": "Image scaling, colorspace conversion and dithering library",
+  "homepage": "https://github.com/sekrit-twc/zimg",
+  "license": "WTFPL",
+  "dependencies": [{"name": "vcpkg-cmake", "host": true}]
+}

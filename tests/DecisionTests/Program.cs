@@ -1,0 +1,58 @@
+using ImageReducer.Batch;
+
+if (WorkerFaults.IsChild) { await WorkerFaults.Simulate(); return; }
+var p = new ProcessingProfile { WidthLimit = 1920, HeightLimit = 1920, MegapixelLimit = null };
+var image = new ImageInspection { Format = "jpeg", Width = 4000, Height = 3000 };
+const long mb = 1_000_000;
+Candidate Make(string kind, long bytes, string format = "jxl", bool loss = false) => new()
+{
+    Path = kind + "." + format, Format = format, Width = kind == "resized" ? 1920 : image.Width,
+    Height = kind == "resized" ? 1440 : image.Height, Kind = kind, Verified = true, Bytes = bytes, MetadataLoss = loss,
+    SecondarySafe = kind is "original" or "reversible"
+};
+int passed = 0;
+void Expect(string label, string? expected, ImageInspection input, ProcessingProfile profile, params Candidate[] all)
+{
+    var result = Decisions.Select(input, mb, profile, "inplace", all);
+    if (result.Winner?.Kind != expected) throw new Exception($"{label}: expected {expected ?? "skip"}, got {result.Winner?.Kind} ({result.Reason})");
+    passed++;
+}
+var original = Make("original", mb, "jpeg");
+Expect("10 percent equality", "resized", image, p, original, Make("resized", 900_000));
+Expect("one byte over threshold", "original", image, p, original, Make("resized", 900_001));
+Expect("smallest lossless", "reversible", image, p, original, Make("reversible", 780_000), Make("resized", 850_000));
+Expect("secondary threshold", "reversible", image, p, original, Make("reversible", 820_000), Make("resized", 780_000));
+Expect("disabled secondary threshold", "resized", image, p with { FullSavings = null }, original, Make("reversible", 820_000), Make("resized", 780_000));
+Expect("disabled secondary threshold uses source alone", "resized", image, p with { FullSavings = null }, original, Make("reversible", 780_000), Make("resized", 850_000));
+Expect("enforce stricter of two thresholds", "original", image, p with { OriginalSavings = 5, FullSavings = 15 }, original, Make("resized", 880_000));
+Expect("prefer JXL", "original", image, p with { Resolution = "keep" }, original, Make("pixelLossless", 1_100_000));
+Expect("force JXL", "pixelLossless", image, p with { Resolution = "keep", ForceFormat = true }, original, Make("pixelLossless", 1_100_000));
+Expect("mandatory size allows growth", "resized", image, p with { RequireLimits = true }, original, Make("resized", 1_100_000));
+Expect("animated hard limit", null, image with { Animated = true }, p with { RequireLimits = true }, original, Make("resized", 50_000));
+Expect("animated optional", "original", image with { Animated = true }, p, original, Make("resized", 50_000));
+Expect("reconsider verified full candidate", "reversible", image, p, original, Make("resized", 100_000, loss: true), Make("reversible", 800_000));
+Expect("metadata + hard limit", null, image, p with { RequireLimits = true }, original, Make("resized", 100_000, loss: true), Make("reversible", 800_000));
+Expect("warn permits replacement", "resized", image, p with { MetadataLoss = "warn" }, original, Make("resized", 100_000, loss: true));
+Expect("motion photo default", "original", image with { Motion = true }, p, original, Make("reversible", 600_000));
+Expect("motion photo archival", "reversible", image with { Motion = true }, p with { ArchiveMotion = true }, original, Make("reversible", 600_000));
+Expect("motion photo incomplete reconstruction", "original", image with { Motion = true }, p with { ArchiveMotion = true }, original, Make("reversible", 600_000) with { SecondarySafe = false });
+Expect("secondary content protected", "original", image with { Secondary = true }, p, original, Make("resized", 30_000));
+Expect("privacy excludes reversible bytes", null, image, p with { Privacy = "all" }, original, Make("reversible", 500_000));
+Expect("privacy authorized pixels", "pixelLossless", image, p with { Privacy = "all" }, original, Make("pixelLossless", 1_100_000) with { PrivacyClear = true });
+Expect("full JXL lossy off", "pixelLossless", image, p with { Resolution = "keep" }, original, Make("pixelLossless", 800_000), Make("fullLossy", 540_000));
+Expect("full JXL lossy opt in", "fullLossy", image, p with { Resolution = "keep", AllowLossyFullJxl = true }, original, Make("pixelLossless", 800_000), Make("fullLossy", 540_000));
+Expect("full JXL lossy misses secondary", "pixelLossless", image, p with { Resolution = "keep", AllowLossyFullJxl = true }, original, Make("pixelLossless", 800_000), Make("fullLossy", 790_000));
+Expect("full JPEG required", "fullLossy", image with { Format = "webp" }, p with { Resolution = "keep", OutputFormat = "jpeg", ForceFormat = true },
+    Make("original", mb, "webp"), Make("fullLossy", 1_100_000, "jpeg"));
+Expect("restored JPEG", "restored", image with { Format = "jxl" }, p with { OutputFormat = "jpeg", ForceFormat = true }, Make("original", mb), Make("restored", 1_100_000, "jpeg"));
+Expect("force respects alpha veto from worker", null, image with { Format = "webp", Alpha = true }, p with { OutputFormat = "jpeg", ForceFormat = true }, Make("original", mb, "webp"));
+Expect("corrupt candidate", "original", image, p, original, Make("resized", 100) with { Verified = false });
+Expect("unknown route", "original", image, p, original, Make("unknown", 2));
+Expect("tie preserves original", "original", image, p, original, Make("reversible", mb));
+if (Decisions.Target(image, p) != (1920, 1440)) throw new Exception("Bounding box dimensions.");
+if (Decisions.Target(image with { Width = 1, Height = 100_000 }, p) != (1, 1920)) throw new Exception("Extreme aspect ratio.");
+Console.WriteLine($"{passed + 2} decision and dimension checks passed.");
+if (args.Length != 0 && args[0] == "--worker")
+    await Integration.RunAsync(args.Contains("--cpu-limit") ? 2 : null, args.Contains("--exercise-recycle-bin"));
+if (args.Length != 0 && args[0] == "--large") await Integration.ScanLargeAsync();
+if (args.Length != 0 && args[0] == "--faults") await WorkerFaults.Verify();

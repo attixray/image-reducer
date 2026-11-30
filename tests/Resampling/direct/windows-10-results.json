@@ -1,0 +1,82 @@
+{
+  "platform": "Windows-10-10.0.19045-SP0",
+  "samples": [
+    {
+      "fixture": "checker",
+      "zimg": {
+        "width": 512,
+        "height": 384,
+        "seconds": 0.023,
+        "peakWorkingMiB": 62.379,
+        "peakCommitMiB": 58.336,
+        "meanEncoded": 187.516,
+        "maxErrorFrom188": 0.484
+      },
+      "vips": {
+        "width": 512,
+        "height": 384,
+        "seconds": 0.1,
+        "peakWorkingMiB": 72.152,
+        "peakCommitMiB": 69.863,
+        "meanEncoded": 187.516,
+        "maxErrorFrom188": 0.484
+      },
+      "linearDifferenceRms": 7.5e-06,
+      "linearDifferenceMax": 0.0018719
+    },
+    {
+      "fixture": "translucent",
+      "zimg": {
+        "width": 512,
+        "height": 128,
+        "seconds": 0.009,
+        "peakWorkingMiB": 28.414,
+        "peakCommitMiB": 24.312,
+        "maxGreenFringeBlack": 0.0,
+        "maxRedWhiteError": 0.0,
+        "hasIntermediateCoverage": true
+      },
+      "vips": {
+        "width": 512,
+        "height": 128,
+        "seconds": 0.038,
+        "peakWorkingMiB": 38.164,
+        "peakCommitMiB": 33.785,
+        "maxGreenFringeBlack": 0.0,
+        "maxRedWhiteError": 0.0,
+        "hasIntermediateCoverage": true
+      },
+      "linearDifferenceRms": 3.76e-05,
+      "linearDifferenceMax": 0.0097895
+    },
+    {
+      "fixture": "tagged16",
+      "zimg": {
+        "width": 1024,
+        "height": 768,
+        "seconds": 0.077,
+        "peakWorkingMiB": 218.215,
+        "peakCommitMiB": 214.445,
+        "distinctColorSamples": [
+          65315,
+          65520,
+          65396
+        ]
+      },
+      "vips": {
+        "width": 1024,
+        "height": 768,
+        "seconds": 0.405,
+        "peakWorkingMiB": 235.484,
+        "peakCommitMiB": 242.328,
+        "distinctColorSamples": [
+          65315,
+          65519,
+          65395
+        ]
+      },
+      "linearDifferenceRms": 9.63e-05,
+      "linearDifferenceMax": 0.0202151
+    }
+  ]
+}

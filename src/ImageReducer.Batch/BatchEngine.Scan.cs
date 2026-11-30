@@ -1,0 +1,215 @@
+using System.Text.Json;
+using ImageReducer.Batch.Files;
+
+namespace ImageReducer.Batch;
+
+public sealed partial class BatchEngine
+{
+    private readonly string _journalFolder;
+    private readonly DestinationRecycler _destinationRecycler;
+
+    public BatchEngine() : this(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ImageReducer", "Recovery")) { }
+    public BatchEngine(string journalFolder) : this(journalFolder, DestinationRecycler.WindowsShell) { }
+    internal BatchEngine(string journalFolder, DestinationRecycler destinationRecycler)
+    {
+        _journalFolder = Path.GetFullPath(journalFolder);
+        _destinationRecycler = destinationRecycler;
+    }
+
+    public static int AvailableCpuCores => WorkerCpuLimit.AvailableCpuCores;
+
+    public async Task<IReadOnlyList<string>> RecoverAsync(CancellationToken ct)
+    {
+        var issues = await SafeFilePublisher.RecoverAsync(_journalFolder, ct);
+        return issues.Select(x => x.Path + " — " + x.Reason).ToArray();
+    }
+
+    public async Task<BatchPlan> ScanForSampleAsync(BatchSettings settings, ProcessingProfile profile, IProgress<BatchProgress>? progress, CancellationToken ct)
+    {
+        if (settings.Mode != "inplace" && string.IsNullOrWhiteSpace(settings.OutputFolder))
+            settings = settings with { OutputFolder = Path.Combine(Path.GetTempPath(), "ImageReducer-Sample-" + Guid.NewGuid().ToString("N")) };
+        var plan = await ScanAsync(settings, profile, progress, ct);
+        plan.SampleOnly = true;
+        return plan;
+    }
+
+    public Task<BatchPlan> ScanAsync(BatchSettings settings, ProcessingProfile profile, IProgress<BatchProgress>? progress, CancellationToken ct)
+    {
+        profile.Validate();
+        if (settings.Mode is not ("copy" or "move" or "inplace")) throw new ArgumentException("Choose a valid processing mode.");
+        if (settings.Sources.Count == 0) throw new ArgumentException("Add at least one file or folder.");
+        if (settings.Mode != "inplace" && string.IsNullOrWhiteSpace(settings.OutputFolder))
+            throw new ArgumentException("Choose an output folder.");
+        var snapshot = settings with {
+            Sources = Array.AsReadOnly(settings.Sources.Select(Path.GetFullPath).ToArray()),
+            ExcludedPaths = Array.AsReadOnly(settings.ExcludedPaths.Select(Path.GetFullPath).ToArray()),
+            OutputFolder = settings.Mode == "inplace" ? null : Path.GetFullPath(settings.OutputFolder!)
+        };
+        return Task.Run(() => ScanCoreAsync(snapshot, profile, progress, ct), ct);
+    }
+
+    private static async Task<BatchPlan> ScanCoreAsync(BatchSettings settings, ProcessingProfile profile, IProgress<BatchProgress>? progress, CancellationToken ct)
+    {
+        using var cpuLimit = WorkerCpuLimit.Create(settings.MaxCpuCores);
+        string folder = "";
+        int discovered = 0;
+        var inventory = await FileInventory.ScanAsync(settings.Sources, settings.OutputFolder, settings.Recursive,
+            new InlineProgress<int>(n => { discovered = n; progress?.Report(new("Discovering", n, 0, folder)); }), ct,
+            new InlineProgress<string>(path => { folder = path; progress?.Report(new("Discovering", discovered, 0, folder)); }),
+            fullSourceVerification: settings.Mode != "copy" || profile.Privacy != "none");
+        var excluded = settings.ExcludedPaths.ToHashSet(StringComparer.Ordinal);
+        bool Excluded(InventoryItem item)
+        {
+            if (excluded.Count == 0) return false;
+            for (var path = item.FilePath; path != null; path = Path.GetDirectoryName(path))
+                if (excluded.Contains(path)) return true;
+            return false;
+        }
+        var scanned = inventory.Items;
+        var included = scanned.Where(i => i.IsSelected && !Excluded(i)).Select(i => i.FilePath).ToHashSet(StringComparer.Ordinal);
+        var includedGroups = scanned.Where(i => i.GroupId is not null && included.Contains(i.FilePath)).Select(i => i.GroupId!).ToHashSet(StringComparer.Ordinal);
+        var excludedGroups = scanned.Where(i => i.GroupId is not null && Excluded(i)).Select(i => i.GroupId!).ToHashSet(StringComparer.Ordinal);
+        inventory = inventory with { Items = scanned.Where(i => included.Contains(i.FilePath) ||
+            !i.IsSelected && i.GroupId is not null && includedGroups.Contains(i.GroupId) && !Excluded(i)).ToArray() };
+        var nameOwners = settings.Mode == "inplace" ? scanned : inventory.Items;
+        var originalNames = FileInventory.ReserveDestinations(inventory, inventory.Items
+            .Select(x => new DestinationRequest(x.FilePath, x.RelativePath, true)).ToArray(), nameOwners).ToDictionary(x => x.FilePath);
+        var convertedNames = FileInventory.ReserveDestinations(inventory, inventory.Items.Select(x => {
+            var format = TargetFormat(x.Kind, profile);
+            var relative = format is null ? x.RelativePath : Path.ChangeExtension(x.RelativePath, format == "jpeg" ? ".jpg" : "." + format);
+            return new DestinationRequest(x.FilePath, relative, format == null);
+        }).ToArray(), nameOwners).ToDictionary(x => x.FilePath);
+        await using var worker = new WorkerClient(settings.Background, cpuLimit: cpuLimit);
+        var images = new Dictionary<string, ImageInspection>(StringComparer.Ordinal);
+        var rows = new List<PlanRow>(inventory.Items.Count);
+        int index = 0;
+        foreach (var item in inventory.Items)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (index % 32 == 0 || IsSupported(item.Kind)) progress?.Report(new("Inspecting", index, inventory.Items.Count, item.FilePath));
+            index++;
+            var original = originalNames.GetValueOrDefault(item.FilePath)?.RelativePath;
+            var converted = convertedNames.GetValueOrDefault(item.FilePath)?.RelativePath;
+            string action = "Skip", reason;
+            int width = 0, height = 0, plannedWidth = 0, plannedHeight = 0;
+            if (item.Snapshot == null || item.Kind == ImageKind.Uncertain)
+                reason = item.Reason ?? "The file could not be identified safely.";
+            else if (item.CompanionStatus == CompanionStatus.Ambiguous)
+                reason = "The companion association is ambiguous. Retain the group.";
+            else if (IsSupported(item.Kind))
+            {
+                try
+                {
+                    var inspection = await worker.RequestAsync("inspect", item.FilePath, profile, null, false,
+                        (json, _) => json.Deserialize<ImageInspection>(WorkerClient.Json) ?? throw new InvalidDataException("Empty inspection."), ct);
+                    if (inspection.Width <= 0 || inspection.Height <= 0 || inspection.Format != Kind(item.Kind))
+                        throw new InvalidDataException("Image header and detected file type disagree.");
+                    images.Add(item.FilePath, inspection);
+                    width = inspection.Width; height = inspection.Height;
+                    (plannedWidth, plannedHeight) = Decisions.Target(inspection, profile);
+                    var byteOnly = inspection.Animated || (inspection.Format == "jpeg" && inspection.Motion && !profile.ArchiveMotion) ||
+                        (item.GroupId != null && !(settings.Mode == "copy" && profile.Privacy != "none"));
+                    var canKeep = Decisions.Select(inspection, item.Snapshot.Bytes, profile, settings.Mode,
+                        [Decisions.Original(item.FilePath, item.Snapshot.Bytes, inspection)]).Winner != null;
+                    if (byteOnly && !canKeep && !(inspection.HeaderLimited && profile.Privacy != "none"))
+                        reason = "The unchanged group, animation or Motion Photo conflicts with a mandatory requirement.";
+                    else if (byteOnly && original == null) reason = "The unchanged destination name is unavailable.";
+                    else if (!byteOnly && original == null && converted == null) reason = "Every possible destination name conflicts.";
+                    else
+                    {
+                        action = byteOnly ? (settings.Mode == "inplace" ? "Keep" : "Transfer") : "Process";
+                        reason = byteOnly ? "Preserve the original file and associated media unchanged." :
+                            "Compare verified candidates using the profile's size thresholds.";
+                        if (inspection.Alpha && profile.OutputFormat == "jpeg") reason += " JPEG requires fully opaque pixels.";
+                        if (inspection.Motion && profile.ArchiveMotion) reason += " Motion playback from JXL requires JPEG reconstruction.";
+                        if (inspection.Warnings.Length > 0) reason += " " + string.Join(" ", inspection.Warnings);
+                        if (converted == null && !byteOnly) reason += " The converted destination name is unavailable.";
+                    }
+                }
+                catch (Exception ex) when (FileError(ex)) { reason = ex.Message; }
+            }
+            else if (item.Kind == ImageKind.Companion)
+            {
+                if (profile.Privacy != "none") reason = "Omit the unsanitized companion under the privacy policy.";
+                else if (item.CompanionStatus == CompanionStatus.Confirmed && item.GroupId != null && (original != null || settings.Mode == "inplace"))
+                {
+                    action = settings.Mode == "inplace" ? "Keep" : "Transfer";
+                    reason = item.IsSelected ? "Protect the confirmed companion with its source." : "A sibling outside the selection belongs to this group.";
+                }
+                else reason = "Retain the unmatched or uncertain companion.";
+            }
+            else if (settings.Mode == "inplace")
+            {
+                bool recycle = item.Kind == ImageKind.OtherFile && settings.RecycleOtherFiles;
+                action = recycle ? "Recycle" : "Keep";
+                reason = recycle ? "This unrelated file is scheduled for the Recycle Bin." : "Leave the source unchanged.";
+            }
+            else if (profile.Privacy != "none") reason = "Metadata removal cannot be verified for this passthrough file.";
+            else if (original != null && (item.Kind == ImageKind.OtherImage ? profile.TransferOtherImages : profile.TransferOtherFiles))
+            {
+                action = "Transfer"; reason = "Transfer byte for byte according to the file handling rule.";
+            }
+            else reason = original == null ? "The destination name is unavailable." : "Excluded by the file handling rule.";
+            rows.Add(new(item.FilePath, item.RelativePath, Kind(item.Kind), action, reason, item.Snapshot?.Bytes ?? 0, width, height)
+            { ProposedOutput = action == "Process" ? converted ?? original : action == "Transfer" ? original : null,
+                OriginalName = original, ConvertedName = converted, PlannedWidth = plannedWidth, PlannedHeight = plannedHeight });
+        }
+        var positions = rows.Select((r, n) => (r.Path, n)).ToDictionary(x => x.Path, x => x.n);
+        foreach (var group in inventory.Items.Where(i => i.GroupId != null).GroupBy(i => i.GroupId))
+        {
+            if (settings.Mode == "copy" && profile.Privacy != "none") continue;
+            if (excludedGroups.Contains(group.Key!) || group.Any(i => rows[positions[i.FilePath]].Action == "Skip"))
+                foreach (var member in group)
+                {
+                    int n = positions[member.FilePath];
+                    rows[n] = rows[n] with { Action = "Skip", Reason = "An excluded or unavailable group member must be retained. " + rows[n].Reason, ProposedOutput = null };
+                }
+        }
+        rows.AddRange(inventory.Issues.Select(i => new PlanRow(i.Path, i.Path, "uncertain", "Skip", i.Reason, 0)));
+        progress?.Report(new("Review ready", index, index, ""));
+        return new(settings, profile, inventory, images, rows, Risks(settings, profile, rows, images)) { RetriedSources = worker.RetriedSources };
+    }
+
+    private static List<string> Risks(BatchSettings s, ProcessingProfile p, List<PlanRow> rows,
+        IReadOnlyDictionary<string, ImageInspection> images)
+    {
+        var risks = new List<string>();
+        var process = rows.Where(r => r.Action == "Process").ToList();
+        int resize = process.Count(r => r.Width != r.PlannedWidth || r.Height != r.PlannedHeight);
+        if (resize > 0) risks.Add($"{resize:N0} images may be downscaled. Resolution limits are {(p.RequireLimits ? "mandatory" : "subject to the savings thresholds")}.");
+        if (process.Count > 0)
+        {
+            if (process.Any(row => BatchPlan.MayEncodeLossy(row, p, images)))
+                risks.Add($"Pixel encoding may be lossy. JPEG quality {p.JpegQuality}, WebP {p.WebpQuality}, JPEG XL {p.JxlQuality}.");
+            if (p.OutputFormat == "jxl") risks.Add("A pixel-lossless JPEG XL may grow in size and may not reconstruct the original JPEG bitstream.");
+            if (p.ArchiveMotion) risks.Add("Archiving a Motion Photo as JXL can require restoring its JPEG for video playback.");
+            risks.Add(p.PreserveMetadata ? $"Metadata coverage: {p.Coverage}; response to unverified or lost fields: {p.MetadataLoss}." : "Re-encoding may discard original metadata.");
+            if (!p.PreserveThumbnail) risks.Add("Embedded thumbnails can be omitted on re-encode.");
+        }
+        if (p.Privacy != "none") risks.Add($"Required metadata removal: {p.Privacy}. Unverified outputs and unsanitized companions will be skipped.");
+        if (!p.PreserveFileTimes || !p.PreserveFolderTimes) risks.Add("The profile disables preservation of some file or folder dates.");
+        int removals = rows.Count(r => r.Action == "Process" || (s.Mode == "move" && r.Action == "Transfer"));
+        if (s.Mode != "copy" && removals > 0)
+            risks.Add($"{removals:N0} originals may be {(s.PermanentDelete ? "permanently deleted" : "sent to the Recycle Bin")} after verified publication.");
+        int misc = rows.Count(r => r.Action == "Recycle");
+        if (misc > 0) risks.Add($"{misc:N0} unrelated files will be sent to the Recycle Bin.");
+        if ((s.Mode != "copy" && !s.PermanentDelete) || misc > 0) risks.Add("Recycled files occupy space until the Recycle Bin is emptied.");
+        if (s.RemoveEmptyFolders && s.Mode != "copy") risks.Add("Source subfolders left empty by this run may be removed.");
+        int skip = rows.Count(r => r.Action == "Skip");
+        if (skip > 0) risks.Add($"{skip:N0} items will be skipped. See the file list for reasons.");
+        if (rows.Any(r => r.Action is "Process" or "Transfer"))
+            risks.Add("If a destination exists, you can skip it, approve sending it to the Recycle Bin before replacement, or abort the conversion.");
+        if (risks.Count == 0) risks.Add("The selected files will be transferred unchanged.");
+        return risks;
+    }
+
+    private static string Kind(ImageKind kind) => kind switch { ImageKind.Jpeg => "jpeg", ImageKind.WebP => "webp", ImageKind.Jxl => "jxl",
+        ImageKind.OtherImage => "otherImage", ImageKind.OtherFile => "otherFile", ImageKind.Companion => "companion", _ => "uncertain" };
+    private static bool IsSupported(ImageKind kind) => kind is ImageKind.Jpeg or ImageKind.WebP or ImageKind.Jxl;
+    private static string? TargetFormat(ImageKind kind, ProcessingProfile profile) =>
+        IsSupported(kind) ? (profile.OutputFormat == "original" ? Kind(kind) : profile.OutputFormat) : null;
+    private static bool FileError(Exception ex) => ex is IOException or UnauthorizedAccessException or InvalidOperationException or
+        ArgumentException or NotSupportedException or InvalidDataException or JsonException or System.ComponentModel.Win32Exception;
+
+    private sealed class InlineProgress<T>(Action<T> notify) : IProgress<T> { public void Report(T value) => notify(value); }
+}
