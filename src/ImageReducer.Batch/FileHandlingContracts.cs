@@ -23,7 +23,11 @@ public sealed record SourceListing(IReadOnlyList<ListedSourceFile> Files, IReadO
 
 public sealed record InventoryItem(
     string RelativePath, string FilePath, ImageKind Kind, FileSnapshot? Snapshot, string? Reason = null,
-    string? GroupId = null, CompanionStatus CompanionStatus = CompanionStatus.None, bool IsSelected = true);
+    string? GroupId = null, CompanionStatus CompanionStatus = CompanionStatus.None, bool IsSelected = true)
+{
+    internal long? UninspectedVideoBytes { get; init; }
+    internal long Bytes => Snapshot?.Bytes ?? UninspectedVideoBytes ?? 0;
+}
 
 public sealed record InventorySnapshot(
     IReadOnlyList<string> Sources, string? OutputRoot, IReadOnlyList<InventoryItem> Items,

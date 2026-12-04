@@ -26,6 +26,10 @@ internal static class WindowsRecycle
 
     internal static string? UnavailableReason(string path) => UnavailableReason(Availability(path));
 
+    internal static string? MoveUnavailableReason(string path) => UnavailableReason(path) is { } reason
+        ? reason + " Move requires recycling or explicitly choosing Permanently delete."
+        : null;
+
     internal static string? UnavailableReason(RecycleAvailability availability) => availability switch
     {
         RecycleAvailability.Disabled => "The Recycle Bin is disabled for this drive in Windows.",

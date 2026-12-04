@@ -16,6 +16,16 @@ public static partial class FileInventory
         ".kdc", ".erf", ".mrw", ".raw", ".srw", ".x3f", ".3fr", ".fff", ".iiq", ".mos", ".mef", ".gpr", ".j2k", ".jp2", ".jpe", ".jfif"
     };
 
+    private static readonly HashSet<string> VideoExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".mp4", ".m4v", ".mov", ".avi", ".mkv", ".webm", ".wmv", ".asf", ".mpg", ".mpeg", ".mpe",
+        ".ts", ".mts", ".m2ts", ".3gp", ".3g2", ".flv", ".ogv", ".vob", ".rm", ".rmvb", ".mxf"
+    };
+    private static readonly EnumerationOptions DirectoryOptions = new()
+    {
+        AttributesToSkip = 0, IgnoreInaccessible = false, BufferSize = 64 * 1024
+    };
+
     /// <summary>A single folder maps its children to the output root. Independent folders in a mixed selection receive their own top-level leaf names.</summary>
     /// <remarks>Request full source verification before a plan that may remove large files. Read-only copy plans use bounded fingerprints.</remarks>
     public static Task<InventorySnapshot> ScanAsync(IReadOnlyList<string> sources, string? outputRoot, bool recursive,
@@ -24,8 +34,8 @@ public static partial class FileInventory
             fullSourceVerification ? Fingerprint.Full : Fingerprint.Sampled).RunAsync(ct), ct);
 
     internal static Task<InventorySnapshot> ScanForReviewAsync(IReadOnlyList<string> sources, string? outputRoot, bool recursive,
-        IProgress<int>? progress, CancellationToken ct, IProgress<string>? folderProgress, bool mayRemoveSources) =>
-        Task.Run(() => new Scan(sources, outputRoot, recursive, progress, folderProgress, Fingerprint.None, mayRemoveSources).RunAsync(ct), ct);
+        IProgress<int>? progress, CancellationToken ct, IProgress<string>? folderProgress, Func<string, bool> mayRemoveSource, bool skipVideos) =>
+        Task.Run(() => new Scan(sources, outputRoot, recursive, progress, folderProgress, Fingerprint.None, mayRemoveSource, skipVideos).RunAsync(ct), ct);
 
     /// <summary>Lists source names and lengths from filesystem metadata for display.</summary>
     public static Task<SourceListing> ListAsync(IReadOnlyList<string> sources, string? outputRoot, bool recursive,
@@ -48,7 +58,7 @@ public static partial class FileInventory
     private enum Fingerprint { None, Sampled, Full }
 
     private sealed class Scan(IReadOnlyList<string> sources, string? outputRoot, bool recursive, IProgress<int>? progress,
-        IProgress<string>? folderProgress, Fingerprint fingerprint, bool mayRemoveSources = false)
+        IProgress<string>? folderProgress, Fingerprint fingerprint, Func<string, bool>? mayRemoveSource = null, bool skipVideos = false)
     {
         private readonly string? output = string.IsNullOrWhiteSpace(outputRoot) ? null : FilePaths.Normalize(outputRoot);
         private readonly List<InventoryIssue> issues = [];
@@ -102,7 +112,6 @@ public static partial class FileInventory
             var (folders, files, roots, includeRoot) = SelectSources(ct);
             var listed = new List<ListedSourceFile>();
             var visited = new HashSet<string>(StringComparer.Ordinal);
-            var options = new EnumerationOptions { AttributesToSkip = 0, IgnoreInaccessible = false, BufferSize = 64 * 1024 };
             foreach (var folder in folders)
             {
                 var root = roots[Key(folder)];
@@ -117,9 +126,7 @@ public static partial class FileInventory
                         if (FilePaths.Attributes(current) is not { } attributes ||
                             (attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint | FileAttributes.Device)) != FileAttributes.Directory)
                             throw new IOException("The folder is missing, a reparse point, or a device.");
-                        var entries = new FileSystemEnumerable<DirectoryEntry>(current, static (ref FileSystemEntry entry) =>
-                            new DirectoryEntry(entry.ToFullPath(), entry.Attributes, entry.IsDirectory ? 0 : entry.Length), options);
-                        foreach (var entry in entries)
+                        foreach (var entry in EnumerateDirectory(current))
                         {
                             ct.ThrowIfCancellationRequested();
                             if (output is not null && FilePaths.SamePath(entry.Path, output)) continue;
@@ -165,6 +172,9 @@ public static partial class FileInventory
 
         private readonly record struct DirectoryEntry(string Path, FileAttributes Attributes, long Bytes);
 
+        private static FileSystemEnumerable<DirectoryEntry> EnumerateDirectory(string path) => new(path,
+            static (ref FileSystemEntry entry) => new DirectoryEntry(entry.ToFullPath(), entry.Attributes, entry.IsDirectory ? 0 : entry.Length), DirectoryOptions);
+
         internal async Task<InventorySnapshot> RunAsync(CancellationToken ct)
         {
             var (selectedFolders, selectedFiles, rootsByFolder, includeRoot) = SelectSources(ct);
@@ -184,7 +194,8 @@ public static partial class FileInventory
                 folderProgress?.Report(parent);
                 var root = FindSelectedRoot(path, rootsByFolder);
                 var relative = root is null ? Path.GetFileName(path) : Relative(root, path, includeRoot);
-                await AddEntryAsync(path, relative, true, ct).ConfigureAwait(false);
+                await AddEntryAsync(path, relative, ct).ConfigureAwait(false);
+                if (ListVideoWithoutInspection(path) && !IsMovie(path)) continue;
                 var parentKey = Key(parent);
                 if (selectedDirectoryEntries.ContainsKey(parentKey)) continue;
                 try
@@ -203,13 +214,16 @@ public static partial class FileInventory
                 if (!selectedDirectoryEntries.TryGetValue(group.Key, out var siblings)) continue;
                 var comparer = ComparerFor(Path.GetDirectoryName(staged[0].Item.FilePath)!);
                 var selectedNames = staged.Select(x => Path.GetFileName(x.Item.FilePath)).ToHashSet(comparer);
-                var associationKeys = staged.SelectMany(x => AssociationKeys(Path.GetFileName(x.Item.FilePath))).ToHashSet(comparer);
+                var associationKeys = staged.Where(x => x.Item.UninspectedVideoBytes is null || x.Item.Kind == ImageKind.Companion)
+                    .SelectMany(x => AssociationKeys(Path.GetFileName(x.Item.FilePath))).ToHashSet(comparer);
+                if (associationKeys.Count == 0) continue;
                 var relativeParent = Path.GetDirectoryName(staged[0].Item.RelativePath) ?? "";
                 foreach (var sibling in siblings)
                 {
                     ct.ThrowIfCancellationRequested();
                     var name = Path.GetFileName(sibling);
                     if (selectedNames.Contains(name) || !AssociationKeys(name).Any(associationKeys.Contains) || Excluded(sibling)) continue;
+                    if (ListVideoWithoutInspection(name) && !IsMovie(name)) continue;
                     var candidate = await InspectAsync(sibling, Path.Combine(relativeParent, name), false, ct).ConfigureAwait(false);
                     if (candidate is not null) staged.Add(candidate);
                 }
@@ -240,25 +254,25 @@ public static partial class FileInventory
                     if (directory.Identity is { } identity && !directoryIds.Add(identity)) continue;
                     directories.Add(directory);
                     var siblings = new List<string>();
-                    foreach (var child in Directory.EnumerateFileSystemEntries(path))
+                    foreach (var entry in EnumerateDirectory(path))
                     {
                         ct.ThrowIfCancellationRequested();
-                        if (Excluded(child)) continue;
-                        var attributes = FilePaths.Attributes(child);
-                        if (attributes is null) continue;
-                        if (attributes.Value.HasFlag(FileAttributes.ReparsePoint) || attributes.Value.HasFlag(FileAttributes.Device))
+                        var child = entry.Path;
+                        // The parent already passed the output-root exclusion.
+                        if (output is not null && FilePaths.SamePath(child, output)) continue;
+                        if ((entry.Attributes & (FileAttributes.ReparsePoint | FileAttributes.Device)) != 0)
                         {
                             issues.Add(new InventoryIssue(child, "Skipped a reparse point or device."));
                             siblings.Add(child);
                             continue;
                         }
-                        if (attributes.Value.HasFlag(FileAttributes.Directory))
+                        if ((entry.Attributes & FileAttributes.Directory) != 0)
                         {
                             if (recursive) pending.Push(child);
                             continue;
                         }
                         siblings.Add(child);
-                        await AddEntryAsync(child, Relative(root, child, includeRoot), true, ct, parentGuarded: true).ConfigureAwait(false);
+                        await AddEntryAsync(child, Relative(root, child, includeRoot), ct, listedBytes: entry.Bytes, parentGuarded: true).ConfigureAwait(false);
                     }
                     folderEntries[folderKey] = siblings.ToArray();
                 }
@@ -266,10 +280,23 @@ public static partial class FileInventory
             }
         }
 
-        private async Task AddEntryAsync(string path, string relative, bool selected, CancellationToken ct, bool parentGuarded = false)
+        private async Task AddEntryAsync(string path, string relative, CancellationToken ct, long? listedBytes = null, bool parentGuarded = false)
         {
             if (!entryKeys.Add(Key(path))) return;
-            var entry = await InspectAsync(path, relative, selected, ct, parentGuarded).ConfigureAwait(false);
+            Entry? entry;
+            if (ListVideoWithoutInspection(path))
+            {
+                try
+                {
+                    var movie = IsMovie(path);
+                    var bytes = listedBytes ?? new FileInfo(path).Length;
+                    entry = new Entry(new InventoryItem(relative, path, movie ? ImageKind.Companion : ImageKind.OtherFile, null,
+                        "Video excluded by file handling rules without opening its contents.",
+                        CompanionStatus: movie ? CompanionStatus.Unmatched : CompanionStatus.None) { UninspectedVideoBytes = bytes });
+                }
+                catch (Exception ex) when (FilePaths.Recoverable(ex)) { issues.Add(new InventoryIssue(path, ex.Message)); return; }
+            }
+            else entry = await InspectAsync(path, relative, true, ct, parentGuarded).ConfigureAwait(false);
             if (entry is null) return;
             entries.Add(entry);
             progress?.Report(++discovered);
@@ -288,8 +315,6 @@ public static partial class FileInventory
                 var stamp = fingerprint == Fingerprint.None ? FilePaths.ReadStamp(file, path) :
                     await FileSnapshot.CaptureAsync(file, path, fingerprint == Fingerprint.Full, ct,
                         streams: fingerprint == Fingerprint.Full).ConfigureAwait(false);
-                if (mayRemoveSources && !stamp.HasStableStamp)
-                    stamp = await FileSnapshot.CaptureAsync(file, path, true, ct, fingerprint: false, streams: true).ConfigureAwait(false);
                 var header = new byte[(int)Math.Min(stamp.Bytes, HeaderBytes)];
                 await file.ReadExactlyAsync(header, ct).ConfigureAwait(false);
                 if (fingerprint == Fingerprint.None && !stamp.MatchesStamp(FilePaths.ReadStamp(file, path)))
@@ -303,6 +328,12 @@ public static partial class FileInventory
                     reason = "The extension indicates an image, but its signature could not be verified.";
                 }
                 if (kind == ImageKind.Uncertain && reason is null) reason = "The header may identify an image. The file is protected.";
+                if (kind != ImageKind.Uncertain && !stamp.HasStableStamp && mayRemoveSource?.Invoke(path) == true)
+                {
+                    var verified = await FileSnapshot.CaptureAsync(file, path, true, ct, fingerprint: false, streams: true).ConfigureAwait(false);
+                    if (!stamp.MatchesStamp(verified)) throw new IOException("The file changed during inspection.");
+                    stamp = verified;
+                }
                 return new Entry(new InventoryItem(relative, path, kind, stamp, reason,
                     CompanionStatus: isCompanion ? CompanionStatus.Unmatched : CompanionStatus.None, IsSelected: selected));
             }
@@ -330,6 +361,13 @@ public static partial class FileInventory
                     continue;
                 }
                 if (!sidecar.Item.IsSelected && possible.All(x => !x.Item.IsSelected)) continue;
+                if (sidecar.Item.UninspectedVideoBytes is { } bytes && possible.Length == 1 && possible[0].Item.Snapshot is not null)
+                {
+                    var inspected = await InspectAsync(sidecar.Item.FilePath, sidecar.Item.RelativePath, sidecar.Item.IsSelected, ct).ConfigureAwait(false);
+                    if (inspected is not null)
+                        sidecar.Item = inspected.Item.Snapshot is null ? inspected.Item with { UninspectedVideoBytes = bytes } : inspected.Item;
+                    else sidecar.Item = sidecar.Item with { Reason = "The possible video companion is no longer available." };
+                }
                 var group = possible[0].Item.GroupId ?? possible[0].Item.FilePath;
                 var status = possible.Length == 1 && possible[0].Item.Snapshot is not null && sidecar.Item.Snapshot is not null
                     ? CompanionStatus.Confirmed : CompanionStatus.Ambiguous;
@@ -350,6 +388,8 @@ public static partial class FileInventory
                 membersByGroup.Add(group, groupMembers);
             }
         }
+
+        private bool ListVideoWithoutInspection(string path) => skipVideos && VideoExtensions.Contains(Path.GetExtension(path));
 
         private bool Excluded(string path) => output is not null && (FilePaths.SamePath(path, output) || FilePaths.IsUnder(path, output));
 

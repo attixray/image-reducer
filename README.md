@@ -96,7 +96,7 @@ $version = ([xml](Get-Content Directory.Build.props -Raw)).Project.PropertyGroup
 ./scripts/Build-Installer.ps1 -Version $version -SkipNativeBuild
 ```
 
-The output is in `artifacts/velopack/<version>/`. For each published release, tag its source commit as `v<version>` and attach the installer, portable ZIP, `releases.win-x64.json` and its referenced full `.nupkg` to the same GitHub release. Keep the package ID and channel stable and increment the version for each update. The notice in a published distribution points recipients to that tag. For a local build without a published tag, add `-LocalBuild` to keep the source link at the repository home page.
+The output is in `artifacts/velopack/<version>/`. Tag the source commit as `v<version>` and attach the installer, portable ZIP, `releases.win-x64.json` and its referenced full `.nupkg` to the GitHub release. Once the new release is available, remove superseded `Setup.exe` downloads from older releases. Keep their portable archives, update packages, feeds and source tags. Keep the package ID and channel stable and increment the version for each update. The notice in a published distribution points recipients to that tag. For a local build without a published tag, add `-LocalBuild` to keep the source link at the repository home page.
 
 ## Verify the build
 

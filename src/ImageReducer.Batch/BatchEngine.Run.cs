@@ -113,9 +113,8 @@ public sealed partial class BatchEngine
             {
                 foreach (var file in group.Members)
                     if (selected[file.FilePath].Action is "Process" or "Transfer" &&
-                        WindowsRecycle.UnavailableReason(file.FilePath) is { } reason)
-                        return Task.FromResult<EarlyConflict?>(new(file.FilePath, null,
-                            reason + " Move requires recycling or explicitly choosing Permanently delete. Nothing was written."));
+                        WindowsRecycle.MoveUnavailableReason(file.FilePath) is { } reason)
+                        return Task.FromResult<EarlyConflict?>(new(file.FilePath, null, reason + " Nothing was written."));
             }
             return group.Members.Length == 1
                 ? CheckBeforeEncodingAsync(group.Members[0], selected[group.Members[0].FilePath])
@@ -301,7 +300,7 @@ public sealed partial class BatchEngine
         {
             var done = results.Select(r => r.Path).ToHashSet(StringComparer.Ordinal);
             results.AddRange(plan.Inventory.Items.Where(i => !done.Contains(i.FilePath)).Select(i =>
-                new ResultRow(i.FilePath, null, "Canceled", "Canceled before publication.", i.Snapshot?.Bytes ?? 0, 0, 0)));
+                new ResultRow(i.FilePath, null, "Canceled", "Canceled before publication.", i.Bytes, 0, 0)));
         }
         results.AddRange(plan.Inventory.Issues.Select(i => new ResultRow(i.Path, null, "Skipped", i.Reason, 0, 0, 0)));
         Report(canceled ? "Canceled" : "Complete", canceled ? finished : plan.Rows.Count, "");
@@ -382,7 +381,7 @@ public sealed partial class BatchEngine
             catch (Exception ex) when (FileError(ex))
             {
                 foreach (var item in members)
-                    completed.Add(new(item.FilePath, null, "Failed", ex.Message, item.Snapshot?.Bytes ?? 0, 0, 0));
+                    completed.Add(new(item.FilePath, null, "Failed", ex.Message, item.Bytes, 0, 0));
             }
             lock (progressLock)
             {

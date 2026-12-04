@@ -144,8 +144,8 @@ public sealed class SafeFilePublisher : IAsyncDisposable
             ConfirmCompanionsUnchanged(work);
             foreach (var member in work)
                 if (member.Disposition == SourceDisposition.Recycle && member.Request.Mode is PublicationMode.MoveOriginal or PublicationMode.EncodedMove &&
-                    WindowsRecycle.UnavailableReason(member.SourcePath) is { } reason)
-                    throw new PublicationSkippedException(reason + " Move requires recycling or explicitly choosing Permanently delete.");
+                    WindowsRecycle.MoveUnavailableReason(member.SourcePath) is { } reason)
+                    throw new PublicationSkippedException(reason);
             await ApproveConflictsAsync().ConfigureAwait(false);
             journal ??= new FileJournal(journalPath);
             for (var index = 0; index < work.Count; index++)

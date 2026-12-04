@@ -28,12 +28,16 @@ public sealed partial class BatchEngine
     {
         if (settings.Mode != "inplace" && string.IsNullOrWhiteSpace(settings.OutputFolder))
             settings = settings with { OutputFolder = Path.Combine(Path.GetTempPath(), "ImageReducer-Sample-" + Guid.NewGuid().ToString("N")) };
-        var plan = await ScanAsync(settings, profile, progress, ct);
+        var plan = await CreatePlanAsync(settings, profile, progress, ct, forSample: true);
         plan.SampleOnly = true;
         return plan;
     }
 
-    public Task<BatchPlan> ScanAsync(BatchSettings settings, ProcessingProfile profile, IProgress<BatchProgress>? progress, CancellationToken ct)
+    public Task<BatchPlan> ScanAsync(BatchSettings settings, ProcessingProfile profile, IProgress<BatchProgress>? progress, CancellationToken ct) =>
+        CreatePlanAsync(settings, profile, progress, ct, forSample: false);
+
+    private static Task<BatchPlan> CreatePlanAsync(BatchSettings settings, ProcessingProfile profile, IProgress<BatchProgress>? progress,
+        CancellationToken ct, bool forSample)
     {
         profile.Validate();
         if (settings.Mode is not ("copy" or "move" or "inplace")) throw new ArgumentException("Choose a valid processing mode.");
@@ -45,18 +49,30 @@ public sealed partial class BatchEngine
             ExcludedPaths = Array.AsReadOnly(settings.ExcludedPaths.Select(Path.GetFullPath).ToArray()),
             OutputFolder = settings.Mode == "inplace" ? null : Path.GetFullPath(settings.OutputFolder!)
         };
-        return Task.Run(() => ScanCoreAsync(snapshot, profile, progress, ct), ct);
+        return Task.Run(() => ScanCoreAsync(snapshot, profile, progress, ct, forSample), ct);
     }
 
-    private static async Task<BatchPlan> ScanCoreAsync(BatchSettings settings, ProcessingProfile profile, IProgress<BatchProgress>? progress, CancellationToken ct)
+    private static async Task<BatchPlan> ScanCoreAsync(BatchSettings settings, ProcessingProfile profile, IProgress<BatchProgress>? progress,
+        CancellationToken ct, bool forSample)
     {
         using var cpuLimit = WorkerCpuLimit.Create(settings.MaxCpuCores);
         string folder = "";
         int discovered = 0;
+        bool skipVideos = !forSample && (settings.Mode == "inplace" ? !settings.RecycleOtherFiles :
+            !profile.TransferOtherFiles || profile.Privacy != "none");
+        var recycleBlocks = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+        string? MoveRecycleBlock(string path)
+        {
+            if (forSample || settings.Mode != "move" || settings.PermanentDelete) return null;
+            var volume = Path.GetPathRoot(path)!;
+            if (!recycleBlocks.TryGetValue(volume, out var reason))
+                recycleBlocks[volume] = reason = WindowsRecycle.MoveUnavailableReason(path);
+            return reason;
+        }
         var inventory = await FileInventory.ScanForReviewAsync(settings.Sources, settings.OutputFolder, settings.Recursive,
             new InlineProgress<int>(n => { discovered = n; progress?.Report(new("Discovering", n, 0, folder)); }), ct,
             new InlineProgress<string>(path => { folder = path; progress?.Report(new("Discovering", discovered, 0, folder)); }),
-            mayRemoveSources: settings.Mode != "copy");
+            mayRemoveSource: path => !forSample && settings.Mode != "copy" && MoveRecycleBlock(path) is null, skipVideos: skipVideos);
         var excluded = settings.ExcludedPaths.ToHashSet(StringComparer.Ordinal);
         bool Excluded(InventoryItem item)
         {
@@ -72,9 +88,10 @@ public sealed partial class BatchEngine
         inventory = inventory with { Items = scanned.Where(i => included.Contains(i.FilePath) ||
             !i.IsSelected && i.GroupId is not null && includedGroups.Contains(i.GroupId) && !Excluded(i)).ToArray() };
         var nameOwners = settings.Mode == "inplace" ? scanned : inventory.Items;
-        var originalNames = FileInventory.ReserveDestinations(inventory, inventory.Items
+        var destinationCandidates = inventory.Items.Where(item => item.UninspectedVideoBytes is null).ToArray();
+        var originalNames = FileInventory.ReserveDestinations(inventory, destinationCandidates
             .Select(x => new DestinationRequest(x.FilePath, x.RelativePath, true)).ToArray(), nameOwners).ToDictionary(x => x.FilePath);
-        var convertedNames = FileInventory.ReserveDestinations(inventory, inventory.Items.Select(x => {
+        var convertedNames = FileInventory.ReserveDestinations(inventory, destinationCandidates.Select(x => {
             var format = TargetFormat(x.Kind, profile);
             var relative = format is null ? x.RelativePath : Path.ChangeExtension(x.RelativePath, format == "jpeg" ? ".jpg" : "." + format);
             return new DestinationRequest(x.FilePath, relative, format == null);
@@ -82,7 +99,7 @@ public sealed partial class BatchEngine
         await using var worker = new WorkerClient(settings.Background, cpuLimit: cpuLimit);
         var images = new Dictionary<string, ImageInspection>(StringComparer.Ordinal);
         var rows = new List<PlanRow>(inventory.Items.Count);
-        int index = 0;
+        int index = 0, moveBlocked = 0;
         foreach (var item in inventory.Items)
         {
             ct.ThrowIfCancellationRequested();
@@ -92,10 +109,23 @@ public sealed partial class BatchEngine
             var converted = convertedNames.GetValueOrDefault(item.FilePath)?.RelativePath;
             string action = "Skip", reason;
             int width = 0, height = 0, plannedWidth = 0, plannedHeight = 0;
+            bool transferUnchanged = original != null && profile.Privacy == "none" && (item.Kind switch
+            {
+                ImageKind.Companion => item.CompanionStatus == CompanionStatus.Confirmed && item.GroupId != null,
+                ImageKind.OtherImage => profile.TransferOtherImages,
+                ImageKind.OtherFile => profile.TransferOtherFiles,
+                _ => false
+            });
             if (item.Snapshot == null || item.Kind == ImageKind.Uncertain)
                 reason = item.Reason ?? "The file could not be identified safely.";
             else if (item.CompanionStatus == CompanionStatus.Ambiguous)
                 reason = "The companion association is ambiguous. Retain the group.";
+            else if ((transferUnchanged || IsSupported(item.Kind) && (original != null || converted != null)) &&
+                MoveRecycleBlock(item.FilePath) is { } blocked)
+            {
+                reason = blocked;
+                moveBlocked++;
+            }
             else if (IsSupported(item.Kind))
             {
                 try
@@ -145,12 +175,12 @@ public sealed partial class BatchEngine
                 reason = recycle ? "This unrelated file is scheduled for the Recycle Bin." : "Leave the source unchanged.";
             }
             else if (profile.Privacy != "none") reason = "Metadata removal cannot be verified for this passthrough file.";
-            else if (original != null && (item.Kind == ImageKind.OtherImage ? profile.TransferOtherImages : profile.TransferOtherFiles))
+            else if (transferUnchanged)
             {
                 action = "Transfer"; reason = "Transfer byte for byte according to the file handling rule.";
             }
             else reason = original == null ? "The destination name is unavailable." : "Excluded by the file handling rule.";
-            rows.Add(new(item.FilePath, item.RelativePath, Kind(item.Kind), action, reason, item.Snapshot?.Bytes ?? 0, width, height)
+            rows.Add(new(item.FilePath, item.RelativePath, Kind(item.Kind), action, reason, item.Bytes, width, height)
             { ProposedOutput = action == "Process" ? converted ?? original : action == "Transfer" ? original : null,
                 OriginalName = original, ConvertedName = converted, PlannedWidth = plannedWidth, PlannedHeight = plannedHeight });
         }
@@ -167,13 +197,16 @@ public sealed partial class BatchEngine
         }
         rows.AddRange(inventory.Issues.Select(i => new PlanRow(i.Path, i.Path, "uncertain", "Skip", i.Reason, 0)));
         progress?.Report(new("Review ready", index, index, ""));
-        return new(settings, profile, inventory, images, rows, Risks(settings, profile, rows, images)) { RetriedSources = worker.RetriedSources };
+        return new(settings, profile, inventory, images, rows, Risks(settings, profile, rows, images, moveBlocked)) { RetriedSources = worker.RetriedSources };
     }
 
     private static List<string> Risks(BatchSettings s, ProcessingProfile p, List<PlanRow> rows,
-        IReadOnlyDictionary<string, ImageInspection> images)
+        IReadOnlyDictionary<string, ImageInspection> images, int moveBlocked)
     {
         var risks = new List<string>();
+        if (moveBlocked > 0)
+            risks.Add($"Move will skip {moveBlocked:N0} of the reviewed files because the Recycle Bin is unavailable at their source. " +
+                "Under File handling, choose Copy to convert and keep the originals, or choose Permanently delete to move them.");
         var process = rows.Where(r => r.Action == "Process").ToList();
         int resize = process.Count(r => r.Width != r.PlannedWidth || r.Height != r.PlannedHeight);
         if (resize > 0) risks.Add($"{resize:N0} images may be downscaled. Resolution limits are {(p.RequireLimits ? "mandatory" : "subject to the savings thresholds")}.");
@@ -195,10 +228,8 @@ public sealed partial class BatchEngine
             risks.Add($"{removals:N0} originals may be {(s.PermanentDelete ? "permanently deleted" : "sent to the Recycle Bin")} after verified publication.");
         int misc = rows.Count(r => r.Action == "Recycle");
         if (misc > 0) risks.Add($"{misc:N0} unrelated files will be sent to the Recycle Bin.");
-        if ((s.Mode != "copy" && !s.PermanentDelete) || misc > 0)
+        if ((s.Mode != "copy" && !s.PermanentDelete && removals > 0) || misc > 0)
             risks.Add("Recycled files occupy space until you empty the Recycle Bin. You can empty it during conversion.");
-        if (s.Mode == "move" && !s.PermanentDelete)
-            risks.Add("Move skips files it already knows it cannot recycle and never permanently deletes an original without that setting.");
         if (s.RemoveEmptyFolders && s.Mode != "copy") risks.Add("Source subfolders left empty by this run may be removed.");
         int skip = rows.Count(r => r.Action == "Skip");
         if (skip > 0) risks.Add($"{skip:N0} items will be skipped. See the file list for reasons.");

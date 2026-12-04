@@ -14,11 +14,13 @@ internal static class Integration
         var file = Path.Combine(sources, "tó.jpeg");
         await File.WriteAllBytesAsync(file, Jpeg);
         await VerifyDeferredContentChecksAsync(fixture.Path);
+        await VerifySkippedVideosAsync(fixture.Path);
         var digest = SHA256.HashData(Jpeg);
         var engine = new BatchEngine(Path.Combine(fixture.Path, "journal"));
         var copy = new BatchSettings { Mode = "copy", Sources = [file], OutputFolder = Path.Combine(fixture.Path, "output"),
             PreventSleep = false, MaxCpuCores = maxCpuCores };
         var archive = Presets.All.Single(x => x.Name == "Lossless JXL Archive") with { ForceFormat = true, JxlEffort = 3 };
+        await VerifyUnavailableMoveReviewAsync(fixture.Path, engine, archive);
         var plan = await engine.ScanAsync(copy, archive, null, default);
         var row = plan.Rows.Single();
         Check(row.Action == "Process" && row.Width == 64 && row.Height == 48, "Unicode input inspection: " + row.Reason);
@@ -402,17 +404,50 @@ internal static class Integration
         {
             Check(report.Rows.Single(r => Path.GetFileName(r.Path) == "z.jpg").SourceDisposed &&
                 report.Volumes.Single().RemovedBytes == Jpeg.Length, "Move did not report the removed original.");
-            if (WindowsRecycle.Availability(source) != RecycleAvailability.Available)
-            {
-                var unavailable = settings with { Sources = [Path.Combine(source, "a.jpg")], PermanentDelete = false,
-                    OutputFolder = Path.Combine(root, "move-unavailable") };
-                var blocked = await engine.RunAsync(await engine.ScanAsync(unavailable, profile, null, default), true, null, default);
-                Check(blocked.Rows.Single().Outcome == "Skipped" && blocked.Rows.Single().Reason.Contains("Move requires recycling") &&
-                    File.Exists(unavailable.Sources.Single()) && !Directory.Exists(unavailable.OutputFolder),
-                    "Move with unavailable recycling must retain the original and avoid writing a duplicate.");
-            }
         }
         Console.WriteLine($"{namePrefix}: a non-conflicting file completed with one worker and an unanswered prompt.");
+    }
+
+    private static async Task VerifyUnavailableMoveReviewAsync(string root, BatchEngine engine, ProcessingProfile profile)
+    {
+        if (WindowsRecycle.MoveUnavailableReason(root) is not { } unavailable) return;
+        var source = Directory.CreateDirectory(Path.Combine(root, "move-recycle-source")).FullName;
+        var inputs = new[] { Path.Combine(source, "a.jpg"), Path.Combine(source, "b.jpg") };
+        foreach (var input in inputs) await File.WriteAllBytesAsync(input, Jpeg);
+        await File.WriteAllTextAsync(Path.Combine(source, "notes.txt"), "No transfer requested.");
+        var settings = new BatchSettings { Sources = [source], OutputFolder = Path.Combine(root, "move-recycle-output"),
+            Mode = "move", PreventSleep = false };
+        profile = profile with { TransferOtherFiles = false };
+
+        var blocked = await engine.ScanAsync(settings, profile, null, default);
+        Check(blocked.Rows.Count == 3 && blocked.Rows.All(row => row.Action == "Skip") && blocked.Images.Count == 0 &&
+            blocked.Rows.Where(row => inputs.Contains(row.Path)).All(row => row.Reason == unavailable && row.ProposedOutput is null),
+            "Review must show that otherwise eligible JPEGs will be skipped before encoding when Move cannot recycle them.");
+        Check(blocked.Risks.Any(risk => risk.Contains("Move will skip 2") && risk.Contains("choose Copy") && risk.Contains("Permanently delete")) &&
+            !blocked.RiskGroups.Any(group => group.Title == "Possible original removal"),
+            "Review must explain the affected count and the ways to proceed.");
+        var skipped = await engine.RunAsync(blocked, true, null, default);
+        Check(skipped.Rows.All(row => row.Outcome == "Skipped" && row.Destination is null) &&
+            inputs.All(File.Exists) && !Directory.Exists(settings.OutputFolder), "Blocked Move changed the source or wrote a duplicate.");
+
+        var samplePlan = await engine.ScanForSampleAsync(settings with { Sources = [inputs[0]] }, profile, null, default);
+        using (var sample = await engine.SampleAsync(samplePlan, [inputs[0]], null, default))
+            Check(sample.Items.Single().OutputImage?.Format == "jxl", "A non-destructive comparison should still work in Move mode.");
+
+        var copyPlan = await engine.ScanAsync(settings with { Mode = "copy" }, profile, null, default);
+        var copied = await engine.RunAsync(copyPlan, true, null, default);
+        Check(copied.Rows.Count(row => row.Outcome == "Published" && row.Destination?.EndsWith(".jxl") == true) == 2 &&
+            inputs.All(File.Exists), "Copy should convert the same JPEGs and retain both originals.");
+
+        if (OperatingSystem.IsWindows())
+        {
+            var movePlan = await engine.ScanAsync(settings with { PermanentDelete = true,
+                OutputFolder = Path.Combine(root, "move-permanent-output") }, profile, null, default);
+            var moved = await engine.RunAsync(movePlan, true, null, default);
+            Check(moved.Rows.Count(row => row.Outcome == "Published" && row.SourceDisposed) == 2 && !inputs.Any(File.Exists),
+                "Explicit permanent removal should move the verified conversions.");
+        }
+        Console.WriteLine("Unavailable source recycling is shown in Review, while Compare, Copy and an explicitly approved permanent Move still work.");
     }
 
     private static async Task VerifyDeferredOverwriteAsync(string root, BatchEngine engine, ProcessingProfile profile)
@@ -582,6 +617,62 @@ internal static class Integration
         Check(moved.Outcome == "Published" && moved.SourceDisposed && !File.Exists(source) && moved.Destination is not null &&
             File.ReadAllBytes(moved.Destination).SequenceEqual(payload), "Unchanged Move did not verify and remove its source during transfer: " + moved.Reason);
         Console.WriteLine("Metadata-only review, optional Copy checksum, same-size source change and verified Move passed.");
+    }
+
+    private static async Task VerifySkippedVideosAsync(string root)
+    {
+        var folder = Directory.CreateDirectory(Path.Combine(root, "video-review")).FullName;
+        var mp4 = Path.Combine(folder, "unrelated.MP4");
+        var mov = Path.Combine(folder, "unrelated.mov");
+        var photo = Path.Combine(folder, "live.jpg");
+        var companion = Path.Combine(folder, "live.mov");
+        var disguised = Path.Combine(folder, "looks-like-video.mp4");
+        await File.WriteAllBytesAsync(mp4, "video"u8.ToArray());
+        await File.WriteAllBytesAsync(mov, "standalone"u8.ToArray());
+        var identifier = Guid.NewGuid().ToString();
+        await File.WriteAllBytesAsync(photo, [.. Jpeg, .. System.Text.Encoding.ASCII.GetBytes("apple-fi:AssetIdentifier " + identifier)]);
+        await File.WriteAllTextAsync(companion, "com.apple.quicktime.content.identifier " + identifier);
+        await File.WriteAllBytesAsync(disguised, Jpeg);
+
+        var engine = new BatchEngine(Path.Combine(root, "video-journal"));
+        var settings = new BatchSettings { Sources = [folder], OutputFolder = Path.Combine(root, "video-output"), PreventSleep = false };
+        var profile = new ProcessingProfile { TransferOtherFiles = false };
+        var copy = await WithLockedVideos(() => engine.ScanAsync(settings, profile, null, default));
+        CheckSkipped(copy);
+        Check(new[] { photo, companion }.All(path => copy.Rows.Single(row => row.Path == path).Action == "Transfer") &&
+            copy.Inventory.Items.Where(item => item.FilePath == photo || item.FilePath == companion)
+                .All(item => item.CompanionStatus == CompanionStatus.Confirmed && item.Snapshot is not null),
+            "A matching Live Photo companion must still be inspected and transferred with its photo.");
+        var move = await WithLockedVideos(() => engine.ScanAsync(settings with { Mode = "move", PermanentDelete = true }, profile, null, default));
+        CheckSkipped(move);
+        var inplace = await WithLockedVideos(() => engine.ScanAsync(settings with { Mode = "inplace" }, profile, null, default));
+        CheckSkipped(inplace);
+        var explicitVideo = await WithLockedVideos(() => engine.ScanAsync(settings with { Sources = [mp4, mov] }, profile, null, default));
+        CheckSkipped(explicitVideo);
+
+        var recycle = await engine.ScanAsync(settings with { Mode = "inplace", RecycleOtherFiles = true }, profile, null, default);
+        var protectedImage = recycle.Rows.Single(row => row.Path == disguised);
+        Check(protectedImage.Kind == "jpeg" && protectedImage.Action != "Recycle",
+            "The destructive other-files rule must still detect a JPEG with a video extension.");
+        var sample = await engine.ScanForSampleAsync(settings with { Sources = [disguised] }, profile, null, default);
+        Check(sample.Rows.Single().Kind == "jpeg", "Preview must still inspect the contents of an explicitly chosen file.");
+        Console.WriteLine("Skipped videos use directory metadata, related Live Photos still match, and destructive rules check signatures.");
+
+        async Task<BatchPlan> WithLockedVideos(Func<Task<BatchPlan>> run)
+        {
+            using var mp4Lock = new FileStream(mp4, FileMode.Open, FileAccess.Read, FileShare.None);
+            using var movLock = new FileStream(mov, FileMode.Open, FileAccess.Read, FileShare.None);
+            return await run();
+        }
+        void CheckSkipped(BatchPlan plan)
+        {
+            foreach (var (path, bytes) in new[] { (mp4, 5), (mov, 10) })
+            {
+                var row = plan.Rows.Single(candidate => candidate.Path == path);
+                Check(row.Action == "Skip" && row.Bytes == bytes && row.Reason.Contains("without opening its contents"),
+                    "Skipped standalone videos must use directory size without opening a locked file: " + row.Reason);
+            }
+        }
     }
 
     public static async Task ScanLargeAsync()

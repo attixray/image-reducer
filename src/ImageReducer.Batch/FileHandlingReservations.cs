@@ -10,6 +10,7 @@ public static partial class FileInventory
     internal static IReadOnlyList<DestinationReservation> ReserveDestinations(InventorySnapshot inventory,
         IReadOnlyList<DestinationRequest> requests, IReadOnlyList<InventoryItem> nameOwners)
     {
+        if (requests.Count == 0) return [];
         var items = inventory.Items.ToDictionary(x => x.FilePath, StringComparer.Ordinal);
         var cache = new DestinationPaths(inventory.OutputRoot);
         var originals = new Dictionary<string, List<string>>(StringComparer.Ordinal);
