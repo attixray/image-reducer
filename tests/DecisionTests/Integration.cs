@@ -13,6 +13,7 @@ internal static class Integration
         Directory.CreateDirectory(sources);
         var file = Path.Combine(sources, "tó.jpeg");
         await File.WriteAllBytesAsync(file, Jpeg);
+        await VerifyDeferredContentChecksAsync(fixture.Path);
         var digest = SHA256.HashData(Jpeg);
         var engine = new BatchEngine(Path.Combine(fixture.Path, "journal"));
         var copy = new BatchSettings { Mode = "copy", Sources = [file], OutputFolder = Path.Combine(fixture.Path, "output"),
@@ -541,6 +542,46 @@ internal static class Integration
     private static void Check(bool cond, string error)
     {
         if (!cond) throw new InvalidOperationException(error);
+    }
+
+    private static async Task VerifyDeferredContentChecksAsync(string root)
+    {
+        var folder = Directory.CreateDirectory(Path.Combine(root, "deferred-checks")).FullName;
+        var source = Path.Combine(folder, "unmodified.dat");
+        var payload = new byte[96 * 1024];
+        Array.Fill(payload, (byte)0x54);
+        await File.WriteAllBytesAsync(source, payload);
+        var engine = new BatchEngine(Path.Combine(folder, "journal"));
+        var profile = new ProcessingProfile { TransferOtherFiles = true };
+        foreach (bool verify in new[] { false, true })
+        {
+            var settings = new BatchSettings { Sources = [source], OutputFolder = Path.Combine(folder, "copy-" + verify), PreventSleep = false };
+            var plan = await engine.ScanAsync(settings, profile with { FullVerification = verify }, null, default);
+            Check(plan.Inventory.Items.Single().Snapshot is { Sha256: null, SampleSha256: null, NamedStreams: null },
+                "Copy review eagerly calculated a content fingerprint.");
+            var result = (await engine.RunAsync(plan, true, null, default)).Rows.Single();
+            Check(result.Outcome == "Published" && result.Destination is not null && File.ReadAllBytes(result.Destination).SequenceEqual(payload) &&
+                result.Reason.Contains("published and verified", StringComparison.Ordinal) == (verify || !OperatingSystem.IsWindows()),
+                "An unchanged copy did not respect optional content verification: " + result.Reason);
+        }
+        if (!OperatingSystem.IsWindows()) return;
+        var move = new BatchSettings { Mode = "move", PermanentDelete = true, Sources = [source],
+            OutputFolder = Path.Combine(folder, "move"), PreventSleep = false };
+        var stale = await engine.ScanAsync(move, profile with { FullVerification = false }, null, default);
+        var reviewed = stale.Inventory.Items.Single().Snapshot!;
+        Check(reviewed is { Sha256: null, SampleSha256: null, NamedStreams: null, Identity: not null },
+            "Move review eagerly calculated a content fingerprint.");
+        payload[0] = 0x55;
+        await File.WriteAllBytesAsync(source, payload);
+        File.SetLastWriteTimeUtc(source, reviewed.Times.ModifiedUtc);
+        var refused = (await engine.RunAsync(stale, true, null, default)).Rows.Single();
+        Check(refused.Outcome == "Failed" && File.Exists(source) && refused.Destination is null,
+            "Move failed to reject a same-size modification with a restored last-modified time: " + refused.Reason);
+        var updated = await engine.ScanAsync(move, profile with { FullVerification = false }, null, default);
+        var moved = (await engine.RunAsync(updated, true, null, default)).Rows.Single();
+        Check(moved.Outcome == "Published" && moved.SourceDisposed && !File.Exists(source) && moved.Destination is not null &&
+            File.ReadAllBytes(moved.Destination).SequenceEqual(payload), "Unchanged Move did not verify and remove its source during transfer: " + moved.Reason);
+        Console.WriteLine("Metadata-only review, optional Copy checksum, same-size source change and verified Move passed.");
     }
 
     public static async Task ScanLargeAsync()

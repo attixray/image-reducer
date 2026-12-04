@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.IO.Enumeration;
 using System.Text;
 using System.Text.RegularExpressions;
 
@@ -6,7 +7,7 @@ namespace ImageReducer.Batch.Files;
 
 public static partial class FileInventory
 {
-    private const int HeaderBytes = 16 * 1024;
+    private const int HeaderBytes = 4096;
     private const int CompanionBytes = 256 * 1024;
     private static readonly HashSet<string> OtherImageExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -18,14 +19,36 @@ public static partial class FileInventory
     /// <summary>A single folder maps its children to the output root. Independent folders in a mixed selection receive their own top-level leaf names.</summary>
     /// <remarks>Request full source verification before a plan that may remove large files. Read-only copy plans use bounded fingerprints.</remarks>
     public static Task<InventorySnapshot> ScanAsync(IReadOnlyList<string> sources, string? outputRoot, bool recursive,
-        IProgress<int>? progress, CancellationToken ct, IProgress<string>? folderProgress = null, bool fullSourceVerification = false) => Task.Run(async () =>
+        IProgress<int>? progress, CancellationToken ct, IProgress<string>? folderProgress = null, bool fullSourceVerification = false) =>
+        Task.Run(() => new Scan(sources, outputRoot, recursive, progress, folderProgress,
+            fullSourceVerification ? Fingerprint.Full : Fingerprint.Sampled).RunAsync(ct), ct);
+
+    internal static Task<InventorySnapshot> ScanForReviewAsync(IReadOnlyList<string> sources, string? outputRoot, bool recursive,
+        IProgress<int>? progress, CancellationToken ct, IProgress<string>? folderProgress, bool mayRemoveSources) =>
+        Task.Run(() => new Scan(sources, outputRoot, recursive, progress, folderProgress, Fingerprint.None, mayRemoveSources).RunAsync(ct), ct);
+
+    /// <summary>Lists source names and lengths from filesystem metadata for display.</summary>
+    public static Task<SourceListing> ListAsync(IReadOnlyList<string> sources, string? outputRoot, bool recursive,
+        CancellationToken ct) => Task.Run(() => new Scan(sources, outputRoot, recursive, null, null, Fingerprint.None).List(ct), ct);
+
+    public static Task<bool> IsPreviewableAsync(string path, CancellationToken ct) => Task.Run(async () =>
     {
-        var scan = new Scan(sources, outputRoot, recursive, progress, folderProgress, fullSourceVerification);
-        return await scan.RunAsync(ct).ConfigureAwait(false);
+        if (IsCompanionExtension(Path.GetExtension(path))) return false;
+        try
+        {
+            using var guard = FilePaths.GuardParent(path);
+            await using var file = FilePaths.OpenRead(path);
+            var header = new byte[(int)Math.Min(file.Length, HeaderBytes)];
+            await file.ReadExactlyAsync(header, ct).ConfigureAwait(false);
+            return Classify(header) is ImageKind.Jpeg or ImageKind.WebP or ImageKind.Jxl;
+        }
+        catch (Exception ex) when (FilePaths.Recoverable(ex)) { return false; }
     }, ct);
 
+    private enum Fingerprint { None, Sampled, Full }
+
     private sealed class Scan(IReadOnlyList<string> sources, string? outputRoot, bool recursive, IProgress<int>? progress,
-        IProgress<string>? folderProgress, bool fullSourceVerification)
+        IProgress<string>? folderProgress, Fingerprint fingerprint, bool mayRemoveSources = false)
     {
         private readonly string? output = string.IsNullOrWhiteSpace(outputRoot) ? null : FilePaths.Normalize(outputRoot);
         private readonly List<InventoryIssue> issues = [];
@@ -37,7 +60,8 @@ public static partial class FileInventory
         private readonly HashSet<FileIdentity> directoryIds = [];
         private int discovered;
 
-        internal async Task<InventorySnapshot> RunAsync(CancellationToken ct)
+        private (List<string> Folders, List<string> Files, Dictionary<string, string> Roots, bool IncludeRoot)
+            SelectSources(CancellationToken ct)
         {
             var selectedFiles = new List<string>();
             var selectedFolders = new List<string>();
@@ -70,12 +94,86 @@ public static partial class FileInventory
                 foreach (var candidates in independentFolders.GroupBy(Path.GetFileName, ComparerFor(output)).Where(x => x.Count() > 1))
                     issues.Add(new InventoryIssue(output, $"Selected folders share the output folder name «{candidates.Key}»: {string.Join(", ", candidates)}"));
             }
+            return (selectedFolders, selectedFiles, rootsByFolder, independentFolders.Length > 1);
+        }
+
+        internal SourceListing List(CancellationToken ct)
+        {
+            var (folders, files, roots, includeRoot) = SelectSources(ct);
+            var listed = new List<ListedSourceFile>();
+            var visited = new HashSet<string>(StringComparer.Ordinal);
+            var options = new EnumerationOptions { AttributesToSkip = 0, IgnoreInaccessible = false, BufferSize = 64 * 1024 };
+            foreach (var folder in folders)
+            {
+                var root = roots[Key(folder)];
+                var pending = new Stack<string>();
+                pending.Push(folder);
+                while (pending.TryPop(out var current))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (!visited.Add(Key(current)) || Excluded(current)) continue;
+                    try
+                    {
+                        if (FilePaths.Attributes(current) is not { } attributes ||
+                            (attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint | FileAttributes.Device)) != FileAttributes.Directory)
+                            throw new IOException("The folder is missing, a reparse point, or a device.");
+                        var entries = new FileSystemEnumerable<DirectoryEntry>(current, static (ref FileSystemEntry entry) =>
+                            new DirectoryEntry(entry.ToFullPath(), entry.Attributes, entry.IsDirectory ? 0 : entry.Length), options);
+                        foreach (var entry in entries)
+                        {
+                            ct.ThrowIfCancellationRequested();
+                            if (output is not null && FilePaths.SamePath(entry.Path, output)) continue;
+                            if ((entry.Attributes & (FileAttributes.ReparsePoint | FileAttributes.Device)) != 0)
+                            {
+                                issues.Add(new InventoryIssue(entry.Path, "Skipped a reparse point or device."));
+                                continue;
+                            }
+                            if ((entry.Attributes & FileAttributes.Directory) != 0)
+                            {
+                                if (recursive) pending.Push(entry.Path);
+                                continue;
+                            }
+                            Add(entry.Path, Relative(root, entry.Path, includeRoot), entry.Bytes);
+                        }
+                    }
+                    catch (Exception ex) when (FilePaths.Recoverable(ex)) { issues.Add(new InventoryIssue(current, ex.Message)); }
+                }
+            }
+            foreach (var path in files)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (entryKeys.Contains(Key(path))) continue;
+                try
+                {
+                    var info = new FileInfo(path);
+                    if ((info.Attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint | FileAttributes.Device)) != 0)
+                        throw new IOException("The selected path is no longer a regular file.");
+                    var root = FindSelectedRoot(path, roots);
+                    Add(path, root is null ? info.Name : Relative(root, path, includeRoot), info.Length);
+                }
+                catch (Exception ex) when (FilePaths.Recoverable(ex)) { issues.Add(new InventoryIssue(path, ex.Message)); }
+            }
+            ct.ThrowIfCancellationRequested();
+            return new SourceListing(listed.OrderBy(file => file.Path, StringComparer.OrdinalIgnoreCase).ToArray(), issues.ToArray());
+
+            void Add(string path, string relative, long bytes)
+            {
+                if (entryKeys.Add(Key(path)))
+                    listed.Add(new ListedSourceFile(path, relative, bytes, IsSupportedExtension(Path.GetExtension(path))));
+            }
+        }
+
+        private readonly record struct DirectoryEntry(string Path, FileAttributes Attributes, long Bytes);
+
+        internal async Task<InventorySnapshot> RunAsync(CancellationToken ct)
+        {
+            var (selectedFolders, selectedFiles, rootsByFolder, includeRoot) = SelectSources(ct);
             var selectedDirectoryEntries = new Dictionary<string, string[]>(StringComparer.Ordinal);
             foreach (var folder in selectedFolders)
             {
                 ct.ThrowIfCancellationRequested();
                 var root = rootsByFolder[Key(folder)];
-                await WalkAsync(folder, root, independentFolders.Length > 1, rootsByFolder, selectedDirectoryEntries, ct).ConfigureAwait(false);
+                await WalkAsync(folder, root, includeRoot, rootsByFolder, selectedDirectoryEntries, ct).ConfigureAwait(false);
             }
 
             foreach (var path in selectedFiles)
@@ -85,7 +183,7 @@ public static partial class FileInventory
                 var parent = Path.GetDirectoryName(path)!;
                 folderProgress?.Report(parent);
                 var root = FindSelectedRoot(path, rootsByFolder);
-                var relative = root is null ? Path.GetFileName(path) : Relative(root, path, independentFolders.Length > 1);
+                var relative = root is null ? Path.GetFileName(path) : Relative(root, path, includeRoot);
                 await AddEntryAsync(path, relative, true, ct).ConfigureAwait(false);
                 var parentKey = Key(parent);
                 if (selectedDirectoryEntries.ContainsKey(parentKey)) continue;
@@ -121,7 +219,7 @@ public static partial class FileInventory
 
             ct.ThrowIfCancellationRequested();
             return new InventorySnapshot(selectedFolders.Concat(selectedFiles).ToArray(), output, entries.Select(x => x.Item).ToArray(),
-                directories.ToArray(), issues.ToArray());
+                directories.ToArray(), issues.ToArray()) { MetadataOnlyReview = fingerprint == Fingerprint.None };
         }
 
         private async Task WalkAsync(string start, string root, bool includeRoot, IReadOnlyDictionary<string, string> rootsByFolder,
@@ -187,9 +285,15 @@ public static partial class FileInventory
                 if (attr is null || attr.Value.HasFlag(FileAttributes.Directory)) return null;
                 using var guard = parentGuarded ? null : FilePaths.GuardParent(path);
                 await using var file = FilePaths.OpenRead(path);
-                var stamp = await FileSnapshot.CaptureAsync(file, path, fullSourceVerification, ct, streams: fullSourceVerification).ConfigureAwait(false);
+                var stamp = fingerprint == Fingerprint.None ? FilePaths.ReadStamp(file, path) :
+                    await FileSnapshot.CaptureAsync(file, path, fingerprint == Fingerprint.Full, ct,
+                        streams: fingerprint == Fingerprint.Full).ConfigureAwait(false);
+                if (mayRemoveSources && !stamp.HasStableStamp)
+                    stamp = await FileSnapshot.CaptureAsync(file, path, true, ct, fingerprint: false, streams: true).ConfigureAwait(false);
                 var header = new byte[(int)Math.Min(stamp.Bytes, HeaderBytes)];
                 await file.ReadExactlyAsync(header, ct).ConfigureAwait(false);
+                if (fingerprint == Fingerprint.None && !stamp.MatchesStamp(FilePaths.ReadStamp(file, path)))
+                    throw new IOException("The file changed during inspection.");
                 var signature = Classify(header);
                 var kind = isCompanion ? ImageKind.Companion : signature;
                 string? reason = null;
@@ -402,7 +506,8 @@ public static partial class FileInventory
         {
             using var guard = FilePaths.GuardParent(item.FilePath);
             await using var file = FilePaths.OpenRead(item.FilePath);
-            var snapshot = await FileSnapshot.CaptureAsync(file, item.FilePath, item.Snapshot?.Sha256 is not null, ct).ConfigureAwait(false);
+            var snapshot = await FileSnapshot.CaptureAsync(file, item.FilePath, item.Snapshot?.Sha256 is not null, ct,
+                fingerprint: item.Snapshot?.SampleSha256 is not null).ConfigureAwait(false);
             if (item.Snapshot is null || !item.Snapshot.Matches(snapshot)) return null;
             var buffer = new byte[(int)Math.Min(CompanionBytes, file.Length)];
             await file.ReadExactlyAsync(buffer, ct).ConfigureAwait(false);

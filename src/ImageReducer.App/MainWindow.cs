@@ -35,6 +35,7 @@ internal sealed partial class MainWindow : Window
     private string? _notice;
     private bool _noticeWarning = true;
     private CancellationTokenSource? _inventoryCancel;
+    private CancellationTokenSource? _previewProbeCancel;
     private SourceFile? _focusedSourceFile;
     private StackPanel? _sourceBody;
     private ContentControl? _noticeHost;
@@ -69,7 +70,11 @@ internal sealed partial class MainWindow : Window
         ApplyTheme();
         WindowsWindowBehavior.FollowTitleBarTheme(this);
         ActualThemeVariantChanged += (_, _) => RenderWorkspace();
-        Closed += (_, _) => _inventoryCancel?.Cancel();
+        Closed += (_, _) =>
+        {
+            _inventoryCancel?.Cancel();
+            _previewProbeCancel?.Cancel();
+        };
         Opened += RecoverOnStartup;
         RenderWorkspace();
     }

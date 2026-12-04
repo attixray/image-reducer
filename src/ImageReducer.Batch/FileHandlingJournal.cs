@@ -189,24 +189,31 @@ internal sealed class FileJournal : IDisposable
         return null;
     }
 
-    internal static async Task CommitRenameAsync(string from, string to, FileSnapshot approved)
+    internal static async Task<FileSnapshot> CommitRenameAsync(string from, string to, FileSnapshot approved, bool reuseVerifiedStamp = false)
     {
         using var fromParent = FilePaths.GuardParent(from);
         using var toParent = FilePaths.GuardParent(to);
         if (OperatingSystem.IsWindows())
         {
             using var file = FilePaths.OpenRead(from, allowDeleteByHandle: true);
-            var current = await FileSnapshot.CaptureAsync(file, from, true, CancellationToken.None, streams: approved.NamedStreams is not null)
-                .ConfigureAwait(false);
-            if (!ProvenFile(approved, current)) throw new IOException("The staged file changed after verification.");
+            if (approved.Sha256 is null || reuseVerifiedStamp && approved.HasStableStamp)
+            {
+                if (!approved.HasStableStamp || !approved.MatchesStamp(FilePaths.ReadStamp(file, from)))
+                    throw new IOException("The staged file changed before publication.");
+            }
+            else
+            {
+                var current = await FileSnapshot.CaptureAsync(file, from, true, CancellationToken.None, fingerprint: false,
+                    streams: approved.NamedStreams is not null).ConfigureAwait(false);
+                if (!ProvenFile(approved, current)) throw new IOException("The staged file changed after verification.");
+            }
             FilePaths.RenameHandle(file.SafeFileHandle, to);
+            return FilePaths.ReadStamp(file, to);
         }
-        else
-        {
-            var current = await FileSnapshot.CaptureAsync(from, CancellationToken.None, approved.NamedStreams is not null).ConfigureAwait(false);
-            if (!ProvenFile(approved, current)) throw new IOException("The staged file changed after verification.");
-            File.Move(from, to, overwrite: false);
-        }
+        var snapshot = await FileSnapshot.CaptureAsync(from, CancellationToken.None, approved.NamedStreams is not null).ConfigureAwait(false);
+        if (!ProvenFile(approved, snapshot)) throw new IOException("The staged file changed after verification.");
+        File.Move(from, to, overwrite: false);
+        return snapshot;
     }
 
     internal static async Task<string?> RestoreDestinationAsync(Guid id, JournalMember member)

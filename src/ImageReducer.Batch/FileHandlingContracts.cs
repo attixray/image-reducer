@@ -18,13 +18,19 @@ public sealed partial record FileSnapshot(long Bytes, FileTimes Times, FileIdent
 public sealed record DirectorySnapshot(string Path, string RelativePath, FileTimes Times, FileIdentity? Identity, bool IsSelectedRoot);
 public sealed record InventoryIssue(string Path, string Reason);
 
+public sealed record ListedSourceFile(string Path, string RelativePath, long Bytes, bool HasPreviewExtension);
+public sealed record SourceListing(IReadOnlyList<ListedSourceFile> Files, IReadOnlyList<InventoryIssue> Issues);
+
 public sealed record InventoryItem(
     string RelativePath, string FilePath, ImageKind Kind, FileSnapshot? Snapshot, string? Reason = null,
     string? GroupId = null, CompanionStatus CompanionStatus = CompanionStatus.None, bool IsSelected = true);
 
 public sealed record InventorySnapshot(
     IReadOnlyList<string> Sources, string? OutputRoot, IReadOnlyList<InventoryItem> Items,
-    IReadOnlyList<DirectorySnapshot> Directories, IReadOnlyList<InventoryIssue> Issues);
+    IReadOnlyList<DirectorySnapshot> Directories, IReadOnlyList<InventoryIssue> Issues)
+{
+    internal bool MetadataOnlyReview { get; init; }
+}
 
 public sealed record DestinationRequest(string FilePath, string RelativePath, bool IsUnchanged);
 public sealed record DestinationReservation(string FilePath, string? RelativePath, string? Reason);
@@ -45,6 +51,7 @@ public sealed record PublicationRequest(
     bool AllowExplicitCompanionOmission = false, FileSnapshot? VerifiedSource = null)
 {
     internal DestinationApproval? ApprovedDestination { get; init; }
+    internal bool VerifyCopyContents { get; init; } = true;
 }
 
 public sealed record PublicationResult(

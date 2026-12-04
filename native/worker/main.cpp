@@ -80,28 +80,76 @@ Bytes readFile(const Path& path,const Stop& stop) {
     }
     return result;
 }
+void readInspectionBytes(std::ifstream& input, std::uint64_t offset, std::span<Byte> bytes, const Stop& stop) {
+    stop.check();
+    input.seekg(static_cast<std::streamoff>(offset),std::ios::beg);
+    input.read(reinterpret_cast<char*>(bytes.data()),static_cast<std::streamsize>(bytes.size()));
+    require(bool(input),"Image became unreadable during inspection");
+}
+
+std::uint64_t riffLength(ByteView bytes, std::size_t offset) {
+    return std::uint64_t(bytes[offset]) | (std::uint64_t(bytes[offset+1]) << 8) |
+           (std::uint64_t(bytes[offset+2]) << 16) | (std::uint64_t(bytes[offset+3]) << 24);
+}
+
+void inspectWebpOrientation(std::ifstream& input, ByteView head, Info& info, const Stop& stop) {
+    constexpr Byte exifFlag = 0x08;
+    if (!info.headerLimited || info.format != "webp" || !info.metadata.exif.empty() || head.size() <= 20 ||
+        std::string_view(reinterpret_cast<const char*>(head.data()+12),4) != "VP8X" || (head[20] & exifFlag) == 0) return;
+
+    // WebP can put EXIF after the compressed image. Skip chunk payloads while looking for orientation.
+    const auto end = riffLength(head,4) + 8;
+    constexpr std::string_view exifPrefix{"Exif\0\0",6};
+    constexpr std::uint64_t exifLimit = 1024 * 1024;
+    std::array<Byte,8> chunk{};
+    std::uint64_t offset = 12;
+    for (unsigned count = 0; offset + chunk.size() <= end && count < 256; ++count) {
+        if (offset + chunk.size() <= head.size())
+            std::copy_n(head.data() + static_cast<std::size_t>(offset),chunk.size(),chunk.begin());
+        else readInspectionBytes(input,offset,chunk,stop);
+        const auto size = riffLength(chunk,4);
+        const auto payload = offset + chunk.size();
+        const auto next = payload + size + (size & 1);
+        require(next <= end,"Truncated WebP chunk payload");
+        if (std::string_view(reinterpret_cast<const char*>(chunk.data()),4) == "EXIF") {
+            if (size == 0 || size > exifLimit) return;
+            Bytes exif(static_cast<std::size_t>(size));
+            readInspectionBytes(input,payload,exif,stop);
+            ByteView data(exif);
+            if (std::string_view(reinterpret_cast<const char*>(data.data()),data.size()).starts_with(exifPrefix))
+                data = data.subspan(exifPrefix.size());
+            info.orientation = exifOrientation(data);
+            info.metadata.exif.assign(data.begin(),data.end());
+            return;
+        }
+        offset = next;
+    }
+}
+
 Info inspectFile(const Path& path,const Stop& stop) {
     std::ifstream input(nativePath(path),std::ios::binary | std::ios::ate);
     require(bool(input),"Cannot open source for inspection");
     const auto length = input.tellg();
     require(length > 0 && static_cast<std::uint64_t>(length) <= fileLimit,"Image is empty or exceeds the worker file budget");
-    constexpr auto headSize = 1024ull * 1024;
-    constexpr auto tailSize = 64ull * 1024;
+    constexpr std::uint64_t initialSize = 4096;
+    constexpr std::uint64_t maxHeader = 1024 * 1024;
     const auto total = static_cast<std::uint64_t>(length);
-    Bytes head(static_cast<std::size_t>(std::min<std::uint64_t>(headSize,total)));
-    input.seekg(0);
-    stop.check();
-    input.read(reinterpret_cast<char*>(head.data()),static_cast<std::streamsize>(head.size()));
-    require(bool(input),"Image became unreadable during inspection");
-    Bytes tail;
-    if (total > head.size() && head[0] == 0xff && head[1] == 0xd8) {
-        tail.resize(static_cast<std::size_t>(std::min<std::uint64_t>(tailSize,total-head.size())));
-        input.seekg(-static_cast<std::streamoff>(tail.size()),std::ios::end);
-        stop.check();
-        input.read(reinterpret_cast<char*>(tail.data()),static_cast<std::streamsize>(tail.size()));
-        require(bool(input),"Image became unreadable during bounded trailer inspection");
+    const auto limit = std::min(maxHeader,total);
+    Bytes head;
+    Info result;
+    for (auto size = std::min(initialSize,limit);; size = std::min(size*4,limit)) {
+        const auto buffered = head.size();
+        head.resize(static_cast<std::size_t>(size));
+        readInspectionBytes(input,buffered,std::span(head).subspan(buffered),stop);
+        try {
+            result = inspect(head,total);
+            break;
+        } catch (const std::runtime_error&) {
+            if (size == limit) throw;
+        }
     }
-    return inspect(head,total,tail);
+    inspectWebpOrientation(input,head,result,stop);
+    return result;
 }
 void ensureStage(const Path& path) {
     require(path.is_absolute(),"The assigned staging directory must be an absolute path");

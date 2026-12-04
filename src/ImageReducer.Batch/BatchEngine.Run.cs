@@ -492,7 +492,8 @@ public sealed partial class BatchEngine
         };
         if (retain) removal = SourceDisposition.Keep;
         var request = new PublicationRequest(item, candidate, mode, name, removal, candidateSnapshot,
-            AllowExplicitCompanionOmission: settings.Mode == "copy" && plan.Profile.Privacy != "none", VerifiedSource: verifiedSource);
+            AllowExplicitCompanionOmission: settings.Mode == "copy" && plan.Profile.Privacy != "none", VerifiedSource: verifiedSource)
+        { VerifyCopyContents = plan.Profile.FullVerification };
         return new(request, null, reason);
     }
 
@@ -517,8 +518,10 @@ public sealed partial class BatchEngine
     {
         using var parent = FilePaths.GuardParent(row.Path);
         using var input = FilePaths.OpenRead(row.Path);
-        var current = await FileSnapshot.CaptureAsync(input, row.Path, true, ct);
-        if (!item.Snapshot!.Matches(current)) throw new IOException("Source changed after review. Scan again.");
+        var snapshot = item.Snapshot!;
+        var current = snapshot.Sha256 is null ? FilePaths.ReadStamp(input, row.Path) :
+            await FileSnapshot.CaptureAsync(input, row.Path, true, ct, fingerprint: false);
+        if (!snapshot.Matches(current)) throw new IOException("Source changed after review. Scan again.");
         var reviewed = plan.Images[row.Path];
         var evaluated = await worker.RequestAsync("process", row.Path, plan.Profile, temp, preview, (root, directory) =>
         {
@@ -548,26 +551,32 @@ public sealed partial class BatchEngine
             var decision = Decisions.Select(inspected, row.Bytes, plan.Profile, plan.Settings.Mode, all);
             return (Inspected: inspected, Decision: decision, Encoded: encoded, SourcePreview: sourcePreview, Warnings: warnings);
         }, ct, codecThreads, reportPhase);
+        if (!current.MatchesStamp(FilePaths.ReadStamp(input, row.Path))) throw new IOException("Source changed during processing. Scan again.");
         var winner = evaluated.Decision.Winner;
         var alternative = preview
             ? await FindUnresizedAlternativeAsync(Decisions.UnresizedAlternatives(evaluated.Inspected, plan.Profile, plan.Settings.Mode,
-                evaluated.Encoded, winner), winner, current, ct)
+                evaluated.Encoded, winner), winner, input, row.Path, current.Bytes, ct)
             : evaluated.Encoded.Where(c => c != winner).OrderBy(c => c.Bytes).FirstOrDefault();
         return new(evaluated.Decision, alternative, evaluated.SourcePreview, evaluated.Warnings, current);
     }
 
     private static async Task<Candidate?> FindUnresizedAlternativeAsync(IEnumerable<Candidate> candidates, Candidate? winner,
-        FileSnapshot source, CancellationToken ct)
+        FileStream input, string sourcePath, long sourceBytes, CancellationToken ct)
     {
+        FileSnapshot? source = null;
         FileSnapshot? winnerSnapshot = null;
         foreach (var candidate in candidates)
         {
-            bool matchesSourceSize = candidate.Bytes == source.Bytes;
+            bool matchesSourceSize = candidate.Bytes == sourceBytes;
             bool matchesWinnerSize = winner is { Kind: not "original" } && candidate.Bytes == winner.Bytes;
             if (matchesSourceSize || matchesWinnerSize)
             {
                 var snapshot = await FileSnapshot.CaptureAsync(candidate.Path, ct);
-                if (matchesSourceSize && snapshot.SameContent(source)) continue;
+                if (matchesSourceSize)
+                {
+                    source ??= await FileSnapshot.CaptureAsync(input, sourcePath, true, ct, fingerprint: false);
+                    if (snapshot.SameContent(source)) continue;
+                }
                 if (matchesWinnerSize)
                 {
                     winnerSnapshot ??= await FileSnapshot.CaptureAsync(winner!.Path, ct);

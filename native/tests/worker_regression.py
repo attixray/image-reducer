@@ -103,6 +103,12 @@ def run(binary, root, ffmpeg=None, cmyk_icc=None):
         assert (info["width"], info["height"], info["orientation"]) == (360, 640, 6), info
         assert not info["privacyClear"] and info["metadataPresent"], info
 
+        large_prefix = root / "jpeg-with-long-metadata.jpg"
+        padding = bytes(24 * 1024)
+        large_prefix.write_bytes(first[:2] + b"\xff\xef" + struct.pack(">H", len(padding)+2) + padding + first[2:])
+        expanded = worker.request("inspect", source=large_prefix)
+        assert (expanded["width"], expanded["height"], expanded["orientation"]) == (360, 640, 6), expanded
+
         out, stage = worker.encode(jpeg, preview=True, codec_threads=3, outputFormat="jxl", jxlEffort=3)
         reversible = candidate(out, "reversible")
         assert reversible, out
@@ -278,9 +284,10 @@ def run(binary, root, ffmpeg=None, cmyk_icc=None):
         motion = root / "motion-photo.jpg"
         tail = struct.pack(">I4s4sI4s", 20, b"ftyp", b"isom", 0, b"isom") + b"MotionPhoto trailer data" * 512
         motion.write_bytes(first + tail)
-        assert worker.request("inspect", source=motion)["motion"]
+        motion_review = worker.request("inspect", source=motion)
+        assert motion_review["headerLimited"] and not motion_review["motion"], motion_review
         direct, _ = worker.encode(motion, outputFormat="jxl", jxlEffort=3)
-        assert not direct["candidates"], direct
+        assert direct["sourceInfo"]["motion"] and not direct["candidates"], direct
         archived, _ = worker.encode(motion, outputFormat="jxl", jxlEffort=3, archiveMotion=True)
         archive = candidate(archived, "reversible")
         assert archive and archive["secondarySafe"], archived
@@ -297,6 +304,13 @@ def run(binary, root, ffmpeg=None, cmyk_icc=None):
         noise.save(large_jpeg,quality=100,subsampling=0)
         large_webp = root / "bounded.webp"
         noise.save(large_webp,lossless=True,method=0)
+        rotated_webp = root / "webp-with-late-exif.webp"
+        rotated_exif = Image.Exif()
+        rotated_exif[274] = 6
+        noise.save(rotated_webp,lossless=True,method=0,exif=rotated_exif)
+        assert rotated_webp.read_bytes().find(b"EXIF", 30) > 1024 * 1024
+        oriented = worker.request("inspect", source=rotated_webp)
+        assert (oriented["width"], oriented["height"], oriented["orientation"]) == (960, 1440, 6), oriented
         for path in (large_jpeg,large_webp):
             assert path.stat().st_size > 1024 * 1024
             header = worker.request("inspect", source=path, profile={"privacy":"all"})

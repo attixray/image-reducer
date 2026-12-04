@@ -36,6 +36,26 @@ async Task InventoryAndCopyAsync()
     File.SetLastWriteTimeUtc(jpg, stamp);
     Directory.SetLastWriteTimeUtc(photos, stamp);
 
+    SourceListing listed;
+    if (OperatingSystem.IsWindows())
+    {
+        using var locked = new FileStream(jpg, FileMode.Open, FileAccess.Read, FileShare.None);
+        listed = await FileInventory.ListAsync([source, photos, jpg], output, recursive: true, default);
+    }
+    else listed = await FileInventory.ListAsync([source, photos, jpg], output, recursive: true, default);
+    Expect(listed.Issues.Count == 0 && listed.Files.Count == 4,
+        "listing excludes the output, deduplicates nested selections and can list a file that cannot be opened");
+    var listedJpeg = listed.Files.Single(file => file.Path == jpg);
+    Expect(listedJpeg.Bytes == 4 && listedJpeg.RelativePath == Path.Combine("photos", picture) && !listedJpeg.HasPreviewExtension,
+        "listing obtains size and relative path without guessing a disguised image's type");
+    Expect(await FileInventory.IsPreviewableAsync(jpg, default) &&
+        !await FileInventory.IsPreviewableAsync(Path.Combine(photos, "other.dat"), default), "checks focused file signatures on demand");
+    var flat = await FileInventory.ListAsync([source], output, recursive: false, default);
+    Expect(flat.Files.Count == 0, "listing respects the subfolder setting");
+    var selected = await FileInventory.ListAsync([source, jpg], output, recursive: false, default);
+    Expect(selected.Files.Count == 1 && selected.Files[0].RelativePath == Path.Combine("photos", picture),
+        "listing includes an explicit file under an unexpanded subfolder");
+
     var inventory = await ScanAsync([source], output);
     Expect(inventory.Issues.Count == 0, Describe(inventory));
     Expect(inventory.Items.Count == 4, Describe(inventory));

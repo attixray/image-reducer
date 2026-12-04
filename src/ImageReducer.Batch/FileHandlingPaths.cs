@@ -11,18 +11,25 @@ public sealed partial record FileSnapshot
     internal const int FullFingerprintLimit = 16 * 1024;
     public static Task<FileSnapshot> CaptureAsync(string path, CancellationToken ct = default) => CaptureAsync(path, ct, false);
 
-    internal static async Task<FileSnapshot> CaptureAsync(string path, CancellationToken ct, bool streams)
+    internal static async Task<FileSnapshot> CaptureAsync(string path, CancellationToken ct, bool streams,
+        bool digest = true, bool fingerprint = true)
     {
         path = FilePaths.Normalize(path);
         using var guard = FilePaths.GuardParent(path);
         await using var file = FilePaths.OpenRead(path);
-        return await CaptureAsync(file, path, true, ct, streams: streams).ConfigureAwait(false);
+        return await CaptureAsync(file, path, digest, ct, fingerprint, streams).ConfigureAwait(false);
     }
 
-    public bool Matches(FileSnapshot current) => Bytes == current.Bytes && Times.CreationUtc == current.Times.CreationUtc
-        && Times.ModifiedUtc == current.Times.ModifiedUtc && (Identity is null || Identity == current.Identity)
+    public bool Matches(FileSnapshot current) => SameFileAndTimes(current)
         && (Sha256 is not null ? Sha256 == current.Sha256 : SampleSha256 is not null ? SampleSha256 == current.SampleSha256
             : ChangeTime is null || ChangeTime == current.ChangeTime);
+
+    internal bool HasStableStamp => Identity is not null && ChangeTime is not (null or 0);
+
+    internal bool MatchesStamp(FileSnapshot current) => SameFileAndTimes(current) && (ChangeTime is null || ChangeTime == current.ChangeTime);
+
+    private bool SameFileAndTimes(FileSnapshot current) => Bytes == current.Bytes && Times.CreationUtc == current.Times.CreationUtc
+        && Times.ModifiedUtc == current.Times.ModifiedUtc && (Identity is null || Identity == current.Identity);
 
     internal bool SameContent(FileSnapshot current) => Bytes == current.Bytes && Sha256 is not null && Sha256 == current.Sha256;
     internal bool StreamsMatch(FileSnapshot current) => NamedStreams is null ||
@@ -45,7 +52,7 @@ public sealed partial record FileSnapshot
             await file.ReadExactlyAsync(windows.AsMemory(SampleBytes * 2, SampleBytes), ct).ConfigureAwait(false);
             sample = Convert.ToHexString(SHA256.HashData(windows));
         }
-        if (digest || fingerprint && stamp.Bytes <= FullFingerprintLimit || stamp.Identity is null || stamp.ChangeTime is null)
+        if (digest || fingerprint && (stamp.Bytes <= FullFingerprintLimit || stamp.Identity is null || stamp.ChangeTime is null))
         {
             file.Position = 0;
             hash = Convert.ToHexString(await SHA256.HashDataAsync(file, ct).ConfigureAwait(false));

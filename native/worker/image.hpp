@@ -67,7 +67,7 @@ inline std::size_t pixelCount(Dimensions size) {
 }
 inline void require(bool ok, const char* reason) { if (!ok) throw std::runtime_error(reason); }
 
-Info inspect(ByteView data, std::uint64_t totalBytes = 0, ByteView tail = {});
+Info inspect(ByteView data, std::uint64_t totalBytes = 0);
 Image decode(ByteView data, const Info& info, const Stop& stop);
 Bytes encode(const Image& image, const std::string& format, const Encoding& settings,
              bool pixelLossless, const Metadata& metadata, const Stop& stop);
@@ -77,7 +77,7 @@ Bytes reconstructJpeg(ByteView source, const Stop& stop, std::size_t expectedByt
 Bytes previewPng(const Image& image, const Stop& stop);
 float jxlDistance(int quality);
 
-Metadata readMetadata(ByteView data, const std::string& format, std::uint64_t totalBytes = 0, ByteView tail = {});
+Metadata readMetadata(ByteView data, const std::string& format, std::uint64_t totalBytes = 0);
 unsigned exifOrientation(ByteView exif);
 bool adjustMetadata(Metadata& metadata, Dimensions size, bool preserveThumbnail, ByteView thumbnail);
 

@@ -53,10 +53,10 @@ public sealed partial class BatchEngine
         using var cpuLimit = WorkerCpuLimit.Create(settings.MaxCpuCores);
         string folder = "";
         int discovered = 0;
-        var inventory = await FileInventory.ScanAsync(settings.Sources, settings.OutputFolder, settings.Recursive,
+        var inventory = await FileInventory.ScanForReviewAsync(settings.Sources, settings.OutputFolder, settings.Recursive,
             new InlineProgress<int>(n => { discovered = n; progress?.Report(new("Discovering", n, 0, folder)); }), ct,
             new InlineProgress<string>(path => { folder = path; progress?.Report(new("Discovering", discovered, 0, folder)); }),
-            fullSourceVerification: settings.Mode != "copy" || profile.Privacy != "none");
+            mayRemoveSources: settings.Mode != "copy");
         var excluded = settings.ExcludedPaths.ToHashSet(StringComparer.Ordinal);
         bool Excluded(InventoryItem item)
         {
@@ -183,6 +183,8 @@ public sealed partial class BatchEngine
                 risks.Add($"Pixel encoding may be lossy. JPEG quality {p.JpegQuality}, WebP {p.WebpQuality}, JPEG XL {p.JxlQuality}.");
             if (p.OutputFormat == "jxl") risks.Add("A pixel-lossless JPEG XL may grow in size and may not reconstruct the original JPEG bitstream.");
             if (p.ArchiveMotion) risks.Add("Archiving a Motion Photo as JXL can require restoring its JPEG for video playback.");
+            if (process.Any(row => images.TryGetValue(row.Path, out var image) && image.HeaderLimited))
+                risks.Add("Processing may discover additional metadata or embedded media after the header inspection.");
             risks.Add(p.PreserveMetadata ? $"Metadata coverage: {p.Coverage}; response to unverified or lost fields: {p.MetadataLoss}." : "Re-encoding may discard original metadata.");
             if (!p.PreserveThumbnail) risks.Add("Embedded thumbnails can be omitted on re-encode.");
         }

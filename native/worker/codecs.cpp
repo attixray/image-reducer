@@ -428,7 +428,7 @@ Bytes jxlOutput(const Image& image,const Encoding& settings,bool lossless,const 
 }
 }
 
-Info inspect(ByteView data,std::uint64_t totalBytes,ByteView tail) {
+Info inspect(ByteView data,std::uint64_t totalBytes) {
     Info info;
     info.headerLimited = totalBytes > data.size();
     if (data.size() >= 2 && data[0] == 0xff && data[1] == 0xd8) {
@@ -443,7 +443,7 @@ Info inspect(ByteView data,std::uint64_t totalBytes,ByteView tail) {
         info.cmyk = model == TJCS_CMYK || model == TJCS_YCCK;
         info.colorChannels = info.cmyk ? 4 : model == TJCS_GRAY ? 1 : 3;
         info.invertedInk = info.cmyk && adobeInk(data,model == TJCS_CMYK ? 0 : 2);
-        info.metadata = readMetadata(data,info.format,totalBytes,tail);
+        info.metadata = readMetadata(data,info.format,totalBytes);
         info.orientation = exifOrientation(info.metadata.exif);
     } else if (data.size() >= 12 && prefix(data,"RIFF") && prefix(data.subspan(8),"WEBP")) {
         info.format = "webp";
@@ -464,7 +464,7 @@ Info inspect(ByteView data,std::uint64_t totalBytes,ByteView tail) {
             info.alpha = features.has_alpha != 0;
             info.animated = features.has_animation != 0;
         } else require(bool(d),"Corrupt WebP container");
-        info.metadata = readMetadata(data,info.format,totalBytes,tail);
+        info.metadata = readMetadata(data,info.format,totalBytes);
         info.orientation = exifOrientation(info.metadata.exif);
     } else if (auto signature = JxlSignatureCheck(data.data(),data.size()); signature == JXL_SIG_CODESTREAM || signature == JXL_SIG_CONTAINER) {
         info.format = "jxl";
@@ -479,7 +479,7 @@ Info inspect(ByteView data,std::uint64_t totalBytes,ByteView tail) {
         info.alpha = basic.alpha_bits != 0;
         info.animated = basic.have_animation != 0;
         info.floating = basic.exponent_bits_per_sample != 0 || basic.alpha_exponent_bits != 0 || basic.bits_per_sample > 16;
-        info.metadata = readMetadata(data,info.format,totalBytes,tail);
+        info.metadata = readMetadata(data,info.format,totalBytes);
         info.metadata.independentSecondary |= basic.num_extra_channels > (info.alpha ? 1u : 0u) ||
             (info.alpha && basic.alpha_bits > basic.bits_per_sample) ||
             (basic.intrinsic_xsize && basic.intrinsic_xsize != basic.xsize) ||

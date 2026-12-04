@@ -90,7 +90,7 @@ void inspectText(Metadata& m) {
         m.secondary = true;
     if (mentions("xmp:Thumbnails")) m.thumbnail = true;
 }
-Metadata jpegMetadata(ByteView data, bool partial, ByteView tail) {
+Metadata jpegMetadata(ByteView data, bool partial) {
     require(data.size() > 3 && data[0] == 0xff && data[1] == 0xd8, "Invalid JPEG signature");
     Metadata m;
     std::array<ByteView, 256> iccParts{};
@@ -116,7 +116,7 @@ Metadata jpegMetadata(ByteView data, bool partial, ByteView tail) {
         require(length >= 2 && length <= data.size() - i, "Truncated JPEG segment");
         auto part = data.subspan(i + 2, length - 2);
         i += length;
-        if (marker == 0xda) { entropy = true; if (partial) break; }
+        if (marker == 0xda) entropy = true;
         else if (marker == 0xe1 && starts(part, exifHead)) attachExif(part, m);
         else if (marker == 0xe1 && starts(part, xmpHead)) attach(m.xmp, part.subspan(xmpHead.size()), m);
         else if (marker == 0xe2 && starts(part, iccHead)) {
@@ -133,16 +133,8 @@ Metadata jpegMetadata(ByteView data, bool partial, ByteView tail) {
             // APP14 describes the coded color representation and belongs to the encoder.
         } else if ((marker >= 0xe0 && marker <= 0xef) || marker == 0xfe) m.vendor = true;
     }
-    ByteView trailer;
-    if (partial && !ended) {
-        // The bounded tail can reveal a trailer but this heuristic cannot prove its absence.
-        for (auto j = tail.size(); j >= 2; --j) {
-            if (tail[j-2] == 0xff && tail[j-1] == 0xd9) { trailer = tail.subspan(j); break; }
-        }
-    } else {
-        require(ended, "JPEG is missing its end-of-image marker");
-        trailer = data.subspan(i);
-    }
+    require(partial || ended, "JPEG is missing its end-of-image marker");
+    const auto trailer = ended ? data.subspan(i) : ByteView{};
     if (!trailer.empty()) {
         m.secondary = true;
         const auto scan = trailer.first(std::min<std::size_t>(trailer.size(), 65536));
@@ -243,8 +235,8 @@ Metadata jxlMetadata(ByteView data, std::uint64_t totalBytes) {
 }
 }
 
-Metadata readMetadata(ByteView data, const std::string& format, std::uint64_t totalBytes, ByteView tail) {
-    auto m = format == "jpeg" ? jpegMetadata(data,totalBytes > data.size(),tail) :
+Metadata readMetadata(ByteView data, const std::string& format, std::uint64_t totalBytes) {
+    auto m = format == "jpeg" ? jpegMetadata(data,totalBytes > data.size()) :
         format == "webp" ? webpMetadata(data,totalBytes) : jxlMetadata(data,totalBytes);
     readExif(m);
     inspectText(m);

@@ -210,8 +210,7 @@ internal sealed partial class MainWindow
         list.SelectionChanged += (_, _) =>
         {
             if (!ReferenceEquals(_sourceList, list)) return;
-            _focusedSourceFile = list.SelectedItem as SourceFile;
-            UpdateWorkspaceActions();
+            FocusSourceFile(list.SelectedItem as SourceFile);
         };
 
         void AlignSizeHeader() =>
@@ -232,7 +231,7 @@ internal sealed partial class MainWindow
             var focused = matches.FirstOrDefault(file => PathComparer.Equals(file.Path, previous)) ??
                 matches.FirstOrDefault(IsConvertible);
             list.SelectedItem = focused;
-            _focusedSourceFile = focused;
+            FocusSourceFile(focused);
             if (focused is not null)
             {
                 Dispatcher.UIThread.Post(() =>
@@ -378,6 +377,7 @@ internal sealed partial class MainWindow
     private async Task UpdateInventoryAsync()
     {
         _inventoryCancel?.Cancel();
+        _previewProbeCancel?.Cancel();
         var source = new CancellationTokenSource();
         _inventoryCancel = source;
         _inventoryLoading = _sources.Count > 0;
@@ -390,12 +390,9 @@ internal sealed partial class MainWindow
             var folders = _sources.ToArray();
             var recursive = _recursive;
             var output = _mode == "inplace" ? null : _output;
-            var result = await FileInventory.ScanAsync(folders, output, recursive, null, source.Token);
-            if (_inventoryCancel != source) return;
-            _inventory.AddRange(result.Items.Where(item => item.IsSelected)
-                .Select(item => new SourceFile(item.FilePath, item.RelativePath, item.Snapshot?.Bytes ?? 0, item.Kind,
-                    !_excluded.Contains(item.FilePath)))
-                .OrderBy(file => file.Path, StringComparer.OrdinalIgnoreCase));
+            var result = await FileInventory.ListAsync(folders, output, recursive, source.Token);
+            if (_inventoryCancel != source || source.IsCancellationRequested) return;
+            _inventory.AddRange(result.Files.Select(file => new SourceFile(file, !_excluded.Contains(file.Path))));
             if (result.Issues.FirstOrDefault() is { } issue)
                 _inventoryIssue = F("One or more sources could not be listed. {0}", issue.Reason);
             var visible = new HashSet<string>(_inventory.Select(file => file.Path), PathComparer);
@@ -420,7 +417,34 @@ internal sealed partial class MainWindow
         }
     }
 
-    private static bool IsConvertible(SourceFile file) => file.Kind is ImageKind.Jpeg or ImageKind.WebP or ImageKind.Jxl;
+    private void FocusSourceFile(SourceFile? file)
+    {
+        if (ReferenceEquals(_focusedSourceFile, file)) return;
+        _previewProbeCancel?.Cancel();
+        _focusedSourceFile = file;
+        UpdateWorkspaceActions();
+        if (file is { CanPreview: null }) _ = ProbePreviewAsync(file);
+    }
+
+    private async Task ProbePreviewAsync(SourceFile file)
+    {
+        using var probe = new CancellationTokenSource();
+        _previewProbeCancel = probe;
+        try
+        {
+            var supported = await FileInventory.IsPreviewableAsync(file.Path, probe.Token);
+            if (probe.IsCancellationRequested) return;
+            file.CanPreview = supported;
+            if (ReferenceEquals(file, _focusedSourceFile)) UpdateWorkspaceActions();
+        }
+        catch (OperationCanceledException) when (probe.IsCancellationRequested) { }
+        finally
+        {
+            if (_previewProbeCancel == probe) _previewProbeCancel = null;
+        }
+    }
+
+    private static bool IsConvertible(SourceFile file) => file.CanPreview == true;
     private static string DisplayName(string path) => Path.GetFileName(Path.TrimEndingDirectorySeparator(path)) is { Length: > 0 } name ? name : path;
 
     private static string FormatBytes(long bytes)
@@ -435,12 +459,12 @@ internal sealed partial class MainWindow
         };
     }
 
-    private sealed class SourceFile(string path, string relative, long bytes, ImageKind kind, bool included) : INotifyPropertyChanged
+    private sealed class SourceFile(ListedSourceFile file, bool included) : INotifyPropertyChanged
     {
-        public string Path { get; } = path;
-        public string Relative { get; } = relative;
-        public long Bytes { get; } = bytes;
-        public ImageKind Kind { get; } = kind;
+        public string Path { get; } = file.Path;
+        public string Relative { get; } = file.RelativePath;
+        public long Bytes { get; } = file.Bytes;
+        public bool? CanPreview { get; set; } = file.HasPreviewExtension ? true : null;
         public event PropertyChangedEventHandler? PropertyChanged;
 
         public bool Included

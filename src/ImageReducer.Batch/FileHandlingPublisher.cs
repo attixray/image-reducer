@@ -1,3 +1,6 @@
+using System.Buffers;
+using System.Security.Cryptography;
+
 using System.Collections.Concurrent;
 
 namespace ImageReducer.Batch.Files;
@@ -465,8 +468,9 @@ public sealed class SafeFilePublisher : IAsyncDisposable
         if (!approvedItems.TryGetValue(item.FilePath, out var approved) || item != approved || item.Snapshot is null)
             throw new IOException("The source has no matching approved snapshot.");
         if (item.Kind == ImageKind.Uncertain) throw new IOException("The inventory classified the source as uncertain.");
-        if (request.Disposition != SourceDisposition.Keep && item.Snapshot.Sha256 is null)
-            throw new IOException("Source removal requires complete content verification during review.");
+        if (request.Disposition != SourceDisposition.Keep && item.Snapshot.Sha256 is null &&
+            (!inventory.MetadataOnlyReview || !item.Snapshot.HasStableStamp))
+            throw new IOException("Source removal requires a stable filesystem identity and change time or a verified content snapshot.");
         if (inventory.OutputRoot is null != (request.Mode is PublicationMode.InPlace or PublicationMode.RecycleOnly))
             throw new IOException("The request does not match the approved output mode.");
         if (request.Mode is PublicationMode.CopyOriginal or PublicationMode.EncodedCopy && request.Disposition != SourceDisposition.Keep)
@@ -490,9 +494,12 @@ public sealed class SafeFilePublisher : IAsyncDisposable
         locks.Add(FilePaths.GuardParent(item.FilePath));
         CheckScannedParent(item.FilePath);
         var preserveStreams = !encoded && !request.AllowExplicitCompanionOmission;
-        var source = await FileSnapshot.CaptureAsync(item.FilePath, ct, preserveStreams || request.Disposition != SourceDisposition.Keep)
+        using var sourceFile = FilePaths.OpenRead(item.FilePath);
+        var needsRecoveryDigest = request.Disposition != SourceDisposition.Keep && (encoded || request.Mode == PublicationMode.RecycleOnly);
+        var source = await FileSnapshot.CaptureAsync(sourceFile, item.FilePath, needsRecoveryDigest || item.Snapshot.Sha256 is not null,
+            ct, fingerprint: item.Snapshot.SampleSha256 is not null, streams: preserveStreams || request.Disposition != SourceDisposition.Keep)
             .ConfigureAwait(false);
-        if (!item.Snapshot.Matches(source) || (request.VerifiedSource is { } verified && !verified.Matches(source))) throw ChangedSource();
+        if (!item.Snapshot.Matches(source) || (request.VerifiedSource is { } verified && !verified.MatchesStamp(source))) throw ChangedSource();
         if (request.Disposition != SourceDisposition.Keep && !item.Snapshot.StreamsMatch(source)) throw ChangedSource();
         if (encoded && request.Disposition != SourceDisposition.Keep && source.NamedStreams is { Length: > 0 })
             throw new IOException("The original has named data streams that the encoded output cannot preserve. The source was retained.");
@@ -556,33 +563,73 @@ public sealed class SafeFilePublisher : IAsyncDisposable
     {
         using var inputGuard = FilePaths.GuardParent(member.InputPath);
         await using var input = FilePaths.OpenRead(member.InputPath);
-        var current = await FileSnapshot.CaptureAsync(input, member.InputPath, true, ct, streams: member.PreserveStreams)
-            .ConfigureAwait(false);
-        if (!member.InputMatches.Matches(current) || member.PreserveStreams && !member.InputMatches.StreamsMatch(current))
+        var current = FilePaths.ReadStamp(input, member.InputPath);
+        if (!member.InputMatches.MatchesStamp(current))
             throw new IOException("The approved candidate or original changed before staging.");
         var path = member.Stage!;
+        string? copiedDigest;
         await using (var output = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 256 * 1024,
             FileOptions.Asynchronous | FileOptions.SequentialScan | FileOptions.WriteThrough))
         {
             member.StageSnapshot = FilePaths.ReadStamp(output, path);
             checkpoint();
-            await input.CopyToAsync(output, ct).ConfigureAwait(false);
+            bool verifyContent = member.Request.VerifyCopyContents || member.Request.Mode != PublicationMode.CopyOriginal ||
+                member.ReplacedDestination is not null || !member.StageSnapshot.HasStableStamp;
+            if (verifyContent)
+                copiedDigest = await CopyWithDigestAsync(input, output, ct).ConfigureAwait(false);
+            else
+            {
+                await input.CopyToAsync(output, ct).ConfigureAwait(false);
+                copiedDigest = null;
+            }
             await output.FlushAsync(ct).ConfigureAwait(false);
             output.Flush(flushToDisk: true);
         }
-        if (current.NamedStreams is { Length: > 0 } named)
+        if (member.InputMatches.Sha256 is { } expected && copiedDigest is not null && copiedDigest != expected)
+            throw new IOException("The approved candidate or original changed during staging.");
+        if (member.PreserveStreams && member.InputMatches.NamedStreams is { Length: > 0 } named)
             await FilePaths.CopyNamedStreamsAsync(member.InputPath, path, named, ct).ConfigureAwait(false);
-        var staged = await FileSnapshot.CaptureAsync(path, ct, member.PreserveStreams).ConfigureAwait(false);
-        if (!current.SameContent(staged) || !current.StreamsMatch(staged))
-            throw new IOException("The staged file or its named data streams differ from the verified file.");
-        member.StageSnapshot = staged;
+        if (!current.MatchesStamp(FilePaths.ReadStamp(input, member.InputPath)))
+            throw new IOException("The approved candidate or original changed during staging.");
+
+        // The data flushed above is owned by this transaction. Apply timestamps before its verification read.
         if (preserveFileTimes)
         {
-            FilePaths.SetVerifiedFileTimes(path, staged, member.OriginalTimes, member.Notes.Add);
-            member.StageSnapshot = await FileSnapshot.CaptureAsync(path, ct, member.PreserveStreams).ConfigureAwait(false);
-            if (!FileJournal.ProvenFile(staged, member.StageSnapshot)) throw new IOException("The staged file changed while restoring timestamps.");
+            FileSnapshot stamp;
+            using (var stagedFile = FilePaths.OpenRead(path)) stamp = FilePaths.ReadStamp(stagedFile, path);
+            if (member.StageSnapshot.Identity is { } identity && stamp.Identity != identity)
+                throw new IOException("The staged file was replaced before restoring timestamps.");
+            FilePaths.SetVerifiedFileTimes(path, stamp, member.OriginalTimes, member.Notes.Add);
+        }
+        var staged = await FileSnapshot.CaptureAsync(path, ct, member.PreserveStreams, digest: copiedDigest is not null, fingerprint: false)
+            .ConfigureAwait(false);
+        if (member.StageSnapshot.Identity is { } stagedIdentity && staged.Identity != stagedIdentity || staged.Bytes != current.Bytes ||
+            staged.Sha256 != copiedDigest || !member.InputMatches.StreamsMatch(staged))
+            throw new IOException("The staged file or its named data streams differ from the transferred file.");
+        member.StageSnapshot = staged;
+        if (member.Request.Mode == PublicationMode.MoveOriginal)
+        {
+            member.Source = member.Source with { Sha256 = copiedDigest };
+            if (member.Disposition == SourceDisposition.DeletePermanently) member.RecoverySnapshot = member.Source;
         }
         checkpoint();
+    }
+
+    private static async Task<string> CopyWithDigestAsync(Stream input, Stream output, CancellationToken ct)
+    {
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var buffer = ArrayPool<byte>.Shared.Rent(256 * 1024);
+        try
+        {
+            int read;
+            while ((read = await input.ReadAsync(buffer, ct).ConfigureAwait(false)) != 0)
+            {
+                hash.AppendData(buffer.AsSpan(0, read));
+                await output.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+            }
+            return Convert.ToHexString(hash.GetHashAndReset());
+        }
+        finally { ArrayPool<byte>.Shared.Return(buffer); }
     }
 
     private static async Task<FileStream?> BackUpAsync(string sourcePath, FileSnapshot expected, FileTimes times, string path,
@@ -620,9 +667,13 @@ public sealed class SafeFilePublisher : IAsyncDisposable
 
     private async Task PublishStageAsync(Member member)
     {
-        await FileJournal.CommitRenameAsync(member.Stage!, member.Target!, member.StageSnapshot!).ConfigureAwait(false);
-        var current = await FileSnapshot.CaptureAsync(member.Target!, CancellationToken.None, member.PreserveStreams).ConfigureAwait(false);
-        if (!FileJournal.ProvenFile(member.StageSnapshot!, current)) throw new IOException("The published file differs from its verified staged content.");
+        var installed = await FileJournal.CommitRenameAsync(member.Stage!, member.Target!, member.StageSnapshot!, reuseVerifiedStamp: true)
+            .ConfigureAwait(false);
+        var verifyReadback = !installed.HasStableStamp;
+        var current = await FileSnapshot.CaptureAsync(member.Target!, CancellationToken.None, streams: verifyReadback && member.PreserveStreams,
+            digest: verifyReadback, fingerprint: false).ConfigureAwait(false);
+        if (verifyReadback ? !FileJournal.ProvenFile(member.StageSnapshot!, current) : !installed.MatchesStamp(current))
+            throw new IOException("The published file differs from the staged file.");
         member.Published = true;
         if (preserveFileTimes) FilePaths.SetVerifiedFileTimes(member.Target!, current, member.OriginalTimes, member.Notes.Add);
     }
@@ -630,8 +681,8 @@ public sealed class SafeFilePublisher : IAsyncDisposable
     private async Task ConfirmSourceUnchangedAsync(Member member, CancellationToken ct)
     {
         CheckScannedParent(member.SourcePath);
-        var source = await FileSnapshot.CaptureAsync(member.SourcePath, ct, streams: member.Source.NamedStreams is not null)
-            .ConfigureAwait(false);
+        var source = await FileSnapshot.CaptureAsync(member.SourcePath, ct, streams: member.Source.NamedStreams is not null,
+            digest: member.Source.Sha256 is not null, fingerprint: member.Source.SampleSha256 is not null).ConfigureAwait(false);
         if (!member.Source.Matches(source) || !member.Source.StreamsMatch(source)) throw ChangedSource();
     }
 
@@ -726,7 +777,7 @@ public sealed class SafeFilePublisher : IAsyncDisposable
     {
         internal PublicationRequest Request { get; } = request;
         internal string SourcePath => Request.Item.FilePath;
-        internal FileSnapshot Source { get; } = source;
+        internal FileSnapshot Source { get; set; } = source;
         internal FileTimes OriginalTimes => Request.Item.Snapshot!.Times;
         internal SourceDisposition Disposition => Request.Disposition;
         internal string InputPath { get; } = inputPath;
@@ -759,7 +810,8 @@ public sealed class SafeFilePublisher : IAsyncDisposable
                     ? PublicationStatus.PublishedSourceRetained : PublicationStatus.Published)
                 : DispositionConfirmed ? PublicationStatus.Recycled : PublicationStatus.Failed;
             var result = failure ?? (status == PublicationStatus.PublishedSourceRetained ? "Output published and source retained."
-                : status == PublicationStatus.Recycled ? "Source moved to the Recycle Bin." : "Output published and verified.");
+                : status == PublicationStatus.Recycled ? "Source moved to the Recycle Bin."
+                : StageSnapshot?.Sha256 is null ? "Output published." : "Output published and verified.");
             if (Published && DispositionConfirmed && failure is null)
                 result += Disposition == SourceDisposition.Recycle ? " The original was sent to the Recycle Bin."
                     : " The original was permanently removed from its source path.";

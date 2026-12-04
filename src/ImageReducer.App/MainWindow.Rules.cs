@@ -375,7 +375,8 @@ internal sealed partial class MainWindow
         var motion = Select(T("Motion Photos"), _profile.ArchiveMotion ? "archive" : "playback",
             value => Change(_profile with { ArchiveMotion = value == "archive" }),
             ("playback", T("Keep direct playback")), ("archive", T("Allow reversible JPEG XL archive")));
-        var verify = Check(T("Fully verify encoded outputs"), _profile.FullVerification, value => Change(_profile with { FullVerification = value }));
+        var verify = Check(T("Full output verification"), _profile.FullVerification, value => Change(_profile with { FullVerification = value }));
+        SetHelp(verify, T("Decode ordinary re-encodes and compare unchanged copies by content. Source removal and lossless routes also use their required safety checks."));
         void UpdatePreservationOptions(bool enabled)
         {
             coverage.IsEnabled = loss.IsEnabled = enabled;
