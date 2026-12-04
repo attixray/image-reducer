@@ -7,13 +7,22 @@ namespace ImageReducer.Batch.Files;
 
 public static partial class FileInventory
 {
+    private static readonly Dictionary<string, ImageKind> SupportedExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        [".jpg"] = ImageKind.Jpeg, [".jpeg"] = ImageKind.Jpeg, [".jpe"] = ImageKind.Jpeg, [".jfif"] = ImageKind.Jpeg,
+        [".png"] = ImageKind.Png, [".apng"] = ImageKind.Png, [".jxl"] = ImageKind.Jxl, [".webp"] = ImageKind.WebP,
+        [".heic"] = ImageKind.Heif, [".heif"] = ImageKind.Heif, [".hif"] = ImageKind.Heif, [".avif"] = ImageKind.Avif
+    };
+
+    public static IReadOnlyList<string> SupportedInputExtensions { get; } = Array.AsReadOnly(SupportedExtensions.Keys.ToArray());
+
     private const int HeaderBytes = 4096;
     private const int CompanionBytes = 256 * 1024;
     private static readonly HashSet<string> OtherImageExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
-        ".png", ".apng", ".heic", ".heif", ".hif", ".avif", ".tif", ".tiff", ".bmp", ".gif", ".psd", ".psb", ".ico", ".svg",
+        ".tif", ".tiff", ".bmp", ".gif", ".psd", ".psb", ".ico", ".svg",
         ".cr2", ".cr3", ".crw", ".arw", ".srf", ".sr2", ".nef", ".nrw", ".raf", ".dng", ".orf", ".rw2", ".rwl", ".pef", ".dcr",
-        ".kdc", ".erf", ".mrw", ".raw", ".srw", ".x3f", ".3fr", ".fff", ".iiq", ".mos", ".mef", ".gpr", ".j2k", ".jp2", ".jpe", ".jfif"
+        ".kdc", ".erf", ".mrw", ".raw", ".srw", ".x3f", ".3fr", ".fff", ".iiq", ".mos", ".mef", ".gpr", ".j2k", ".jp2"
     };
 
     private static readonly HashSet<string> VideoExtensions = new(StringComparer.OrdinalIgnoreCase)
@@ -34,8 +43,10 @@ public static partial class FileInventory
             fullSourceVerification ? Fingerprint.Full : Fingerprint.Sampled).RunAsync(ct), ct);
 
     internal static Task<InventorySnapshot> ScanForReviewAsync(IReadOnlyList<string> sources, string? outputRoot, bool recursive,
-        IProgress<int>? progress, CancellationToken ct, IProgress<string>? folderProgress, Func<string, bool> mayRemoveSource, bool skipVideos) =>
-        Task.Run(() => new Scan(sources, outputRoot, recursive, progress, folderProgress, Fingerprint.None, mayRemoveSource, skipVideos).RunAsync(ct), ct);
+        IProgress<int>? progress, CancellationToken ct, IProgress<string>? folderProgress, Func<string, bool> mayRemoveSource, bool skipVideos,
+        IReadOnlySet<string>? includedPaths, Func<string, bool>? excludePath) =>
+        Task.Run(() => new Scan(sources, outputRoot, recursive, progress, folderProgress, Fingerprint.None,
+            mayRemoveSource, skipVideos, includedPaths, excludePath).RunAsync(ct), ct);
 
     /// <summary>Lists source names and lengths from filesystem metadata for display.</summary>
     public static Task<SourceListing> ListAsync(IReadOnlyList<string> sources, string? outputRoot, bool recursive,
@@ -50,7 +61,7 @@ public static partial class FileInventory
             await using var file = FilePaths.OpenRead(path);
             var header = new byte[(int)Math.Min(file.Length, HeaderBytes)];
             await file.ReadExactlyAsync(header, ct).ConfigureAwait(false);
-            return Classify(header) is ImageKind.Jpeg or ImageKind.WebP or ImageKind.Jxl;
+            return IsConvertible(Classify(header));
         }
         catch (Exception ex) when (FilePaths.Recoverable(ex)) { return false; }
     }, ct);
@@ -58,7 +69,8 @@ public static partial class FileInventory
     private enum Fingerprint { None, Sampled, Full }
 
     private sealed class Scan(IReadOnlyList<string> sources, string? outputRoot, bool recursive, IProgress<int>? progress,
-        IProgress<string>? folderProgress, Fingerprint fingerprint, Func<string, bool>? mayRemoveSource = null, bool skipVideos = false)
+        IProgress<string>? folderProgress, Fingerprint fingerprint, Func<string, bool>? mayRemoveSource = null, bool skipVideos = false,
+        IReadOnlySet<string>? includedPaths = null, Func<string, bool>? excludePath = null)
     {
         private readonly string? output = string.IsNullOrWhiteSpace(outputRoot) ? null : FilePaths.Normalize(outputRoot);
         private readonly List<InventoryIssue> issues = [];
@@ -83,6 +95,7 @@ public static partial class FileInventory
                 {
                     var path = FilePaths.Normalize(source);
                     var attr = FilePaths.Attributes(path);
+                    if ((attr is null || !attr.Value.HasFlag(FileAttributes.Directory)) && OutsideSelection(path)) continue;
                     if (attr is null || attr.Value.HasFlag(FileAttributes.ReparsePoint) || attr.Value.HasFlag(FileAttributes.Device))
                         throw new IOException("The selected path is missing or is a reparse point or device.");
                     if (Excluded(path)) throw new IOException("The selected path overlaps the output folder and was skipped.");
@@ -165,8 +178,9 @@ public static partial class FileInventory
 
             void Add(string path, string relative, long bytes)
             {
-                if (entryKeys.Add(Key(path)))
-                    listed.Add(new ListedSourceFile(path, relative, bytes, IsSupportedExtension(Path.GetExtension(path))));
+                if (!entryKeys.Add(Key(path))) return;
+                bool supported = SupportedExtensions.TryGetValue(Path.GetExtension(path), out var kind);
+                listed.Add(new ListedSourceFile(path, relative, bytes, supported) { ExtensionKind = supported ? kind : null });
             }
         }
 
@@ -179,34 +193,49 @@ public static partial class FileInventory
         {
             var (selectedFolders, selectedFiles, rootsByFolder, includeRoot) = SelectSources(ct);
             var selectedDirectoryEntries = new Dictionary<string, string[]>(StringComparer.Ordinal);
-            foreach (var folder in selectedFolders)
+            if (includedPaths is null)
             {
-                ct.ThrowIfCancellationRequested();
-                var root = rootsByFolder[Key(folder)];
-                await WalkAsync(folder, root, includeRoot, rootsByFolder, selectedDirectoryEntries, ct).ConfigureAwait(false);
+                foreach (var folder in selectedFolders)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var root = rootsByFolder[Key(folder)];
+                    await WalkAsync(folder, root, includeRoot, rootsByFolder, selectedDirectoryEntries, ct).ConfigureAwait(false);
+                }
             }
 
-            foreach (var path in selectedFiles)
+            var explicitFiles = selectedFiles.ToHashSet(StringComparer.Ordinal);
+            var savedDirectories = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var path in includedPaths ?? explicitFiles)
             {
                 ct.ThrowIfCancellationRequested();
-                if (entryKeys.Contains(Key(path))) continue;
+                if (OutsideSelection(path) || Excluded(path) || entryKeys.Contains(Key(path))) continue;
                 var parent = Path.GetDirectoryName(path)!;
-                folderProgress?.Report(parent);
                 var root = FindSelectedRoot(path, rootsByFolder);
-                var relative = root is null ? Path.GetFileName(path) : Relative(root, path, includeRoot);
-                await AddEntryAsync(path, relative, ct).ConfigureAwait(false);
-                if (ListVideoWithoutInspection(path) && !IsMovie(path)) continue;
                 var parentKey = Key(parent);
-                if (selectedDirectoryEntries.ContainsKey(parentKey)) continue;
+                if (!explicitFiles.Contains(path) && (root is null || !recursive && !rootsByFolder.ContainsKey(parentKey))) continue;
+                var relative = root is null ? Path.GetFileName(path) : Relative(root, path, includeRoot);
+                var newDirectory = !selectedDirectoryEntries.ContainsKey(parentKey);
+                if (newDirectory) folderProgress?.Report(parent);
+                await AddEntryAsync(path, relative, ct).ConfigureAwait(false);
+                if (!newDirectory || (includedPaths is null && ListVideoWithoutInspection(path) && !IsMovie(path))) continue;
                 try
                 {
                     using var guard = FilePaths.GuardDirectory(parent);
-                    directories.Add(FilePaths.ReadDirectory(parent, Path.GetDirectoryName(relative) ?? ".", true));
-                    selectedDirectoryEntries.Add(parentKey, Directory.EnumerateFileSystemEntries(parent).ToArray());
+                    for (var current = parent; current is not null && savedDirectories.Add(Key(current)); current = Path.GetDirectoryName(current))
+                    {
+                        var isRoot = root is null || rootsByFolder.ContainsKey(Key(current));
+                        directories.Add(FilePaths.ReadDirectory(current, root is null ? "." : Relative(root, current, includeRoot), isRoot));
+                        if (includedPaths is null || root is null || FilePaths.SamePath(current, root)) break;
+                    }
+                    selectedDirectoryEntries.Add(parentKey, EnumerateDirectory(parent)
+                        .Where(entry => !entry.Attributes.HasFlag(FileAttributes.Directory)).Select(entry => entry.Path).ToArray());
                 }
                 catch (Exception ex) when (FilePaths.Recoverable(ex)) { issues.Add(new InventoryIssue(parent, ex.Message)); }
             }
 
+            var uninspectedNameOwners = new List<InventoryItem>();
+            var filterInPlaceNames = output is null && (includedPaths is not null || excludePath is not null);
+            var originalSources = filterInPlaceNames ? sources.ToHashSet(StringComparer.Ordinal) : null;
             foreach (var group in entries.GroupBy(x => Key(Path.GetDirectoryName(x.Item.FilePath)!), StringComparer.Ordinal).ToArray())
             {
                 ct.ThrowIfCancellationRequested();
@@ -218,13 +247,28 @@ public static partial class FileInventory
                     .SelectMany(x => AssociationKeys(Path.GetFileName(x.Item.FilePath))).ToHashSet(comparer);
                 if (associationKeys.Count == 0) continue;
                 var relativeParent = Path.GetDirectoryName(staged[0].Item.RelativePath) ?? "";
+                // Keep unchecked input names reserved in place using directory entries alone.
+                var reserveUncheckedNames = filterInPlaceNames && (recursive || rootsByFolder.ContainsKey(group.Key)) &&
+                    FindSelectedRoot(staged[0].Item.FilePath, rootsByFolder) is not null;
                 foreach (var sibling in siblings)
                 {
                     ct.ThrowIfCancellationRequested();
                     var name = Path.GetFileName(sibling);
                     if (selectedNames.Contains(name) || !AssociationKeys(name).Any(associationKeys.Contains) || Excluded(sibling)) continue;
+                    var relative = Path.Combine(relativeParent, name);
+                    var extension = Path.GetExtension(name);
+                    if (OutsideSelection(sibling))
+                    {
+                        if (reserveUncheckedNames || originalSources?.Contains(sibling) == true)
+                            uninspectedNameOwners.Add(new InventoryItem(relative, sibling, ImageKind.Uncertain, null, IsSelected: false));
+                        if (VideoExtensions.Contains(extension) && !IsMovie(name)) continue;
+                        var kind = IsCompanionExtension(extension) ? ImageKind.Companion : ImageKind.OtherImage;
+                        staged.Add(new Entry(new InventoryItem(relative, sibling, kind, null,
+                            "The related file is outside the selection.", IsSelected: false)));
+                        continue;
+                    }
                     if (ListVideoWithoutInspection(name) && !IsMovie(name)) continue;
-                    var candidate = await InspectAsync(sibling, Path.Combine(relativeParent, name), false, ct).ConfigureAwait(false);
+                    var candidate = await InspectAsync(sibling, relative, false, ct).ConfigureAwait(false);
                     if (candidate is not null) staged.Add(candidate);
                 }
                 await AssociateAsync(staged, comparer, ct).ConfigureAwait(false);
@@ -233,7 +277,8 @@ public static partial class FileInventory
 
             ct.ThrowIfCancellationRequested();
             return new InventorySnapshot(selectedFolders.Concat(selectedFiles).ToArray(), output, entries.Select(x => x.Item).ToArray(),
-                directories.ToArray(), issues.ToArray()) { MetadataOnlyReview = fingerprint == Fingerprint.None };
+                directories.ToArray(), issues.ToArray())
+            { MetadataOnlyReview = fingerprint == Fingerprint.None, UninspectedNameOwners = uninspectedNameOwners };
         }
 
         private async Task WalkAsync(string start, string root, bool includeRoot, IReadOnlyDictionary<string, string> rootsByFolder,
@@ -245,7 +290,7 @@ public static partial class FileInventory
             {
                 ct.ThrowIfCancellationRequested();
                 var folderKey = Key(path);
-                if (folderEntries.ContainsKey(folderKey) || Excluded(path)) continue;
+                if (folderEntries.ContainsKey(folderKey) || Excluded(path) || OutsideSelection(path)) continue;
                 folderProgress?.Report(path);
                 try
                 {
@@ -262,7 +307,7 @@ public static partial class FileInventory
                         if (output is not null && FilePaths.SamePath(child, output)) continue;
                         if ((entry.Attributes & (FileAttributes.ReparsePoint | FileAttributes.Device)) != 0)
                         {
-                            issues.Add(new InventoryIssue(child, "Skipped a reparse point or device."));
+                            if (!OutsideSelection(child)) issues.Add(new InventoryIssue(child, "Skipped a reparse point or device."));
                             siblings.Add(child);
                             continue;
                         }
@@ -272,7 +317,8 @@ public static partial class FileInventory
                             continue;
                         }
                         siblings.Add(child);
-                        await AddEntryAsync(child, Relative(root, child, includeRoot), ct, listedBytes: entry.Bytes, parentGuarded: true).ConfigureAwait(false);
+                        if (!OutsideSelection(child))
+                            await AddEntryAsync(child, Relative(root, child, includeRoot), ct, listedBytes: entry.Bytes, parentGuarded: true).ConfigureAwait(false);
                     }
                     folderEntries[folderKey] = siblings.ToArray();
                 }
@@ -309,12 +355,15 @@ public static partial class FileInventory
             try
             {
                 var attr = FilePaths.Attributes(path);
-                if (attr is null || attr.Value.HasFlag(FileAttributes.Directory)) return null;
+                if (attr is null || attr.Value.HasFlag(FileAttributes.Directory))
+                {
+                    if (selected) throw new IOException("The selected file is missing or is no longer a regular file.");
+                    return null;
+                }
                 using var guard = parentGuarded ? null : FilePaths.GuardParent(path);
                 await using var file = FilePaths.OpenRead(path);
                 var stamp = fingerprint == Fingerprint.None ? FilePaths.ReadStamp(file, path) :
-                    await FileSnapshot.CaptureAsync(file, path, fingerprint == Fingerprint.Full, ct,
-                        streams: fingerprint == Fingerprint.Full).ConfigureAwait(false);
+                    await FileSnapshot.CaptureAsync(file, path, fingerprint == Fingerprint.Full, ct).ConfigureAwait(false);
                 var header = new byte[(int)Math.Min(stamp.Bytes, HeaderBytes)];
                 await file.ReadExactlyAsync(header, ct).ConfigureAwait(false);
                 if (fingerprint == Fingerprint.None && !stamp.MatchesStamp(FilePaths.ReadStamp(file, path)))
@@ -330,7 +379,7 @@ public static partial class FileInventory
                 if (kind == ImageKind.Uncertain && reason is null) reason = "The header may identify an image. The file is protected.";
                 if (kind != ImageKind.Uncertain && !stamp.HasStableStamp && mayRemoveSource?.Invoke(path) == true)
                 {
-                    var verified = await FileSnapshot.CaptureAsync(file, path, true, ct, fingerprint: false, streams: true).ConfigureAwait(false);
+                    var verified = await FileSnapshot.CaptureAsync(file, path, true, ct, fingerprint: false).ConfigureAwait(false);
                     if (!stamp.MatchesStamp(verified)) throw new IOException("The file changed during inspection.");
                     stamp = verified;
                 }
@@ -391,6 +440,8 @@ public static partial class FileInventory
 
         private bool ListVideoWithoutInspection(string path) => skipVideos && VideoExtensions.Contains(Path.GetExtension(path));
 
+        private bool OutsideSelection(string path) => (includedPaths is not null && !includedPaths.Contains(path)) || excludePath?.Invoke(path) == true;
+
         private bool Excluded(string path) => output is not null && (FilePaths.SamePath(path, output) || FilePaths.IsUnder(path, output));
 
         private StringComparer ComparerFor(string path)
@@ -428,7 +479,7 @@ public static partial class FileInventory
 
     private sealed class Entry(InventoryItem item) { internal InventoryItem Item { get; set; } = item; }
 
-    private static bool IsImage(Entry entry) => entry.Item.Kind is ImageKind.Jpeg or ImageKind.WebP or ImageKind.Jxl or ImageKind.OtherImage
+    private static bool IsImage(Entry entry) => IsImageKind(entry.Item.Kind)
         || (entry.Item.Kind == ImageKind.Uncertain && (OtherImageExtensions.Contains(Path.GetExtension(entry.Item.FilePath)) || IsSupportedExtension(Path.GetExtension(entry.Item.FilePath))));
 
     private static string[] AssociationKeys(string name)
@@ -437,13 +488,31 @@ public static partial class FileInventory
         return IsCompanionExtension(Path.GetExtension(name)) ? [stem, Path.GetFileNameWithoutExtension(stem)] : [name, stem];
     }
 
-    private static bool IsSupportedExtension(string extension) => extension.ToLowerInvariant() is ".jpg" or ".jpeg" or ".webp" or ".jxl";
+    private static bool IsSupportedExtension(string extension) => SupportedExtensions.ContainsKey(extension);
+    internal static bool IsConvertible(ImageKind kind) => kind is ImageKind.Jpeg or ImageKind.WebP or ImageKind.Jxl or ImageKind.Png or ImageKind.Heif or ImageKind.Avif;
+    private static bool IsImageKind(ImageKind kind) => IsConvertible(kind) || kind == ImageKind.OtherImage;
+
+    internal static string? CorrectExtension(ImageKind kind, string relative)
+    {
+        var extension = Path.GetExtension(relative).ToLowerInvariant();
+        var canonical = kind switch
+        {
+            ImageKind.Jpeg when extension is not (".jpg" or ".jpeg" or ".jpe" or ".jfif") => ".jpg",
+            ImageKind.WebP when extension != ".webp" => ".webp",
+            ImageKind.Jxl when extension != ".jxl" => ".jxl",
+            ImageKind.Png when extension is not (".png" or ".apng") => ".png",
+            ImageKind.Heif when extension is not (".heic" or ".heif" or ".hif") => ".heif",
+            ImageKind.Avif when extension != ".avif" => ".avif",
+            _ => null
+        };
+        return canonical is null ? null : Path.ChangeExtension(relative, canonical);
+    }
     private static bool IsCompanionExtension(string extension) => extension.ToLowerInvariant() is ".xmp" or ".aae" or ".mov";
     private static bool IsMovie(string path) => Path.GetExtension(path).Equals(".mov", StringComparison.OrdinalIgnoreCase);
 
     internal static IEnumerable<string> FindPossibleCompanions(InventoryItem item)
     {
-        if (item.Kind is not (ImageKind.Jpeg or ImageKind.WebP or ImageKind.Jxl or ImageKind.OtherImage)) yield break;
+        if (!IsImageKind(item.Kind)) yield break;
         var path = item.FilePath;
         var parent = Path.GetDirectoryName(path)!;
         var name = Path.GetFileName(path);
@@ -486,7 +555,7 @@ public static partial class FileInventory
         var key = Path.GetFileNameWithoutExtension(path);
         var comparer = FilePaths.GetNameComparer(parent);
         // An approved exact full-name match takes priority over every same-stem image.
-        if (members.Any(item => (item.Kind is ImageKind.Jpeg or ImageKind.WebP or ImageKind.Jxl or ImageKind.OtherImage) &&
+        if (members.Any(item => IsImageKind(item.Kind) &&
             comparer.Equals(Path.GetFileName(item.FilePath), key))) yield break;
         var options = new EnumerationOptions { MatchType = MatchType.Win32, AttributesToSkip = 0, IgnoreInaccessible = false };
         foreach (var candidate in Directory.EnumerateFiles(parent, key + ".*", options))
@@ -506,7 +575,7 @@ public static partial class FileInventory
         using var file = FilePaths.OpenRead(path);
         var buffer = new byte[(int)Math.Min(HeaderBytes, file.Length)];
         file.ReadExactly(buffer);
-        return Classify(buffer) is ImageKind.Jpeg or ImageKind.WebP or ImageKind.Jxl or ImageKind.OtherImage;
+        return IsImageKind(Classify(buffer));
     }
 
     private static ImageKind Classify(ReadOnlySpan<byte> header)
@@ -515,7 +584,8 @@ public static partial class FileInventory
         if (header.StartsWith(new byte[] { 0xFF, 0x0A }) || header.StartsWith("\0\0\0\x0C"u8) && header.Length >= 12
             && header.Slice(4, 4).SequenceEqual("JXL "u8) && header.Slice(8, 4).SequenceEqual(new byte[] { 0x0D, 0x0A, 0x87, 0x0A })) return ImageKind.Jxl;
         if (header.StartsWith("RIFF"u8) && header.Length >= 12 && header.Slice(8, 4).SequenceEqual("WEBP"u8)) return ImageKind.WebP;
-        if (header.StartsWith(new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A }) || header.StartsWith("GIF87a"u8)
+        if (header.StartsWith(new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A })) return ImageKind.Png;
+        if (header.StartsWith("GIF87a"u8)
             || header.StartsWith("GIF89a"u8) || header.StartsWith("II*\0"u8) || header.StartsWith("MM\0*"u8)
             || header.StartsWith("II+\0"u8) || header.StartsWith("MM\0+"u8) || header.StartsWith("FUJIFILMCCD-RAW"u8)
             || header.StartsWith("IIRO"u8) || header.StartsWith("IIRS"u8) || header.StartsWith("IIU\0"u8) || header.StartsWith("FOVb"u8)
@@ -523,15 +593,27 @@ public static partial class FileInventory
             || (header.Length >= 14 && header.StartsWith("BM"u8) && header[6..10].SequenceEqual("\0\0\0\0"u8))) return ImageKind.OtherImage;
         if (header.Length >= 8 && header.Slice(4, 4).SequenceEqual("ftyp"u8))
         {
-            var boxLength = Math.Min(BinaryPrimitives.ReadUInt32BigEndian(header), (uint)header.Length);
-            for (var offset = 8; offset + 4 <= boxLength; offset += 4)
+            ulong length = BinaryPrimitives.ReadUInt32BigEndian(header);
+            int start = 8;
+            if (length == 1 && header.Length >= 16)
             {
-                if (offset == 12) continue; // This word is the minor version, between the major and compatible brands.
-                var brand = Encoding.ASCII.GetString(header.Slice(offset, 4));
-                if (brand is "avif" or "avis" or "heic" or "heix" or "hevc" or "hevx" or "heim" or "heis" or "hevm" or "hevs"
-                    or "mif1" or "msf1" or "MiHB" or "crx " or "cr3 " or "jxl ") return ImageKind.OtherImage;
+                length = BinaryPrimitives.ReadUInt64BigEndian(header[8..]);
+                start = 16;
             }
-            return ImageKind.Uncertain;
+            int end = (int)Math.Min(length, (ulong)header.Length);
+            if (end < start + 8) return ImageKind.Uncertain;
+            if (header.Slice(start, 4).SequenceEqual("mif3"u8))
+                return header.Slice(start + 4, 4).SequenceEqual("avif"u8) ? ImageKind.Avif : ImageKind.Heif;
+            ImageKind kind = ImageKind.Uncertain;
+            for (int offset = start; offset + 4 <= end; offset += offset == start ? 8 : 4)
+            {
+                var brand = Encoding.ASCII.GetString(header.Slice(offset, 4));
+                if (brand is "crx " or "cr3 " or "jxl ") return ImageKind.OtherImage;
+                if (brand is "avif" or "avis") kind = ImageKind.Avif;
+                if (kind != ImageKind.Avif && brand is ("heic" or "heix" or "hevc" or "hevx" or "heim" or "heis" or "hevm" or "hevs"
+                    or "mif1" or "msf1" or "MiHB" or "miaf" or "mif2" or "msf2")) kind = ImageKind.Heif;
+            }
+            return kind;
         }
         if (header.StartsWith(new byte[] { 0xFF, 0xD8 }) || header.StartsWith(new byte[] { 0x89, 0x50, 0x4E, 0x47 })
             || header.StartsWith("GIF8"u8) || header.StartsWith("FUJIFILM"u8) || header.StartsWith("RIFF"u8) && header.Length < 12)

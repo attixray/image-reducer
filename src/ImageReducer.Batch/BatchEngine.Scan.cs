@@ -47,6 +47,7 @@ public sealed partial class BatchEngine
         var snapshot = settings with {
             Sources = Array.AsReadOnly(settings.Sources.Select(Path.GetFullPath).ToArray()),
             ExcludedPaths = Array.AsReadOnly(settings.ExcludedPaths.Select(Path.GetFullPath).ToArray()),
+            IncludedPaths = settings.IncludedPaths is { } included ? Array.AsReadOnly(included.Select(FilePaths.Normalize).ToArray()) : null,
             OutputFolder = settings.Mode == "inplace" ? null : Path.GetFullPath(settings.OutputFolder!)
         };
         return Task.Run(() => ScanCoreAsync(snapshot, profile, progress, ct, forSample), ct);
@@ -69,33 +70,40 @@ public sealed partial class BatchEngine
                 recycleBlocks[volume] = reason = WindowsRecycle.MoveUnavailableReason(path);
             return reason;
         }
-        var inventory = await FileInventory.ScanForReviewAsync(settings.Sources, settings.OutputFolder, settings.Recursive,
-            new InlineProgress<int>(n => { discovered = n; progress?.Report(new("Discovering", n, 0, folder)); }), ct,
-            new InlineProgress<string>(path => { folder = path; progress?.Report(new("Discovering", discovered, 0, folder)); }),
-            mayRemoveSource: path => !forSample && settings.Mode != "copy" && MoveRecycleBlock(path) is null, skipVideos: skipVideos);
         var excluded = settings.ExcludedPaths.ToHashSet(StringComparer.Ordinal);
-        bool Excluded(InventoryItem item)
+        var approvedPaths = settings.IncludedPaths?.ToHashSet(StringComparer.Ordinal);
+        bool PathExcluded(string file)
         {
             if (excluded.Count == 0) return false;
-            for (var path = item.FilePath; path != null; path = Path.GetDirectoryName(path))
+            for (var path = file; path != null; path = Path.GetDirectoryName(path))
                 if (excluded.Contains(path)) return true;
             return false;
         }
+        var inventory = await FileInventory.ScanForReviewAsync(settings.Sources, settings.OutputFolder, settings.Recursive,
+            new InlineProgress<int>(n => { discovered = n; progress?.Report(new("Discovering", n, 0, folder)); }), ct,
+            new InlineProgress<string>(path => { folder = path; progress?.Report(new("Discovering", discovered, 0, folder)); }),
+            mayRemoveSource: path => !forSample && settings.Mode != "copy" && MoveRecycleBlock(path) is null, skipVideos: skipVideos,
+            includedPaths: approvedPaths, excludePath: excluded.Count == 0 ? null : PathExcluded);
+        bool Excluded(InventoryItem item) => (approvedPaths is not null && !approvedPaths.Contains(item.FilePath)) || PathExcluded(item.FilePath);
         var scanned = inventory.Items;
         var included = scanned.Where(i => i.IsSelected && !Excluded(i)).Select(i => i.FilePath).ToHashSet(StringComparer.Ordinal);
         var includedGroups = scanned.Where(i => i.GroupId is not null && included.Contains(i.FilePath)).Select(i => i.GroupId!).ToHashSet(StringComparer.Ordinal);
         var excludedGroups = scanned.Where(i => i.GroupId is not null && Excluded(i)).Select(i => i.GroupId!).ToHashSet(StringComparer.Ordinal);
         inventory = inventory with { Items = scanned.Where(i => included.Contains(i.FilePath) ||
             !i.IsSelected && i.GroupId is not null && includedGroups.Contains(i.GroupId) && !Excluded(i)).ToArray() };
-        var nameOwners = settings.Mode == "inplace" ? scanned : inventory.Items;
+        var nameOwners = settings.Mode == "inplace" ? [.. scanned, .. inventory.UninspectedNameOwners] : inventory.Items;
         var destinationCandidates = inventory.Items.Where(item => item.UninspectedVideoBytes is null).ToArray();
-        var originalNames = FileInventory.ReserveDestinations(inventory, destinationCandidates
-            .Select(x => new DestinationRequest(x.FilePath, x.RelativePath, true)).ToArray(), nameOwners).ToDictionary(x => x.FilePath);
-        var convertedNames = FileInventory.ReserveDestinations(inventory, destinationCandidates.Select(x => {
-            var format = TargetFormat(x.Kind, profile);
-            var relative = format is null ? x.RelativePath : Path.ChangeExtension(x.RelativePath, format == "jpeg" ? ".jpg" : "." + format);
-            return new DestinationRequest(x.FilePath, relative, format == null);
-        }).ToArray(), nameOwners).ToDictionary(x => x.FilePath);
+        var originalReservations = FileInventory.ReserveDestinations(inventory, destinationCandidates.Select(item => {
+            var corrected = settings.FixMismatchedExtensions ? item.CorrectExtensionName : null;
+            return new DestinationRequest(item.FilePath, corrected ?? item.RelativePath, corrected is null);
+        }).ToArray(), nameOwners);
+        var originalNames = originalReservations.ToDictionary(x => x.FilePath);
+        var convertedNames = FileInventory.ReserveDestinations(inventory, destinationCandidates
+            .Select(item => (Item: item, Format: TargetFormat(item.Kind, profile)))
+            .Where(x => x.Format is not null && (x.Item.Kind != ImageKind.Png || x.Format == "jxl"))
+            .Select(x => new DestinationRequest(x.Item.FilePath,
+                Path.ChangeExtension(x.Item.RelativePath, x.Format == "jpeg" ? ".jpg" : "." + x.Format), false))
+            .ToArray(), nameOwners, settings.FixMismatchedExtensions ? originalReservations : null).ToDictionary(x => x.FilePath);
         await using var worker = new WorkerClient(settings.Background, cpuLimit: cpuLimit);
         var images = new Dictionary<string, ImageInspection>(StringComparer.Ordinal);
         var rows = new List<PlanRow>(inventory.Items.Count);
@@ -103,7 +111,7 @@ public sealed partial class BatchEngine
         foreach (var item in inventory.Items)
         {
             ct.ThrowIfCancellationRequested();
-            if (index % 32 == 0 || IsSupported(item.Kind)) progress?.Report(new("Inspecting", index, inventory.Items.Count, item.FilePath));
+            if (index % 32 == 0 || FileInventory.IsConvertible(item.Kind)) progress?.Report(new("Inspecting", index, inventory.Items.Count, item.FilePath));
             index++;
             var original = originalNames.GetValueOrDefault(item.FilePath)?.RelativePath;
             var converted = convertedNames.GetValueOrDefault(item.FilePath)?.RelativePath;
@@ -120,13 +128,13 @@ public sealed partial class BatchEngine
                 reason = item.Reason ?? "The file could not be identified safely.";
             else if (item.CompanionStatus == CompanionStatus.Ambiguous)
                 reason = "The companion association is ambiguous. Retain the group.";
-            else if ((transferUnchanged || IsSupported(item.Kind) && (original != null || converted != null)) &&
+            else if ((transferUnchanged || FileInventory.IsConvertible(item.Kind) && (original != null || converted != null)) &&
                 MoveRecycleBlock(item.FilePath) is { } blocked)
             {
                 reason = blocked;
                 moveBlocked++;
             }
-            else if (IsSupported(item.Kind))
+            else if (FileInventory.IsConvertible(item.Kind))
             {
                 try
                 {
@@ -137,12 +145,27 @@ public sealed partial class BatchEngine
                     images.Add(item.FilePath, inspection);
                     width = inspection.Width; height = inspection.Height;
                     (plannedWidth, plannedHeight) = Decisions.Target(inspection, profile);
-                    var byteOnly = inspection.Animated || (inspection.Format == "jpeg" && inspection.Motion && !profile.ArchiveMotion) ||
+                    bool png = item.Kind == ImageKind.Png;
+                    bool protectedResize = inspection.PngLosslessOnly && (width != plannedWidth || height != plannedHeight);
+                    if (protectedResize) (plannedWidth, plannedHeight) = (width, height);
+                    bool heif = item.Kind is ImageKind.Heif or ImageKind.Avif;
+                    bool heifProtected = heif && (profile.OutputFormat == "original" || inspection.Hdr || inspection.Secondary || inspection.SourceOnly ||
+                        profile.OutputFormat == "jpeg" && (inspection.Alpha || inspection.Bits > 8));
+                    var jpegUnchanged = inspection.JpegReversibleOnly && (profile.OutputFormat != "jxl" || profile.Privacy != "none" ||
+                        profile.RequireLimits && (plannedWidth != width || plannedHeight != height));
+                    var byteOnly = jpegUnchanged || heifProtected || inspection.Animated || (inspection.Format == "jpeg" && inspection.Motion && !profile.ArchiveMotion) ||
+                        (png && (profile.OutputFormat != "jxl" || inspection.Hdr || inspection.Secondary)) ||
                         (item.GroupId != null && !(settings.Mode == "copy" && profile.Privacy != "none"));
                     var canKeep = Decisions.Select(inspection, item.Snapshot.Bytes, profile, settings.Mode,
                         [Decisions.Original(item.FilePath, item.Snapshot.Bytes, inspection)]).Winner != null;
-                    if (byteOnly && !canKeep && !(inspection.HeaderLimited && profile.Privacy != "none"))
-                        reason = "The unchanged group, animation or Motion Photo conflicts with a mandatory requirement.";
+                    if (protectedResize && profile.RequireLimits)
+                        reason = "This PNG cannot be resized under the lossless protection rules and exceeds a mandatory resolution limit.";
+                    else if (jpegUnchanged && !canKeep)
+                        reason = "The JPEG header has one extra byte. The profile rules exclude a byte-for-byte output.";
+                    else if (byteOnly && !canKeep && (png || heif || !inspection.HeaderLimited || profile.Privacy == "none"))
+                        reason = png ? "The PNG must stay in its original format and conflicts with a mandatory requirement." :
+                            heif ? "The HEIF or AVIF must stay unchanged and conflicts with a mandatory requirement." :
+                            "The unchanged group, animation or Motion Photo conflicts with a mandatory requirement.";
                     else if (byteOnly && original == null) reason = "The unchanged destination name is unavailable.";
                     else if (!byteOnly && original == null && converted == null) reason = "Every possible destination name conflicts.";
                     else
@@ -150,6 +173,10 @@ public sealed partial class BatchEngine
                         action = byteOnly ? (settings.Mode == "inplace" ? "Keep" : "Transfer") : "Process";
                         reason = byteOnly ? "Preserve the original file and associated media unchanged." :
                             "Compare verified candidates using the profile's size thresholds.";
+                        if (heif && profile.OutputFormat == "original") reason += " Select JPEG XL or JPEG to convert this input.";
+                        if (png && profile.OutputFormat != "jxl") reason += " Select JPEG XL to convert a PNG.";
+                        if (!byteOnly && converted != null && profile.CanCompareLossyPng(inspection))
+                            reason += $" Full-resolution lossy JPEG XL is eligible below {profile.PngLossyJxlPercent}% of the lossless JPEG XL size.";
                         if (inspection.Alpha && profile.OutputFormat == "jpeg") reason += " JPEG requires fully opaque pixels.";
                         if (inspection.Motion && profile.ArchiveMotion) reason += " Motion playback from JXL requires JPEG reconstruction.";
                         if (inspection.Warnings.Length > 0) reason += " " + string.Join(" ", inspection.Warnings);
@@ -180,8 +207,16 @@ public sealed partial class BatchEngine
                 action = "Transfer"; reason = "Transfer byte for byte according to the file handling rule.";
             }
             else reason = original == null ? "The destination name is unavailable." : "Excluded by the file handling rule.";
+            var correctedOutput = original is not null && original != item.RelativePath && action is "Process" or "Transfer" or "Keep"
+                ? original : null;
+            if (correctedOutput is not null && action == "Keep")
+            {
+                action = "Rename";
+                reason = "Correct the file extension by renaming the original in place.";
+            }
             rows.Add(new(item.FilePath, item.RelativePath, Kind(item.Kind), action, reason, item.Bytes, width, height)
-            { ProposedOutput = action == "Process" ? converted ?? original : action == "Transfer" ? original : null,
+            { ProposedOutput = action == "Process" ? converted ?? original : action is "Transfer" or "Rename" ? original : null,
+                CorrectedOutput = correctedOutput,
                 OriginalName = original, ConvertedName = converted, PlannedWidth = plannedWidth, PlannedHeight = plannedHeight });
         }
         var positions = rows.Select((r, n) => (r.Path, n)).ToDictionary(x => x.Path, x => x.n);
@@ -208,6 +243,10 @@ public sealed partial class BatchEngine
             risks.Add($"Move will skip {moveBlocked:N0} of the reviewed files because the Recycle Bin is unavailable at their source. " +
                 "Under File handling, choose Copy to convert and keep the originals, or choose Permanently delete to move them.");
         var process = rows.Where(r => r.Action == "Process").ToList();
+        int lossyPng = process.Count(r => r.ConvertedName is not null && images.TryGetValue(r.Path, out var png) && p.CanCompareLossyPng(png));
+        if (lossyPng > 0) risks.Add($"{lossyPng:N0} PNG images may use full-resolution lossy JPEG XL below {p.PngLossyJxlPercent}% of the lossless JPEG XL size.");
+        int corrected = rows.Count(r => r.CorrectedOutput is not null);
+        if (corrected > 0) risks.Add($"{corrected:N0} image filenames may receive a corrected extension when the original format is kept.");
         int resize = process.Count(r => r.Width != r.PlannedWidth || r.Height != r.PlannedHeight);
         if (resize > 0) risks.Add($"{resize:N0} images may be downscaled. Resolution limits are {(p.RequireLimits ? "mandatory" : "subject to the savings thresholds")}.");
         if (process.Count > 0)
@@ -233,17 +272,17 @@ public sealed partial class BatchEngine
         if (s.RemoveEmptyFolders && s.Mode != "copy") risks.Add("Source subfolders left empty by this run may be removed.");
         int skip = rows.Count(r => r.Action == "Skip");
         if (skip > 0) risks.Add($"{skip:N0} items will be skipped. See the file list for reasons.");
-        if (rows.Any(r => r.Action is "Process" or "Transfer"))
+        if (rows.Any(r => r.Action is "Process" or "Transfer" or "Rename"))
             risks.Add("If a destination exists, you can skip it, approve sending it to the Recycle Bin before replacement, or abort the conversion.");
         if (risks.Count == 0) risks.Add("The selected files will be transferred unchanged.");
         return risks;
     }
 
-    private static string Kind(ImageKind kind) => kind switch { ImageKind.Jpeg => "jpeg", ImageKind.WebP => "webp", ImageKind.Jxl => "jxl",
-        ImageKind.OtherImage => "otherImage", ImageKind.OtherFile => "otherFile", ImageKind.Companion => "companion", _ => "uncertain" };
-    private static bool IsSupported(ImageKind kind) => kind is ImageKind.Jpeg or ImageKind.WebP or ImageKind.Jxl;
+    private static string Kind(ImageKind kind) => kind switch { ImageKind.Jpeg => "jpeg", ImageKind.WebP => "webp", ImageKind.Jxl => "jxl", ImageKind.Png => "png",
+        ImageKind.Heif => "heif", ImageKind.Avif => "avif", ImageKind.OtherImage => "otherImage", ImageKind.OtherFile => "otherFile", ImageKind.Companion => "companion", _ => "uncertain" };
     private static string? TargetFormat(ImageKind kind, ProcessingProfile profile) =>
-        IsSupported(kind) ? (profile.OutputFormat == "original" ? Kind(kind) : profile.OutputFormat) : null;
+        !FileInventory.IsConvertible(kind) || (kind is ImageKind.Heif or ImageKind.Avif && profile.OutputFormat == "original")
+            ? null : profile.OutputFormat == "original" ? Kind(kind) : profile.OutputFormat;
     private static bool FileError(Exception ex) => ex is IOException or UnauthorizedAccessException or InvalidOperationException or
         ArgumentException or NotSupportedException or InvalidDataException or JsonException or System.ComponentModel.Win32Exception;
 

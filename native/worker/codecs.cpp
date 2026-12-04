@@ -62,6 +62,15 @@ void jpegHeader(tjhandle handle, ByteView input) {
     tjCheck(handle, tj3Set(handle,TJPARAM_MAXPIXELS,static_cast<int>(pixelLimit)));
     tjCheck(handle, tj3DecompressHeader(handle,input.data(),input.size()));
 }
+Bytes withoutJpegPadding(ByteView data, std::size_t offset) {
+    require(offset > 0 && offset < data.size(), "Invalid JPEG header padding location");
+    Bytes clean;
+    clean.reserve(data.size() - 1);
+    const auto at = data.begin() + static_cast<std::ptrdiff_t>(offset);
+    clean.insert(clean.end(), data.begin(), at);
+    clean.insert(clean.end(), at + 1, data.end());
+    return clean;
+}
 bool adobeInk(ByteView bytes, int expected) {
     for (std::size_t i = 2; i + 4 < bytes.size();) {
         if (bytes[i++] != 0xff) break;
@@ -162,6 +171,11 @@ Image makeImage(const Info& info) {
     return {info.size,info.bits,info.colorChannels,std::vector<std::uint16_t>(pixelCount(info.size)*4),info.metadata.icc};
 }
 Image decodeJpeg(ByteView data,const Info& info,const Stop& stop) {
+    Bytes clean;
+    if (info.jpegDqtPadding) {
+        clean = withoutJpegPadding(data,info.jpegDqtPadding);
+        data = clean;
+    }
     auto handle = tj(TJINIT_DECOMPRESS);
     jpegHeader(handle.get(),data);
     auto result = makeImage(info);
@@ -381,7 +395,9 @@ Bytes jxlOutput(const Image& image,const Encoding& settings,bool lossless,const 
     info.ysize = image.size.height;
     info.bits_per_sample = image.bits;
     info.num_color_channels = image.channels;
-    info.uses_original_profile = lossless || settings.jxlQuality == 100;
+    // With XYB, libjxl can replace a supplied ICC with a compact color description.
+    // Keep tagged pixels in their original profile so the output retains the exact ICC bytes.
+    info.uses_original_profile = lossless || settings.jxlQuality == 100 || !image.icc.empty();
     if (alpha) { info.num_extra_channels = 1; info.alpha_bits = image.bits; }
     if (image.bits > 12 || image.size.width > 262144 || image.size.height > 262144)
         jxlCheck(enc,JxlEncoderSetCodestreamLevel(enc,10));
@@ -434,7 +450,19 @@ Info inspect(ByteView data,std::uint64_t totalBytes) {
     if (data.size() >= 2 && data[0] == 0xff && data[1] == 0xd8) {
         info.format = "jpeg";
         auto t = tj(TJINIT_DECOMPRESS);
-        jpegHeader(t.get(),data);
+        Bytes checkedHeader;
+        ByteView header = data;
+        try { jpegHeader(t.get(),header); }
+        catch (const std::runtime_error& error) {
+            if (tj3GetErrorCode(t.get()) != TJERR_WARNING ||
+                std::string_view(error.what()) != "Corrupt JPEG data: 1 extraneous bytes before marker 0xdb") throw;
+            info.metadata = readMetadata(data,info.format,totalBytes,&info.jpegDqtPadding);
+            if (!info.jpegDqtPadding) throw;
+            checkedHeader = withoutJpegPadding(data.first(std::min(data.size(),headerByteLimit)),info.jpegDqtPadding);
+            header = checkedHeader;
+            t = tj(TJINIT_DECOMPRESS);
+            jpegHeader(t.get(),header);
+        }
         info.size = {static_cast<unsigned>(tj3Get(t.get(),TJPARAM_JPEGWIDTH)),
                      static_cast<unsigned>(tj3Get(t.get(),TJPARAM_JPEGHEIGHT))};
         info.bits = static_cast<unsigned>(tj3Get(t.get(),TJPARAM_PRECISION));
@@ -442,8 +470,8 @@ Info inspect(ByteView data,std::uint64_t totalBytes) {
         auto model = tj3Get(t.get(),TJPARAM_COLORSPACE);
         info.cmyk = model == TJCS_CMYK || model == TJCS_YCCK;
         info.colorChannels = info.cmyk ? 4 : model == TJCS_GRAY ? 1 : 3;
-        info.invertedInk = info.cmyk && adobeInk(data,model == TJCS_CMYK ? 0 : 2);
-        info.metadata = readMetadata(data,info.format,totalBytes);
+        info.invertedInk = info.cmyk && adobeInk(header,model == TJCS_CMYK ? 0 : 2);
+        if (!info.jpegDqtPadding) info.metadata = readMetadata(data,info.format,totalBytes);
         info.orientation = exifOrientation(info.metadata.exif);
     } else if (data.size() >= 12 && prefix(data,"RIFF") && prefix(data.subspan(8),"WEBP")) {
         info.format = "webp";
@@ -466,6 +494,11 @@ Info inspect(ByteView data,std::uint64_t totalBytes) {
         } else require(bool(d),"Corrupt WebP container");
         info.metadata = readMetadata(data,info.format,totalBytes);
         info.orientation = exifOrientation(info.metadata.exif);
+    } else if (data.size() >= 8 && png_sig_cmp(data.data(),0,8) == 0) {
+        info = inspectPng(data,totalBytes);
+    } else if (isHeif(data.first(std::min<std::size_t>(data.size(),4096)))) {
+        require(!info.headerLimited,"HEIF/AVIF needs container inspection");
+        info = inspectHeif(data);
     } else if (auto signature = JxlSignatureCheck(data.data(),data.size()); signature == JXL_SIG_CODESTREAM || signature == JXL_SIG_CONTAINER) {
         info.format = "jxl";
         auto d = decoder(data,JXL_DEC_BASIC_INFO | JXL_DEC_COLOR_ENCODING);
@@ -503,6 +536,7 @@ Image decode(ByteView data,const Info& info,const Stop& stop) {
     stop.check();
     if (info.format == "jpeg") return decodeJpeg(data,info,stop);
     if (info.format == "webp") return decodeWebp(data,info,stop);
+    if (info.format == "png") return decodePng(data,info,stop);
     return decodeJxl(data,info,stop);
 }
 
@@ -510,6 +544,7 @@ Bytes encode(const Image& image,const std::string& format,const Encoding& settin
     stop.check();
     if (format == "jpeg") return jpegOutput(image,settings,m,stop);
     if (format == "webp") return webpOutput(image,settings,lossless,m,stop);
+    require(format == "jxl","Unsupported output format");
     return jxlOutput(image,settings,lossless,m,stop);
 }
 

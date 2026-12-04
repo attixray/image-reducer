@@ -1135,7 +1135,7 @@
   <data name="Available with Keep original and JPEG XL quality below 100." xml:space="preserve">
     <value>Available with Keep original and JPEG XL quality below 100.</value>
   </data>
-  <data name="Changes selection for every source file, including files hidden by the filter." xml:space="preserve">
+  <data name="Changes selection for all files shown by the current filters." xml:space="preserve">
     <value>Changes selection for every source file, including files hidden by the filter.</value>
   </data>
   <data name="Checking for interrupted operations…" xml:space="preserve">
@@ -1225,8 +1225,8 @@
   <data name="Scan the selected files and review the plan. Conversion starts after you approve it." xml:space="preserve">
     <value>Scan the selected files and review the plan. Conversion starts after you approve it.</value>
   </data>
-  <data name="Select a JPEG, WebP, or JPEG XL image in Sources." xml:space="preserve">
-    <value>Select a JPEG, WebP, or JPEG XL image in Sources.</value>
+  <data name="Select a supported image in Sources." xml:space="preserve">
+    <value>Select a supported image in Sources.</value>
   </data>
   <data name="Selected" xml:space="preserve">
     <value>Selected</value>
@@ -1269,5 +1269,125 @@
   </data>
   <data name="JPEG Q{0}  ·  JXL Q{1}  ·  WebP Q{2}" xml:space="preserve">
     <value>JPEG Q{0}  ·  JXL Q{1}  ·  WebP Q{2}</value>
+  </data>
+  <data name="Fix mismatched file extensions" xml:space="preserve">
+    <value>Fix mismatched file extensions</value>
+  </data>
+  <data name="Use the detected extension when keeping a JPEG, PNG, WebP or JPEG XL image in its original format." xml:space="preserve">
+    <value>Use the detected extension when keeping a JPEG, PNG, WebP or JPEG XL image in its original format.</value>
+  </data>
+  <data name="Maximum lossy PNG size (% of lossless output)" xml:space="preserve">
+    <value>Maximum lossy PNG size (% of lossless output)</value>
+  </data>
+  <data name="Allow lossy PNG → JXL below" xml:space="preserve">
+    <value>Allow lossy PNG → JXL below</value>
+  </data>
+  <data name="% of lossless size" xml:space="preserve">
+    <value>% of lossless size</value>
+  </data>
+  <data name="At full resolution, compare both verified JPEG XL encodes at the selected quality. Protected PNG types stay lossless." xml:space="preserve">
+    <value>At full resolution, compare both verified JPEG XL encodes at the selected quality. Protected PNG types stay lossless.</value>
+  </data>
+  <data name="JPEG, WebP, PNG, JPEG XL, HEIC / HEIF and AVIF can be processed. Other files follow File handling." xml:space="preserve">
+    <value>JPEG, WebP, PNG, JPEG XL, HEIC / HEIF and AVIF can be processed. Other files follow File handling.</value>
+  </data>
+  <data name="Keep original format as {0}" xml:space="preserve">
+    <value>Keep original format as {0}</value>
+  </data>
+  <data name="Rename verified originals in place" xml:space="preserve">
+    <value>Rename verified originals in place</value>
+  </data>
+  <data name="Possible lossy full-resolution PNG" xml:space="preserve">
+    <value>Possible lossy full-resolution PNG</value>
+  </data>
+  <data name="Possible file extension correction" xml:space="preserve">
+    <value>Possible file extension correction</value>
+  </data>
+  <data name="Image Reducer will close and restart. Unsaved rules and preferences will be discarded." xml:space="preserve">
+    <value>Image Reducer will close and restart. Unsaved rules and preferences will be discarded.</value>
+  </data>
+  <data name="Image Reducer will close and restart to apply the update." xml:space="preserve">
+    <value>Image Reducer will close and restart to apply the update.</value>
+  </data>
+  <data name="Install version {0}?" xml:space="preserve">
+    <value>Install version {0}?</value>
+  </data>
+  <data name="Keep working" xml:space="preserve">
+    <value>Keep working</value>
+  </data>
+  <data name="Finish or safely abort the conversion before installing the update." xml:space="preserve">
+    <value>Finish or safely abort the conversion before installing the update.</value>
+  </data>
+  <data name="Close the other Image Reducer window or wait for its worker to finish before restarting." xml:space="preserve">
+    <value>Close the other Image Reducer window or wait for its worker to finish before restarting.</value>
+  </data>
+  <data name="Formats" xml:space="preserve">
+    <value>Formats</value>
+  </data>
+  <data name="Filter the source list by file extension." xml:space="preserve">
+    <value>Filter the source list by file extension.</value>
+  </data>
+  <data name="JPEG (.jpg, .jpeg, .jpe, .jfif)" xml:space="preserve">
+    <value>JPEG (.jpg, .jpeg, .jpe, .jfif)</value>
+  </data>
+  <data name="PNG (.png, .apng)" xml:space="preserve">
+    <value>PNG (.png, .apng)</value>
+  </data>
+  <data name="JPEG XL (.jxl)" xml:space="preserve">
+    <value>JPEG XL (.jxl)</value>
+  </data>
+  <data name="WebP (.webp)" xml:space="preserve">
+    <value>WebP (.webp)</value>
+  </data>
+  <data name="All supported formats" xml:space="preserve">
+    <value>All supported formats</value>
+  </data>
+  <data name="All files" xml:space="preserve">
+    <value>All files</value>
+  </data>
+  <data name="Clear" xml:space="preserve">
+    <value>Clear</value>
+  </data>
+  <data name="No formats" xml:space="preserve">
+    <value>No formats</value>
+  </data>
+  <data name="Formats · {0}" xml:space="preserve">
+    <value>Formats · {0}</value>
+  </data>
+  <data name="Include only shown files" xml:space="preserve">
+    <value>Include only shown files</value>
+  </data>
+  <data name="Select the files that match both filters and exclude all other source files from the conversion." xml:space="preserve">
+    <value>Select the files that match both filters and exclude all other source files from the conversion.</value>
+  </data>
+  <data name="HEIC / HEIF (.heic, .heif, .hif)" xml:space="preserve">
+    <value>HEIC / HEIF (.heic, .heif, .hif)</value>
+  </data>
+  <data name="AVIF (.avif)" xml:space="preserve">
+    <value>AVIF (.avif)</value>
+  </data>
+  <data name="Open" xml:space="preserve">
+    <value>Open</value>
+  </data>
+  <data name="Open source file" xml:space="preserve">
+    <value>Open source file</value>
+  </data>
+  <data name="Reveal" xml:space="preserve">
+    <value>Reveal</value>
+  </data>
+  <data name="Reveal in File Explorer" xml:space="preserve">
+    <value>Reveal in File Explorer</value>
+  </data>
+  <data name="Open containing folder" xml:space="preserve">
+    <value>Open containing folder</value>
+  </data>
+  <data name="The source file could not be opened." xml:space="preserve">
+    <value>The source file could not be opened.</value>
+  </data>
+  <data name="The source file could not be revealed." xml:space="preserve">
+    <value>The source file could not be revealed.</value>
+  </data>
+  <data name="Loading preview…" xml:space="preserve">
+    <value>Loading preview…</value>
   </data>
 </root>

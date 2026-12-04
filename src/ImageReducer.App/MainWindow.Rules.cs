@@ -59,9 +59,12 @@ internal sealed partial class MainWindow
         }));
         content.Children.Add(Divider());
 
+        var fixExtensions = Check(T("Fix mismatched file extensions"), _fixMismatchedExtensions, value => _fixMismatchedExtensions = value);
+        SetHelp(fixExtensions, T("Use the detected extension when keeping a JPEG, PNG, WebP or JPEG XL image in its original format."));
         if (_mode == "inplace")
         {
             content.Children.Add(Field(T("Other image formats"), Text(T("Keep unchanged"), 12, muted: true)));
+            content.Children.Add(fixExtensions);
             content.Children.Add(Field(T("Other files"), Select(T("Other files"), _recycleOther ? "recycle" : "keep", value =>
             {
                 _recycleOther = value == "recycle";
@@ -77,6 +80,7 @@ internal sealed partial class MainWindow
                     if (moving) { _moveOtherImages = value; UpdateRuleStatus(); }
                     else Change(_profile with { TransferOtherImages = value });
                 }));
+            content.Children.Add(fixExtensions);
             content.Children.Add(TransferField(T("Other files"), moving ? _moveOtherFiles : _profile.TransferOtherFiles,
                 moving, value =>
                 {
@@ -314,15 +318,28 @@ internal sealed partial class MainWindow
         }, help: help);
         var lossy = Check(T("Allow lossy full-resolution JPEG XL"), _profile.AllowLossyFullJxl,
             value => Change(_profile with { AllowLossyFullJxl = value }));
+        var pngPercent = Number(T("Maximum lossy PNG size (% of lossless output)"), _profile.PngLossyJxlPercent, 1, 100,
+            value => Change(_profile with { PngLossyJxlPercent = (int)value }));
+        pngPercent.Width = 65;
+        var pngLossy = Check(T("Allow lossy PNG → JXL below"), _profile.AllowLossyPngJxl, value =>
+        {
+            Change(_profile with { AllowLossyPngJxl = value });
+            pngPercent.IsEnabled = value;
+        });
+        var pngRule = Row(5, pngLossy, pngPercent, Hint(T("% of lossless size")));
+        pngRule.IsVisible = _profile.OutputFormat == "jxl";
+        SetHelp(pngLossy, T("At full resolution, compare both verified JPEG XL encodes at the selected quality. Protected PNG types stay lossless."), showOnDisabled: true);
         void UpdateLossyAvailability()
         {
             lossy.IsEnabled = _profile.CanEncodeLossyFullResolutionJxl("jxl");
             SetHelp(lossy, T(lossy.IsEnabled
                 ? "Allow lossy JPEG XL at the original dimensions if it meets the active size savings goals."
                 : "Available with Keep original and JPEG XL quality below 100."), showOnDisabled: true);
+            pngLossy.IsEnabled = _profile.JxlQuality < 100;
+            pngPercent.IsEnabled = pngLossy.IsEnabled && _profile.AllowLossyPngJxl;
         }
         UpdateLossyAvailability();
-        return Stack(5, BuildJxlQuality(UpdateLossyAvailability), effort, effortNote, lossy);
+        return Stack(5, BuildJxlQuality(UpdateLossyAvailability), effort, effortNote, lossy, pngRule);
     }
 
     private Control BuildJpegOptions()
@@ -540,7 +557,7 @@ internal sealed partial class MainWindow
         return Across(title, control, "1.08*,1*");
     }
 
-    private CheckBox Check(string? label, bool enabled, Action<bool> action)
+    private CheckBox Check(string? label, bool enabled, Action<bool>? action = null)
     {
         var check = new CheckBox { IsChecked = enabled, MinHeight = 25, MinWidth = label is null ? 23 : 0, Padding = new Thickness(4, 1, 0, 1) };
         if (label is not null)
@@ -548,7 +565,7 @@ internal sealed partial class MainWindow
             check.Content = Text(label, 12, wrap: true);
             AutomationProperties.SetName(check, label);
         }
-        check.IsCheckedChanged += (_, _) => action(check.IsChecked == true);
+        if (action is not null) check.IsCheckedChanged += (_, _) => action(check.IsChecked == true);
         return check;
     }
 

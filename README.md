@@ -1,6 +1,6 @@
 # Image Reducer
 
-Image Reducer is an open-source Windows app for resizing and converting batches of JPEG, JPEG XL, and WebP photos. It measures the candidate file sizes and can keep a full-resolution version when resizing saves too little extra space. Compare a single photo side by side before you approve the batch.
+Image Reducer is an open-source Windows app for resizing and converting batches of JPEG, JPEG XL, WebP, PNG, HEIC/HEIF, and AVIF images. It measures the candidate file sizes and can keep a full-resolution version when resizing saves too little extra space. Compare a single image side by side before you approve the batch.
 
 **[Download Image Reducer for Windows x64](https://github.com/attixray/image-reducer/releases/latest)** · [Build from source](#build-from-source)
 
@@ -10,14 +10,14 @@ Image Reducer is an open-source Windows app for resizing and converting batches 
 
 Image Reducer targets Windows 10 22H2 and Windows 11 on x64. The desktop app has been verified on Windows 10 22H2. See the [verification notes](docs/Verification.md) for the test results and outstanding platform checks.
 
-- **Installer.** Run `ImageReducer.Desktop-win-x64-Setup.exe`. Use **Preferences → Check for updates** to download and install future releases. The app and its image worker update together.
+- **Installer.** Run `ImageReducer.Desktop-win-x64-Setup.exe`. If Image Reducer is running, Setup waits for you to finish or abort the conversion and close the app before you choose **Retry**. Use **Preferences → Check for updates** to download a future release and confirm its installation. The app and its image worker update together.
 - **Portable ZIP.** Extract the entire archive and open `ImageReducer.exe`. To update, close the app and extract the newer ZIP into a fresh folder.
 
 Both distributions include the .NET runtime. Public downloads and in-app updates are available without signing in to GitHub. The Windows packages are unsigned.
 
 ## Resize your first batch
 
-1. Under **Sources**, add files or folders. Use **Filter files** to narrow the list and **Include subfolders** to control scanning. The **Include all** checkbox also applies to files hidden by the filter.
+1. Under **Sources**, add files or folders. Use **Filter files** and **Formats** to narrow the list by name and extension. **Include only shown files** sets the conversion selection to the visible matches. **Include all** applies to the whole source list. Use **Include subfolders** to control scanning.
 2. Pick a profile under **Processing rules**. Select **Copy** and a destination folder to keep the originals while you try the app.
 3. Select a photo and choose **Compare output quality**. The preview uses the current profile and shows the measured sizes and dimensions for both files. Choose **Fit** for the full images, use **1:1** for pixel inspection, or scroll to zoom and drag to pan. Hold the comparison button beneath the output to see a full-resolution encode when one is available.
 4. Choose **Start conversion…** to open **Review changes**. Check the planned operations and their possible effects, then choose **Accept and start conversion**.
@@ -49,7 +49,11 @@ You can edit both savings thresholds, choose a bounding box or megapixel limit, 
 
 Resolution and output format are independent. With **Force output format** off, an eligible original can keep its existing format. With it on, the app skips files for which it cannot produce an eligible output in the chosen format.
 
-Image Reducer reads **JPEG** (`.jpg`, `.jpeg`), **JPEG XL** (`.jxl`), and **WebP** (`.webp`). Outputs can use the source format, JPEG, or JPEG XL. Select **Source format** to keep WebP when resizing a WebP. A reversible JPEG XL can restore the original JPEG byte for byte. Recognized formats such as PNG and camera RAW can be transferred unchanged.
+Image Reducer reads **JPEG** (`.jpg`, `.jpeg`), **JPEG XL** (`.jxl`), **WebP** (`.webp`), **PNG** (`.png`, `.apng`), **HEIC / HEIF** (`.heic`, `.heif`, `.hif`), and **AVIF** (`.avif`). Select **Source format** to keep WebP when resizing a WebP. A reversible JPEG XL can restore the original JPEG byte for byte. Recognized formats such as camera RAW can be transferred unchanged.
+
+Select **JPEG XL** to convert static PNGs. **Photo Library Optimization** compares a lossy full-resolution encode with the verified lossless JXL and requires it to be strictly smaller than 30% of that file, as well as meeting the profile's savings goals. Indexed, transparent and 16-bit PNGs qualify only for full-resolution lossless output. APNG remains eligible for unchanged transfer, subject to mandatory constraints.
+
+Static HEIC/HEIF and AVIF can be converted to JPEG XL, with alpha and compatible color profiles preserved. Opaque 8-bit inputs are also eligible for JPEG. Embedded EXIF and XMP follow the active metadata policy. Image sequences, HDR, and files with protected auxiliary images such as depth maps stay in their original format or are skipped when the profile requires an incompatible transformation.
 
 ## Handle originals and long runs
 
@@ -60,6 +64,8 @@ Image Reducer reads **JPEG** (`.jpg`, `.jpeg`), **JPEG XL** (`.jxl`), and **WebP
 | **In place** | Replaces the original with a verified output when the rules allow it. If the original wins unchanged, it stays in place. |
 
 Copy and Move preserve the relative folder structure. The review includes protected companions such as XMP sidecars and Live Photo videos. If Windows cannot confirm recycling, Image Reducer keeps or recovers the source and records the reason. When the Recycle Bin is disabled on a destination drive, overwriting existing outputs requires a separate confirmation once per run. Results distinguish file-size savings from estimated free space, since files in the Recycle Bin still occupy space.
+
+Enable **File handling → Fix mismatched file extensions** to use the detected extension when a supported image stays in its original format. Copy and Move use the corrected name at the destination. In place renames the verified original in its folder. Review lists the possible corrections, and companion groups keep their paired names.
 
 In **Preferences**, set the input and output folders independently. For example, remember the last input folder so you can work through different albums, and select a fixed output folder for your converted copies. You can override the destination for the current session under **File handling**.
 

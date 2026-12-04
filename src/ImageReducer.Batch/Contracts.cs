@@ -15,6 +15,8 @@ public sealed record ProcessingProfile
     public double? MegapixelLimit { get; init; } = 2;
     public bool RequireLimits { get; init; }
     public bool AllowLossyFullJxl { get; init; }
+    public bool AllowLossyPngJxl { get; init; }
+    public int PngLossyJxlPercent { get; init; } = 30;
     public int JxlQuality { get; init; } = 90;
     public int JxlEffort { get; init; } = 7;
     public int JpegQuality { get; init; } = 92;
@@ -38,8 +40,13 @@ public sealed record ProcessingProfile
     public bool TransferOtherFiles { get; init; }
 
     public bool CanEncodeLossyFullResolutionJxl(string sourceFormat) =>
-        Resolution == "keep" && JxlQuality < 100 &&
+        sourceFormat != "png" && Resolution == "keep" && JxlQuality < 100 &&
         (OutputFormat == "jxl" || (OutputFormat == "original" && sourceFormat == "jxl"));
+
+    internal bool CanCompareLossyPng(ImageInspection source) => source.Format == "png" &&
+        AllowLossyPngJxl && OutputFormat == "jxl" && JxlQuality < 100 && !source.PngLosslessOnly &&
+        !source.Animated && !source.Secondary && !source.Hdr &&
+        (!RequireLimits || Decisions.Fits(source.Width, source.Height, this));
 
     internal void Validate()
     {
@@ -56,6 +63,8 @@ public sealed record ProcessingProfile
             throw new ArgumentException("Quality must be between 0 and 100 and effort between 1 and 9.");
         if (!ValidSavings(OriginalSavings) || (FullSavings.HasValue && !ValidSavings(FullSavings.Value)))
             throw new ArgumentException("Savings must be a percentage from 0 to 100.");
+        if (PngLossyJxlPercent is < 1 or > 100)
+            throw new ArgumentException("The PNG lossy output size threshold must be between 1 and 100 percent.");
     }
 
     private static bool ValidSavings(double value) => double.IsFinite(value) && value >= 0 && value <= 100;
@@ -79,7 +88,7 @@ public static class Presets
         };
         return Array.AsReadOnly(new[]
         {
-            new ProcessingProfile(),
+            new ProcessingProfile { AllowLossyPngJxl = true },
             new ProcessingProfile { Name = "Lossless JXL Archive", Resolution = "keep", JxlQuality = 100, ArchiveMotion = true },
             new ProcessingProfile { Name = "Web Sharing", OutputFormat = "jpeg", ForceFormat = true, Privacy = "all",
                 PreserveMetadata = false, PreserveThumbnail = false, RequireLimits = true, TransferOtherImages = false },
@@ -95,12 +104,14 @@ public sealed record BatchSettings
 {
     public required IReadOnlyList<string> Sources { get; init; }
     public IReadOnlyList<string> ExcludedPaths { get; init; } = Array.Empty<string>();
+    public IReadOnlyList<string>? IncludedPaths { get; init; }
     public string Mode { get; init; } = "copy";
     public string? OutputFolder { get; init; }
     public bool Recursive { get; init; } = true;
     public bool RecycleOtherFiles { get; init; }
     public bool PermanentDelete { get; init; }
     public bool RemoveEmptyFolders { get; init; }
+    public bool FixMismatchedExtensions { get; init; }
     public bool Background { get; init; }
     public int? MaxCpuCores { get; init; }
     public bool PreventSleep { get; init; } = true;
@@ -111,6 +122,7 @@ public sealed record PlanRow(string Path, string RelativePath, string Kind, stri
     public string? ProposedOutput { get; internal init; }
     public int PlannedWidth { get; internal init; }
     public int PlannedHeight { get; internal init; }
+    public string? CorrectedOutput { get; internal init; }
     internal string? OriginalName { get; init; }
     internal string? ConvertedName { get; init; }
 }
@@ -153,7 +165,7 @@ public sealed class BatchPlan
     {
         Settings = settings; Profile = profile; Inventory = inventory; Images = images;
         Rows = rows.AsReadOnly(); Risks = risks.AsReadOnly();
-        TotalInputBytes = rows.Where(row => row.Action is "Process" or "Transfer" or "Keep").Sum(row => row.Bytes);
+        TotalInputBytes = rows.Where(row => row.Action is "Process" or "Transfer" or "Keep" or "Rename").Sum(row => row.Bytes);
         var groups = new List<PlanRiskGroup>();
         void Add(string title, Func<PlanRow, bool> applies)
         {
@@ -164,6 +176,9 @@ public sealed class BatchPlan
             (row.Width != row.PlannedWidth || row.Height != row.PlannedHeight);
         Add("Possible resolution reduction", Resize);
         Add("Possible lossy encoding", r => MayEncodeLossy(r, profile, images));
+        Add("Possible lossy full-resolution PNG", r => r.Action == "Process" && r.ConvertedName is not null &&
+            images.TryGetValue(r.Path, out var png) && profile.CanCompareLossyPng(png));
+        Add("Possible file extension correction", r => r.CorrectedOutput is not null);
         Add("Metadata changes or uncertain preservation", r => r.Action == "Process" &&
             (!profile.PreserveMetadata || !profile.PreserveThumbnail || profile.Privacy != "none" ||
                 (images.TryGetValue(r.Path, out var image) && (image.MetadataPresent || image.HeaderLimited))));
@@ -180,6 +195,8 @@ public sealed class BatchPlan
         if (row.Action != "Process" || !images.TryGetValue(row.Path, out var source)) return false;
         var target = profile.OutputFormat == "original" ? source.Format : profile.OutputFormat;
         bool resize = row.Width != row.PlannedWidth || row.Height != row.PlannedHeight;
+        if (source.Format == "png")
+            return profile.CanCompareLossyPng(source) || (target == "jxl" && resize && !source.PngLosslessOnly && profile.JxlQuality < 100);
         return (resize && (target != "jxl" || profile.JxlQuality < 100)) ||
             (profile.ForceFormat && profile.OutputFormat == "jpeg") ||
             (profile.AllowLossyFullJxl && profile.CanEncodeLossyFullResolutionJxl(source.Format));
@@ -189,6 +206,7 @@ public sealed class BatchPlan
 public sealed record ResultRow(string Path, string? Destination, string Outcome, string Reason, long SourceBytes, long OutputBytes, long RecycledBytes)
 {
     public bool SourceDisposed { get; internal init; }
+    public bool SourceRenamed { get; internal init; }
     public long DestinationRecycledBytes { get; internal init; }
     public long DestinationDeletedBytes { get; internal init; }
 }
@@ -213,7 +231,7 @@ public sealed record BatchReport(IReadOnlyList<ResultRow> Rows, bool Canceled)
             }
             foreach (var row in Rows)
             {
-                if (row.SourceDisposed || row.RecycledBytes != 0)
+                if (row.SourceDisposed && !row.SourceRenamed || row.RecycledBytes != 0)
                 {
                     var source = Current(row.Path);
                     totals[source.Volume] = source with { RemovedBytes = source.RemovedBytes + row.SourceBytes,
@@ -222,7 +240,7 @@ public sealed record BatchReport(IReadOnlyList<ResultRow> Rows, bool Canceled)
                 if (row.Destination != null && row.OutputBytes > 0)
                 {
                     var dest = Current(row.Destination);
-                    totals[dest.Volume] = dest with { WrittenBytes = dest.WrittenBytes + row.OutputBytes,
+                    totals[dest.Volume] = dest with { WrittenBytes = dest.WrittenBytes + (row.SourceRenamed ? 0 : row.OutputBytes),
                         RemovedBytes = dest.RemovedBytes + row.DestinationRecycledBytes + row.DestinationDeletedBytes,
                         RecycledBytes = dest.RecycledBytes + row.DestinationRecycledBytes };
                 }

@@ -131,7 +131,7 @@ public sealed partial class BatchEngine
             var originalAllowed = (inPlace || row.OriginalName is not null) &&
                 (!profile.ForceFormat || TargetFormat(item.Kind, profile) == image.Format) &&
                 (!profile.RequireLimits || Decisions.Fits(image.Width, image.Height, profile));
-            if (inPlace && originalAllowed) return null; // Keeping the source uses no destination.
+            if (inPlace && originalAllowed && row.CorrectedOutput is null) return null; // Keeping the source uses no destination.
 
             var encoded = row.ConvertedName is { } encodedName ? FileInventory.ResolveDestination(plan.Inventory, item, encodedName) : null;
             var original = originalAllowed ? FileInventory.ResolveDestination(plan.Inventory, item, row.OriginalName!) : null;
@@ -365,7 +365,8 @@ public sealed partial class BatchEngine
                             pub.Item.Snapshot?.Bytes ?? 0, pub.OutputBytes, pub.RecycledBytes)
                             {
                                 SourceDisposed = pub.Status == PublicationStatus.Recycled || (pub.Status == PublicationStatus.Published &&
-                                    operation.Request!.Disposition != SourceDisposition.Keep),
+                                    (operation.Request!.Disposition != SourceDisposition.Keep || operation.Request.Mode == PublicationMode.RenameOriginal)),
+                                SourceRenamed = pub.Status == PublicationStatus.Published && operation.Request!.Mode == PublicationMode.RenameOriginal,
                                 DestinationRecycledBytes = pub.DestinationRecycledBytes,
                                 DestinationDeletedBytes = pub.DestinationDeletedBytes
                             });
@@ -395,7 +396,7 @@ public sealed partial class BatchEngine
 
                     processedInputBytes += result.SourceBytes;
                     outputBytes += bytes;
-                    if (result.SourceBytes > 0 && selected[result.Path].Kind is "jpeg" or "webp" or "jxl" or "otherImage")
+                    if (result.SourceBytes > 0 && selected[result.Path].Kind is "jpeg" or "webp" or "jxl" or "png" or "heif" or "avif" or "otherImage")
                     {
                         relativeSizeSum += (double)bytes / result.SourceBytes;
                         imageCount++;
@@ -473,7 +474,7 @@ public sealed partial class BatchEngine
             var winner = evaluated.Decision.Winner;
             reason = Explain(evaluated, item.Snapshot!.Bytes);
             if (winner == null) return NoWrite("Skipped", reason);
-            if (winner.Kind == "original" && settings.Mode == "inplace") return NoWrite("Kept", reason);
+            if (winner.Kind == "original" && settings.Mode == "inplace" && row.CorrectedOutput is null) return NoWrite("Kept", reason);
             if (winner.Kind != "original")
             {
                 candidate = winner.Path;
@@ -484,15 +485,18 @@ public sealed partial class BatchEngine
             }
         }
         if (name == null) return NoWrite("Skipped", "No approved destination name is available.");
+        bool correctExtension = candidate is null && row.CorrectedOutput == name;
         var mode = settings.Mode switch {
+            "inplace" when correctExtension => PublicationMode.RenameOriginal,
             "inplace" => PublicationMode.InPlace,
             "move" when !retain => candidate == null ? PublicationMode.MoveOriginal : PublicationMode.EncodedMove,
             _ => candidate == null ? PublicationMode.CopyOriginal : PublicationMode.EncodedCopy
         };
-        if (retain) removal = SourceDisposition.Keep;
+        if (retain || mode == PublicationMode.RenameOriginal) removal = SourceDisposition.Keep;
+        if (correctExtension && row.Action != "Rename") reason += $" Correct the file extension to {Path.GetExtension(name)}.";
         var request = new PublicationRequest(item, candidate, mode, name, removal, candidateSnapshot,
             AllowExplicitCompanionOmission: settings.Mode == "copy" && plan.Profile.Privacy != "none", VerifiedSource: verifiedSource)
-        { VerifyCopyContents = plan.Profile.FullVerification };
+        { VerifyCopyContents = plan.Profile.FullVerification, CorrectExtension = correctExtension };
         return new(request, null, reason);
     }
 
@@ -590,6 +594,25 @@ public sealed partial class BatchEngine
     private static string? ResolveOptional(JsonElement root, string name, string directory) =>
         root.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String && !string.IsNullOrEmpty(value.GetString())
             ? TemporaryDirectory.ResolveFile(directory, value.GetString()!) : null;
+
+    public static bool CanPreviewReviewFile(PlanRow row) => row.Kind is ("jpeg" or "png" or "webp" or "jxl" or "heif" or "avif") &&
+        row.Width > 0 && row.Height > 0 && (long)row.Width * row.Height <= 32_000_000 && row.Bytes is > 0 and <= 24 * 1024 * 1024;
+
+    public Task<byte[]?> ReviewThumbnailAsync(PlanRow row, CancellationToken ct)
+    {
+        if (!CanPreviewReviewFile(row)) return Task.FromResult<byte[]?>(null);
+        return Task.Run(async () =>
+        {
+            var path = FilePaths.Normalize(row.Path);
+            using var guard = FilePaths.GuardParent(path);
+            await using var source = FilePaths.OpenRead(path);
+            using var temp = new TemporaryDirectory();
+            await using var worker = new WorkerClient(background: true);
+            var preview = await worker.RequestAsync("thumbnail", path, new ProcessingProfile(), temp, false,
+                (result, stage) => ResolveOptional(result, "sourcePreview", stage!), ct).ConfigureAwait(false);
+            return preview is not null ? await File.ReadAllBytesAsync(preview, ct).ConfigureAwait(false) : null;
+        }, ct);
+    }
 
     public Task<SampleSet> SampleAsync(BatchPlan plan, IReadOnlyList<string> paths, IProgress<BatchProgress>? progress, CancellationToken ct)
     {

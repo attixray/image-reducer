@@ -8,17 +8,25 @@ public static partial class FileInventory
         => ReserveDestinations(inventory, requests, inventory.Items);
 
     internal static IReadOnlyList<DestinationReservation> ReserveDestinations(InventorySnapshot inventory,
-        IReadOnlyList<DestinationRequest> requests, IReadOnlyList<InventoryItem> nameOwners)
+        IReadOnlyList<DestinationRequest> requests, IReadOnlyList<InventoryItem> nameOwners,
+        IEnumerable<DestinationReservation>? reservedCorrections = null)
     {
         if (requests.Count == 0) return [];
         var items = inventory.Items.ToDictionary(x => x.FilePath, StringComparer.Ordinal);
         var cache = new DestinationPaths(inventory.OutputRoot);
         var originals = new Dictionary<string, List<string>>(StringComparer.Ordinal);
         foreach (var item in nameOwners)
+            ClaimOriginal(item, item.RelativePath);
+        if (reservedCorrections is not null)
+            foreach (var reservation in reservedCorrections)
+                if (reservation.RelativePath is { } corrected && items.TryGetValue(reservation.FilePath, out var item) && corrected != item.RelativePath)
+                    ClaimOriginal(item, corrected);
+
+        void ClaimOriginal(InventoryItem item, string relativePath)
         {
             try
             {
-                var target = ResolveDestination(inventory, item, item.RelativePath);
+                var target = ResolveDestination(inventory, item, relativePath);
                 var key = cache.Key(target);
                 if (!originals.TryGetValue(key, out var owners)) originals.Add(key, owners = []);
                 owners.Add(item.FilePath);

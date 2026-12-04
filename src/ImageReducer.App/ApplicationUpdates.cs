@@ -14,6 +14,7 @@ internal static class ApplicationUpdates
     private const string Repository = "https://github.com/attixray/image-reducer";
     private const string TokenVariable = "IMAGEREDUCER_GITHUB_TOKEN";
     private const string TestFeedVariable = "IMAGEREDUCER_TEST_UPDATE_FEED";
+    private const string SetupGate = @"Local\ImageReducer.SetupGuard";
 
     internal static string CurrentVersion => VelopackLocator.Current.CurrentlyInstalledVersion?.ToString()
         ?? typeof(Program).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()!
@@ -54,10 +55,25 @@ internal static class ApplicationUpdates
         _ => UiText.Get(fallback)
     };
 
-    internal static bool IsAnotherInstanceRunning()
+    internal static void WaitForSetup()
+    {
+        if (!OperatingSystem.IsWindows() || VelopackLocator.Current is not { IsPortable: false, CurrentlyInstalledVersion: not null }) return;
+        using var gate = new Mutex(false, SetupGate);
+        try { gate.WaitOne(); }
+        catch (AbandonedMutexException) { } // An interrupted setup released the gate.
+        gate.ReleaseMutex();
+    }
+
+    internal static bool HasRunningPeers()
     {
         var path = Environment.ProcessPath!;
-        var processes = Process.GetProcessesByName(Path.GetFileNameWithoutExtension(path));
+        var folder = Path.GetDirectoryName(path);
+        return HasPeer(Path.GetFileNameWithoutExtension(path), folder) || HasPeer("ImageReducer.Worker", folder);
+    }
+
+    private static bool HasPeer(string name, string? folder)
+    {
+        var processes = Process.GetProcessesByName(name);
         try
         {
             foreach (var process in processes)
@@ -65,7 +81,7 @@ internal static class ApplicationUpdates
                 if (process.Id == Environment.ProcessId) continue;
                 try
                 {
-                    if (string.Equals(path, process.MainModule?.FileName, StringComparison.OrdinalIgnoreCase)) return true;
+                    if (string.Equals(folder, Path.GetDirectoryName(process.MainModule?.FileName), StringComparison.OrdinalIgnoreCase)) return true;
                 }
                 catch (InvalidOperationException) { } // The process exited during inspection.
                 catch (Win32Exception) { return true; } // An elevated copy may be inaccessible.

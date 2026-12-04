@@ -33,7 +33,7 @@ internal sealed partial class MainWindow
     {
         var title = F("Compare output quality — {0}", DisplayName(path));
         var window = NewDialog(title, 994, 779);
-        var settings = CaptureSettings() with { Sources = [path], ExcludedPaths = [] };
+        var settings = CaptureSettings(path);
         using var cancel = new CancellationTokenSource();
         var loading = true;
         var closed = false;

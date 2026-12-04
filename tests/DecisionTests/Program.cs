@@ -28,6 +28,10 @@ Expect("enforce stricter of two thresholds", "original", image, p with { Origina
 Expect("prefer JXL", "original", image, p with { Resolution = "keep" }, original, Make("pixelLossless", 1_100_000));
 Expect("force JXL", "pixelLossless", image, p with { Resolution = "keep", ForceFormat = true }, original, Make("pixelLossless", 1_100_000));
 Expect("mandatory size allows growth", "resized", image, p with { RequireLimits = true }, original, Make("resized", 1_100_000));
+Expect("padded JPEG can be reconstructed exactly", "reversible", image with { JpegReversibleOnly = true }, p,
+    original, Make("resized", 100), Make("reversible", 850_000));
+Expect("padded JPEG with a mandatory resize is skipped", null, image with { JpegReversibleOnly = true },
+    p with { RequireLimits = true }, original, Make("resized", 100));
 Expect("animated hard limit", null, image with { Animated = true }, p with { RequireLimits = true }, original, Make("resized", 50_000));
 Expect("animated optional", "original", image with { Animated = true }, p, original, Make("resized", 50_000));
 Expect("reconsider verified full candidate", "reversible", image, p, original, Make("resized", 100_000, loss: true), Make("reversible", 800_000));
@@ -54,6 +58,24 @@ Expect("force respects alpha veto from worker", null, image with { Format = "web
 Expect("corrupt candidate", "original", image, p, original, Make("resized", 100) with { Verified = false });
 Expect("unknown route", "original", image, p, original, Make("unknown", 2));
 Expect("tie preserves original", "original", image, p, original, Make("reversible", mb));
+var png = image with { Format = "png" };
+var pngPolicy = p with { Resolution = "keep", AllowLossyPngJxl = true };
+var pngOriginal = Make("original", mb, "png");
+var pngLossless = Make("pixelLossless", 800_000);
+var pngLossy = Make("fullLossy", 239_999);
+Expect("PNG lossy strictly below 30 percent", "fullLossy", png, pngPolicy, pngOriginal, pngLossless, pngLossy);
+Expect("PNG lossy exactly 30 percent", "pixelLossless", png, pngPolicy, pngOriginal, pngLossless, pngLossy with { Bytes = 240_000 });
+Expect("PNG retains a smaller original on rejected lossy output", "original", png, pngPolicy,
+    pngOriginal, pngLossless with { Bytes = 1_100_000 }, pngLossy with { Bytes = 400_000 });
+Expect("PNG lossy requires a verified lossless alternative", "original", png, pngPolicy,
+    pngOriginal, pngLossless with { Verified = false }, pngLossy);
+Expect("PNG lossy opt-in is separate from JPEG XL at full resolution", "pixelLossless", png,
+    fullJxl, pngOriginal, pngLossless, pngLossy);
+Expect("protected PNG cannot resize or encode lossily", "pixelLossless", png with { PngLosslessOnly = true },
+    p with { AllowLossyPngJxl = true }, pngOriginal, pngLossless, pngLossy, Make("resized", 20_000));
+Expect("animation retains PNG", "original", png with { Animated = true }, pngPolicy, pngOriginal, pngLossless, pngLossy);
+Expect("forcing JXL still needs the PNG lossy threshold", "pixelLossless", png, pngPolicy with { ForceFormat = true },
+    pngOriginal, pngLossless with { Bytes = 1_100_000 }, pngLossy with { Bytes = 400_000 });
 if (Decisions.Target(image, p) != (1920, 1440)) throw new Exception("Bounding box dimensions.");
 if (Decisions.Target(image with { Width = 1, Height = 100_000 }, p) != (1, 1920)) throw new Exception("Extreme aspect ratio.");
 Console.WriteLine($"{passed + 2} decision and dimension checks passed.");
@@ -61,3 +83,4 @@ if (args.Length != 0 && args[0] == "--worker")
     await Integration.RunAsync(args.Contains("--cpu-limit") ? 2 : null, args.Contains("--exercise-recycle-bin"));
 if (args.Length != 0 && args[0] == "--large") await Integration.ScanLargeAsync();
 if (args.Length != 0 && args[0] == "--faults") await WorkerFaults.Verify();
+if (args.Length == 3 && args[0] == "--heif") await HeifIntegration.RunAsync(args[1], args[2]);

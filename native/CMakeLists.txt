@@ -1,10 +1,12 @@
 cmake_minimum_required(VERSION 3.24)
-project(ImageReducerWorker VERSION 1.0.7 LANGUAGES CXX)
+project(ImageReducerWorker VERSION 1.0.15 LANGUAGES CXX)
 
 find_package(JPEG REQUIRED)
 find_package(libjpeg-turbo CONFIG REQUIRED)
 find_package(WebP CONFIG REQUIRED)
 find_package(PNG REQUIRED)
+find_package(libheif CONFIG REQUIRED)
+find_package(ZLIB REQUIRED)
 find_package(lcms2 CONFIG REQUIRED)
 find_package(nlohmann_json CONFIG REQUIRED)
 find_package(hwy CONFIG REQUIRED)
@@ -18,13 +20,13 @@ find_path(ZIMG_INCLUDE_DIR NAMES zimg.h REQUIRED)
 find_library(ZIMG_LIB NAMES zimg REQUIRED)
 
 add_executable(ImageReducer.Worker WIN32
-    worker/main.cpp worker/codecs.cpp worker/metadata.cpp worker/resize.cpp worker/resize_zimg.cpp)
+    worker/main.cpp worker/codecs.cpp worker/png.cpp worker/heif.cpp worker/metadata.cpp worker/resize.cpp worker/resize_zimg.cpp)
 target_compile_features(ImageReducer.Worker PRIVATE cxx_std_20)
 target_compile_definitions(ImageReducer.Worker PRIVATE IMAGE_REDUCER_VERSION="${PROJECT_VERSION}")
 target_include_directories(ImageReducer.Worker PRIVATE "${JXL_INCLUDE_DIR}" "${ZIMG_INCLUDE_DIR}")
 target_link_libraries(ImageReducer.Worker PRIVATE
     JPEG::JPEG $<IF:$<TARGET_EXISTS:libjpeg-turbo::turbojpeg>,libjpeg-turbo::turbojpeg,libjpeg-turbo::turbojpeg-static>
-    WebP::libwebpmux WebP::webpdemux WebP::webp PNG::PNG
+    WebP::libwebpmux WebP::webpdemux WebP::webp PNG::PNG ZLIB::ZLIB heif
     nlohmann_json::nlohmann_json "${JXL_LIB}" "${JXL_CMS_LIB}" "${JXL_THREADS_LIB}" "${ZIMG_LIB}" hwy::hwy
     unofficial::brotli::brotlienc unofficial::brotli::brotlidec lcms2::lcms2 Threads::Threads)
 if(MINGW)
@@ -41,6 +43,24 @@ else()
     target_compile_options(ImageReducer.Worker PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 install(TARGETS ImageReducer.Worker RUNTIME DESTINATION .)
+if(WIN32 AND VCPKG_TARGET_TRIPLET STREQUAL "x64-windows-imagereducer")
+    install(FILES "$<TARGET_FILE:heif>" "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/bin/libde265.dll" DESTINATION .)
+endif()
+
+if(WIN32)
+    enable_language(RC)
+    add_executable(ImageReducer.SetupGuard WIN32 setup/main.cpp setup/setup.rc)
+    target_compile_features(ImageReducer.SetupGuard PRIVATE cxx_std_20)
+    target_compile_definitions(ImageReducer.SetupGuard PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
+    target_link_libraries(ImageReducer.SetupGuard PRIVATE shell32 ole32 user32 uuid)
+    if(MSVC)
+        target_compile_options(ImageReducer.SetupGuard PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:/W4;/utf-8;/EHsc>")
+        target_link_options(ImageReducer.SetupGuard PRIVATE "/MANIFESTINPUT:${CMAKE_CURRENT_SOURCE_DIR}/worker/worker.manifest")
+        set_property(TARGET ImageReducer.SetupGuard PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    elseif(MINGW)
+        target_link_options(ImageReducer.SetupGuard PRIVATE -municode)
+    endif()
+endif()
 
 if("exiv2-prototype" IN_LIST VCPKG_MANIFEST_FEATURES)
     find_package(exiv2 CONFIG REQUIRED)

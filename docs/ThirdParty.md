@@ -21,6 +21,8 @@ The installer also includes `licenses/velopack` with notices for the version of 
 
 The native CMake worker uses the ports at the vcpkg revision in `native/vcpkg.json`. Its Windows x64 build statically links libjpeg-turbo 3.1.2, libjxl 0.11.1, libwebp 1.6.0, Little CMS 2.17, libpng 1.6.50, zlib 1.3.1, Highway 1.3.0, Brotli 1.1.0, nlohmann/json 3.12.0 and zimg 3.0.6. Windows file operations use operating system APIs. The zimg overlay port and source hash are in `native/ports/zimg`. The exact-area box filter is part of Image Reducer.
 
+The Windows worker loads replaceable libheif and libde265 DLLs from the application directory. Both libraries use the GNU Lesser General Public License, version 3. Their notices are in `licenses/libheif.txt` and `licenses/libde265.txt`. Libheif links the BSD-2-Clause dav1d AV1 decoder. Its notice is in `licenses/dav1d.txt`. The overlay ports in `native/ports` record the source hashes, build options and libheif export patch. [libheif 1.23.7 source](https://github.com/strukturag/libheif/archive/refs/tags/v1.23.7.tar.gz) · [libde265 1.1.3 source](https://github.com/strukturag/libde265/archive/refs/tags/v1.1.3.tar.gz) · [dav1d 1.5.5 source](https://github.com/videolan/dav1d/archive/refs/tags/1.5.5.tar.gz)
+
 This software is based in part on the work of the Independent JPEG Group. The Windows packages include the libjpeg-turbo license notices in `licenses/libjpeg-turbo.txt`. [libjpeg-turbo 3.1.2 redistribution terms](https://github.com/libjpeg-turbo/libjpeg-turbo/blob/3.1.2/LICENSE.md)
 
 ## Qualification and benchmark tools

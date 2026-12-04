@@ -50,9 +50,14 @@ if ($FrameworkDependent) { $publishArgs += '--no-self-contained' } else { $publi
 & dotnet @publishArgs
 Check-Exit 'Publish desktop'
 Copy-Item -LiteralPath $worker.FullName -Destination $OutputDirectory -Force
+foreach ($library in 'heif.dll', 'libde265.dll') {
+    $dll = Join-Path (Split-Path -Parent $share) "bin/$library"
+    if (!(Test-Path -LiteralPath $dll -PathType Leaf)) { throw "Missing native decoder library at $dll" }
+    Copy-Item -LiteralPath $dll -Destination $OutputDirectory -Force
+}
 $licenses = Join-Path $OutputDirectory 'licenses'
 New-Item -Path $licenses -ItemType Directory -Force | Out-Null
-$nativePorts = 'brotli', 'highway', 'lcms', 'libjpeg-turbo', 'libjxl', 'libpng', 'libwebp', 'nlohmann-json', 'zimg', 'zlib'
+$nativePorts = 'brotli', 'dav1d', 'highway', 'lcms', 'libde265', 'libheif', 'libjpeg-turbo', 'libjxl', 'libpng', 'libwebp', 'nlohmann-json', 'zimg', 'zlib'
 foreach ($port in $nativePorts) {
     $license = Join-Path $share "$port/copyright"
     if (!(Test-Path -LiteralPath $license -PathType Leaf)) { throw "Missing native notice at $license" }

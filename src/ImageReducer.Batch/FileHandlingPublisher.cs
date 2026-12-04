@@ -152,6 +152,7 @@ public sealed class SafeFilePublisher : IAsyncDisposable
             {
                 var member = work[index];
                 if (inventory.OutputRoot is null && member.Target is not null) RecordSourceFolder(member.SourcePath, folderTimes);
+                if (member.Request.Mode == PublicationMode.RenameOriginal) continue;
                 if (member.Target is not null)
                 {
                     var destinationParent = Path.GetDirectoryName(member.Target)!;
@@ -170,7 +171,7 @@ public sealed class SafeFilePublisher : IAsyncDisposable
             {
                 ct.ThrowIfCancellationRequested();
                 var member = work[index];
-                if (member.Target is not null)
+                if (member.Stage is not null && member.Target is not null)
                 {
                     var destinationParent = Path.GetDirectoryName(member.Target)!;
                     lockedDirectories.Add(FilePaths.GuardDirectory(destinationParent, create: inventory.OutputRoot is not null));
@@ -201,6 +202,14 @@ public sealed class SafeFilePublisher : IAsyncDisposable
                     }, member.Notes.Add, ct).ConfigureAwait(false);
                 }
                 if (member.ReplacedDestination is not { } previous) continue;
+                if (member.Request.Mode == PublicationMode.RenameOriginal)
+                {
+                    // A crash after the rename must be able to identify the original at its new name.
+                    await using var source = FilePaths.OpenRead(member.SourcePath);
+                    var verified = await FileSnapshot.CaptureAsync(source, member.SourcePath, true, ct).ConfigureAwait(false);
+                    if (!member.Source.Matches(verified)) throw ChangedSource();
+                    member.StageSnapshot = verified;
+                }
                 if (member.Request.ApprovedDestination!.Replacement == DestinationReplacement.PermanentlyDelete)
                 {
                     // This exact file becomes the backup when its directory entry is detached by handle.
@@ -228,9 +237,9 @@ public sealed class SafeFilePublisher : IAsyncDisposable
                     if (destinationRecycler.Availability(member.Target!) != RecycleAvailability.Disabled)
                         throw new IOException("The destination's Recycle Bin setting changed before permanent overwrite.");
                     using var target = FilePaths.OpenRead(member.Target!, allowDeleteByHandle: true);
-                    var current = await FileSnapshot.CaptureAsync(target, member.Target!, true, CancellationToken.None, streams: true)
+                    var current = await FileSnapshot.CaptureAsync(target, member.Target!, true, CancellationToken.None)
                         .ConfigureAwait(false);
-                    if (!previous.Previous.Matches(current) || !previous.Previous.StreamsMatch(current))
+                    if (!previous.Previous.Matches(current))
                         throw new IOException("The existing destination changed after overwrite approval.");
                     FilePaths.RenameHandle(target.SafeFileHandle, previous.BackupPath);
                     member.ReplacedDestination = previous with { Detached = true };
@@ -246,7 +255,15 @@ public sealed class SafeFilePublisher : IAsyncDisposable
             }
             foreach (var member in work.Where(x => x.Target is not null && !x.SamePath))
             {
-                await PublishStageAsync(member).ConfigureAwait(false);
+                if (member.Request.Mode == PublicationMode.RenameOriginal)
+                {
+                    var installed = await FileJournal.CommitRenameAsync(member.SourcePath, member.Target!, member.Source, reuseVerifiedStamp: true)
+                        .ConfigureAwait(false);
+                    member.StageSnapshot ??= installed;
+                    member.Published = true;
+                    if (preserveFileTimes) FilePaths.SetVerifiedFileTimes(member.Target!, installed, member.OriginalTimes, member.Notes.Add);
+                }
+                else await PublishStageAsync(member).ConfigureAwait(false);
                 Checkpoint(JournalPhase.Published);
             }
 
@@ -271,9 +288,9 @@ public sealed class SafeFilePublisher : IAsyncDisposable
                         // Journal recovery can restore this exact file after interruption between detach and no-overwrite install.
                         if (RecordSourceFolder(member.SourcePath, folderTimes)) Checkpoint(JournalPhase.PendingDisposition);
                         using var source = FilePaths.OpenRead(member.SourcePath, allowDeleteByHandle: true);
-                        var current = await FileSnapshot.CaptureAsync(source, member.SourcePath, true, CancellationToken.None, streams: true)
+                        var current = await FileSnapshot.CaptureAsync(source, member.SourcePath, true, CancellationToken.None)
                             .ConfigureAwait(false);
-                        if (!member.Source.Matches(current) || !member.Source.StreamsMatch(current)) throw ChangedSource();
+                        if (!member.Source.Matches(current)) throw ChangedSource();
                         FilePaths.RenameHandle(source.SafeFileHandle, member.Recovery!);
                     }
                     member.DispositionConfirmed = true;
@@ -380,7 +397,7 @@ public sealed class SafeFilePublisher : IAsyncDisposable
                 if (prior is null && !canAsk) throw DestinationConflict();
                 ct.ThrowIfCancellationRequested();
                 var collision = await InspectCollisionAsync(member.SourcePath, member.Source, target, member.InputMatches.Bytes, ct).ConfigureAwait(false);
-                if (prior is not null && (collision.Existing is not { } current || !prior.Existing.Matches(current) || !prior.Existing.StreamsMatch(current)))
+                if (prior is not null && (collision.Existing is not { } current || !prior.Existing.Matches(current)))
                     throw new IOException("The existing destination changed after overwrite approval.");
                 if (prior is null) throw new DestinationApprovalRequired(collision);
                 if (!collision.CanOverwrite) throw new PublicationSkippedException(CollisionSkipped(collision));
@@ -471,7 +488,8 @@ public sealed class SafeFilePublisher : IAsyncDisposable
         if (request.Disposition != SourceDisposition.Keep && item.Snapshot.Sha256 is null &&
             (!inventory.MetadataOnlyReview || !item.Snapshot.HasStableStamp))
             throw new IOException("Source removal requires a stable filesystem identity and change time or a verified content snapshot.");
-        if (inventory.OutputRoot is null != (request.Mode is PublicationMode.InPlace or PublicationMode.RecycleOnly))
+        bool rename = request.Mode == PublicationMode.RenameOriginal;
+        if (inventory.OutputRoot is null != (request.Mode is PublicationMode.InPlace or PublicationMode.RecycleOnly or PublicationMode.RenameOriginal))
             throw new IOException("The request does not match the approved output mode.");
         if (request.Mode is PublicationMode.CopyOriginal or PublicationMode.EncodedCopy && request.Disposition != SourceDisposition.Keep)
             throw new IOException("Copy mode must retain the source.");
@@ -479,13 +497,17 @@ public sealed class SafeFilePublisher : IAsyncDisposable
             throw new IOException("Only a confirmed other file can be recycled without a replacement.");
         if (request.Mode == PublicationMode.InPlace && request.Disposition == SourceDisposition.Keep)
             throw new IOException("In-place replacement requires an explicit source disposition.");
-        if (request.Mode is PublicationMode.CopyOriginal or PublicationMode.MoveOriginal && request.DestinationRelativePath != item.RelativePath)
-            throw new IOException("Unchanged transfers must retain their names.");
+        if (rename || (request.Mode is PublicationMode.CopyOriginal or PublicationMode.MoveOriginal && request.DestinationRelativePath != item.RelativePath))
+        {
+            if (!request.CorrectExtension || !item.IsExtensionCorrection(request.DestinationRelativePath) ||
+                rename && request.Disposition != SourceDisposition.Keep)
+                throw new IOException("Only an approved extension correction may change an unchanged file's name.");
+        }
         if (item.Kind == ImageKind.Companion && item.GroupId is null && request.Disposition != SourceDisposition.Keep)
             throw new IOException("An unmatched companion must remain at its source path.");
 
         var encoded = request.Mode is PublicationMode.EncodedCopy or PublicationMode.EncodedMove or PublicationMode.InPlace;
-        if (encoded && (item.Kind is not (ImageKind.Jpeg or ImageKind.WebP or ImageKind.Jxl) || request.CandidatePath is null
+        if (encoded && (!FileInventory.IsConvertible(item.Kind) || request.CandidatePath is null
             || request.CandidateSnapshot?.Sha256 is null || request.CandidateSnapshot.Bytes < 1))
             throw new IOException("A matching verified encoded candidate is required.");
         if (!encoded && (request.CandidatePath is not null || request.CandidateSnapshot is not null))
@@ -493,16 +515,13 @@ public sealed class SafeFilePublisher : IAsyncDisposable
 
         locks.Add(FilePaths.GuardParent(item.FilePath));
         CheckScannedParent(item.FilePath);
-        var preserveStreams = !encoded && !request.AllowExplicitCompanionOmission;
         using var sourceFile = FilePaths.OpenRead(item.FilePath);
-        var needsRecoveryDigest = request.Disposition != SourceDisposition.Keep && (encoded || request.Mode == PublicationMode.RecycleOnly);
+        var needsRecoveryDigest = request.Disposition != SourceDisposition.Keep && (encoded || request.Mode == PublicationMode.RecycleOnly) ||
+            rename && !item.Snapshot.HasStableStamp;
         var source = await FileSnapshot.CaptureAsync(sourceFile, item.FilePath, needsRecoveryDigest || item.Snapshot.Sha256 is not null,
-            ct, fingerprint: item.Snapshot.SampleSha256 is not null, streams: preserveStreams || request.Disposition != SourceDisposition.Keep)
+            ct, fingerprint: item.Snapshot.SampleSha256 is not null)
             .ConfigureAwait(false);
         if (!item.Snapshot.Matches(source) || (request.VerifiedSource is { } verified && !verified.MatchesStamp(source))) throw ChangedSource();
-        if (request.Disposition != SourceDisposition.Keep && !item.Snapshot.StreamsMatch(source)) throw ChangedSource();
-        if (encoded && request.Disposition != SourceDisposition.Keep && source.NamedStreams is { Length: > 0 })
-            throw new IOException("The original has named data streams that the encoded output cannot preserve. The source was retained.");
         var target = request.Mode == PublicationMode.RecycleOnly ? null : FileInventory.ResolveDestination(inventory, item, request.DestinationRelativePath);
         var samePath = target is not null && FilePaths.SamePath(target, item.FilePath);
         if (samePath && request.Mode != PublicationMode.InPlace) throw DestinationConflict();
@@ -511,7 +530,7 @@ public sealed class SafeFilePublisher : IAsyncDisposable
         if (encoded && (FilePaths.SamePath(candidate, item.FilePath) || source.Identity is not null && source.Identity == expected.Identity
             || target is not null && FilePaths.SamePath(candidate, target)))
             throw new IOException("An encoded candidate must have its own temporary identity and name.");
-        return new Member(request, source, candidate, expected, target, samePath, preserveStreams);
+        return new Member(request, source, candidate, expected, target, samePath);
     }
 
     internal async Task<DestinationCollision> InspectCollisionAsync(string sourcePath, FileSnapshot source, string target,
@@ -522,7 +541,7 @@ public sealed class SafeFilePublisher : IAsyncDisposable
         DestinationReplacement replacement = DestinationReplacement.Recycle;
         try
         {
-            existing = await FileSnapshot.CaptureAsync(target, ct, streams: true).ConfigureAwait(false);
+            existing = await FileSnapshot.CaptureAsync(target, ct).ConfigureAwait(false);
             if (existing.Identity is { } identity && sourceIdentities.Contains(identity))
                 reason = "The destination shares a file identity with an approved source.";
             else
@@ -587,8 +606,6 @@ public sealed class SafeFilePublisher : IAsyncDisposable
         }
         if (member.InputMatches.Sha256 is { } expected && copiedDigest is not null && copiedDigest != expected)
             throw new IOException("The approved candidate or original changed during staging.");
-        if (member.PreserveStreams && member.InputMatches.NamedStreams is { Length: > 0 } named)
-            await FilePaths.CopyNamedStreamsAsync(member.InputPath, path, named, ct).ConfigureAwait(false);
         if (!current.MatchesStamp(FilePaths.ReadStamp(input, member.InputPath)))
             throw new IOException("The approved candidate or original changed during staging.");
 
@@ -601,11 +618,11 @@ public sealed class SafeFilePublisher : IAsyncDisposable
                 throw new IOException("The staged file was replaced before restoring timestamps.");
             FilePaths.SetVerifiedFileTimes(path, stamp, member.OriginalTimes, member.Notes.Add);
         }
-        var staged = await FileSnapshot.CaptureAsync(path, ct, member.PreserveStreams, digest: copiedDigest is not null, fingerprint: false)
+        var staged = await FileSnapshot.CaptureAsync(path, ct, digest: copiedDigest is not null, fingerprint: false)
             .ConfigureAwait(false);
         if (member.StageSnapshot.Identity is { } stagedIdentity && staged.Identity != stagedIdentity || staged.Bytes != current.Bytes ||
-            staged.Sha256 != copiedDigest || !member.InputMatches.StreamsMatch(staged))
-            throw new IOException("The staged file or its named data streams differ from the transferred file.");
+            staged.Sha256 != copiedDigest)
+            throw new IOException("The staged file differs from the transferred file.");
         member.StageSnapshot = staged;
         if (member.Request.Mode == PublicationMode.MoveOriginal)
         {
@@ -636,8 +653,8 @@ public sealed class SafeFilePublisher : IAsyncDisposable
         Action<FileSnapshot> checkpoint, Action<string> note, CancellationToken ct)
     {
         await using var source = FilePaths.OpenRead(sourcePath);
-        var current = await FileSnapshot.CaptureAsync(source, sourcePath, true, ct, streams: true).ConfigureAwait(false);
-        if (!expected.Matches(current) || !expected.StreamsMatch(current))
+        var current = await FileSnapshot.CaptureAsync(source, sourcePath, true, ct).ConfigureAwait(false);
+        if (!expected.Matches(current))
             throw new IOException($"The file changed before a recovery backup could be verified: {sourcePath}");
         if (current.Identity is not null && FilePaths.TryLinkRecoveryFile(sourcePath, path))
         {
@@ -657,9 +674,9 @@ public sealed class SafeFilePublisher : IAsyncDisposable
         FilePaths.CopyRecoveryFile(sourcePath, path, ct);
         await using (var backup = FilePaths.OpenRead(path))
             checkpoint(FilePaths.ReadStamp(backup, path));
-        var recovered = await FileSnapshot.CaptureAsync(path, ct, streams: true).ConfigureAwait(false);
-        if (!current.SameContent(recovered) || !current.StreamsMatch(recovered))
-            throw new IOException("The staged recovery file or its named data streams differ from the original.");
+        var recovered = await FileSnapshot.CaptureAsync(path, ct).ConfigureAwait(false);
+        if (!current.SameContent(recovered))
+            throw new IOException("The staged recovery file differs from the original.");
         FilePaths.SetVerifiedFileTimes(path, recovered, times, note);
         checkpoint(recovered);
         return null;
@@ -670,7 +687,7 @@ public sealed class SafeFilePublisher : IAsyncDisposable
         var installed = await FileJournal.CommitRenameAsync(member.Stage!, member.Target!, member.StageSnapshot!, reuseVerifiedStamp: true)
             .ConfigureAwait(false);
         var verifyReadback = !installed.HasStableStamp;
-        var current = await FileSnapshot.CaptureAsync(member.Target!, CancellationToken.None, streams: verifyReadback && member.PreserveStreams,
+        var current = await FileSnapshot.CaptureAsync(member.Target!, CancellationToken.None,
             digest: verifyReadback, fingerprint: false).ConfigureAwait(false);
         if (verifyReadback ? !FileJournal.ProvenFile(member.StageSnapshot!, current) : !installed.MatchesStamp(current))
             throw new IOException("The published file differs from the staged file.");
@@ -681,9 +698,9 @@ public sealed class SafeFilePublisher : IAsyncDisposable
     private async Task ConfirmSourceUnchangedAsync(Member member, CancellationToken ct)
     {
         CheckScannedParent(member.SourcePath);
-        var source = await FileSnapshot.CaptureAsync(member.SourcePath, ct, streams: member.Source.NamedStreams is not null,
+        var source = await FileSnapshot.CaptureAsync(member.SourcePath, ct,
             digest: member.Source.Sha256 is not null, fingerprint: member.Source.SampleSha256 is not null).ConfigureAwait(false);
-        if (!member.Source.Matches(source) || !member.Source.StreamsMatch(source)) throw ChangedSource();
+        if (!member.Source.Matches(source)) throw ChangedSource();
     }
 
     private void CheckScannedParent(string path)
@@ -708,13 +725,16 @@ public sealed class SafeFilePublisher : IAsyncDisposable
     {
         foreach (var member in work)
         {
-            if (member.Disposition == SourceDisposition.Keep) continue;
+            if (member.Disposition == SourceDisposition.Keep && !member.Request.CorrectExtension) continue;
             var item = member.Request.Item;
             bool changed = item.Kind == ImageKind.Companion
                 ? FileInventory.PossibleCompetingPrimaries(item, work.Select(x => x.Request.Item)).Any()
                 : FileInventory.FindPossibleCompanions(item).Any(sibling =>
                     !work.Any(approved => FilePaths.SamePath(approved.SourcePath, sibling)));
             if (changed) throw new IOException("A possible companion association changed after review. The source was retained.");
+            if (member.Request.CorrectExtension && !member.DispositionConfirmed && !member.Published && member.Target is { } target &&
+                Directory.Exists(Path.GetDirectoryName(target)) && FileInventory.FindPossibleCompanions(item with { FilePath = target }).Any())
+                throw new IOException("A companion already refers to the corrected name. The source was retained.");
         }
     }
 
@@ -773,7 +793,7 @@ public sealed class SafeFilePublisher : IAsyncDisposable
         ? $"Destination conflict skipped. {reason}" : "Destination conflict skipped. Existing file and source retained.";
 
     private sealed class Member(PublicationRequest request, FileSnapshot source, string inputPath, FileSnapshot inputMatches,
-        string? target, bool samePath, bool preserveStreams)
+        string? target, bool samePath)
     {
         internal PublicationRequest Request { get; } = request;
         internal string SourcePath => Request.Item.FilePath;
@@ -784,7 +804,6 @@ public sealed class SafeFilePublisher : IAsyncDisposable
         internal FileSnapshot InputMatches { get; } = inputMatches;
         internal string? Target { get; } = target;
         internal bool SamePath { get; } = samePath;
-        internal bool PreserveStreams { get; } = preserveStreams;
         internal string? Stage { get; set; }
         internal FileSnapshot? StageSnapshot { get; set; }
         internal string? Recovery { get; set; }
@@ -811,6 +830,7 @@ public sealed class SafeFilePublisher : IAsyncDisposable
                 : DispositionConfirmed ? PublicationStatus.Recycled : PublicationStatus.Failed;
             var result = failure ?? (status == PublicationStatus.PublishedSourceRetained ? "Output published and source retained."
                 : status == PublicationStatus.Recycled ? "Source moved to the Recycle Bin."
+                : Request.Mode == PublicationMode.RenameOriginal ? "The verified original was renamed in place."
                 : StageSnapshot?.Sha256 is null ? "Output published." : "Output published and verified.");
             if (Published && DispositionConfirmed && failure is null)
                 result += Disposition == SourceDisposition.Recycle ? " The original was sent to the Recycle Bin."

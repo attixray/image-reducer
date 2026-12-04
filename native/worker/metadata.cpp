@@ -90,18 +90,24 @@ void inspectText(Metadata& m) {
         m.secondary = true;
     if (mentions("xmp:Thumbnails")) m.thumbnail = true;
 }
-Metadata jpegMetadata(ByteView data, bool partial) {
+Metadata jpegMetadata(ByteView data, bool partial, std::size_t* loneDqtPadding) {
     require(data.size() > 3 && data[0] == 0xff && data[1] == 0xd8, "Invalid JPEG signature");
     Metadata m;
     std::array<ByteView, 256> iccParts{};
     unsigned iccCount = 0;
     std::size_t i = 2;
-    bool entropy = false, ended = false;
+    bool entropy = false, ended = false, scanStarted = false;
     while (i < data.size()) {
         if (entropy) {
             auto marker = static_cast<const Byte*>(std::memchr(data.data() + i, 0xff, data.size() - i));
             if (!marker) break;
             i = static_cast<std::size_t>(marker - data.data());
+        }
+        if (loneDqtPadding && !*loneDqtPadding && !scanStarted && data[i] != 0xff &&
+            data.size() - i >= 3 && data[i + 1] == 0xff) {
+            auto marker = i + 2;
+            while (marker < data.size() && data[marker] == 0xff) ++marker;
+            if (marker < data.size() && data[marker] == 0xdb) *loneDqtPadding = i++;
         }
         require(data[i] == 0xff, "Bad JPEG marker framing");
         do { ++i; } while (i < data.size() && data[i] == 0xff);
@@ -116,7 +122,7 @@ Metadata jpegMetadata(ByteView data, bool partial) {
         require(length >= 2 && length <= data.size() - i, "Truncated JPEG segment");
         auto part = data.subspan(i + 2, length - 2);
         i += length;
-        if (marker == 0xda) entropy = true;
+        if (marker == 0xda) entropy = scanStarted = true;
         else if (marker == 0xe1 && starts(part, exifHead)) attachExif(part, m);
         else if (marker == 0xe1 && starts(part, xmpHead)) attach(m.xmp, part.subspan(xmpHead.size()), m);
         else if (marker == 0xe2 && starts(part, iccHead)) {
@@ -235,9 +241,14 @@ Metadata jxlMetadata(ByteView data, std::uint64_t totalBytes) {
 }
 }
 
-Metadata readMetadata(ByteView data, const std::string& format, std::uint64_t totalBytes) {
-    auto m = format == "jpeg" ? jpegMetadata(data,totalBytes > data.size()) :
+Metadata readMetadata(ByteView data, const std::string& format, std::uint64_t totalBytes, std::size_t* loneDqtPadding) {
+    auto m = format == "jpeg" ? jpegMetadata(data,totalBytes > data.size(),loneDqtPadding) :
         format == "webp" ? webpMetadata(data,totalBytes) : jxlMetadata(data,totalBytes);
+    inspectMetadata(m);
+    return m;
+}
+
+void inspectMetadata(Metadata& m) {
     readExif(m);
     inspectText(m);
 #ifdef IMAGE_REDUCER_EXIV2_AUDIT
@@ -246,7 +257,6 @@ Metadata readMetadata(ByteView data, const std::string& format, std::uint64_t to
     if (m.uncertain) m.warnings.emplace_back("Some embedded metadata could not be read completely.");
     if (m.vendor || m.maker) m.warnings.emplace_back("Opaque vendor metadata may require the original file.");
     if (m.secondary) m.warnings.emplace_back("Secondary content requires exact preservation.");
-    return m;
 }
 
 unsigned exifOrientation(ByteView exif) {

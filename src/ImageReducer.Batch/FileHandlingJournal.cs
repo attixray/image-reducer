@@ -172,9 +172,8 @@ internal sealed class FileJournal : IDisposable
         var sourceExists = FilePaths.Attributes(member.SourcePath) is not null;
         if (sourceExists)
         {
-            var current = await FileSnapshot.CaptureAsync(member.SourcePath, CancellationToken.None,
-                member.Source.NamedStreams is not null || member.Staged?.NamedStreams is not null).ConfigureAwait(false);
-            if (member.Source.SameContent(current) && member.Source.StreamsMatch(current) &&
+            var current = await FileSnapshot.CaptureAsync(member.SourcePath, CancellationToken.None).ConfigureAwait(false);
+            if (member.Source.SameContent(current) &&
                 (member.Source.Identity is null || member.Source.Identity == current.Identity
                 || member.Recovery.Identity == current.Identity)) return null;
             if (member.SamePath && member.Staged is { } staged && ProvenFile(staged, current))
@@ -203,14 +202,13 @@ internal sealed class FileJournal : IDisposable
             }
             else
             {
-                var current = await FileSnapshot.CaptureAsync(file, from, true, CancellationToken.None, fingerprint: false,
-                    streams: approved.NamedStreams is not null).ConfigureAwait(false);
+                var current = await FileSnapshot.CaptureAsync(file, from, true, CancellationToken.None, fingerprint: false).ConfigureAwait(false);
                 if (!ProvenFile(approved, current)) throw new IOException("The staged file changed after verification.");
             }
             FilePaths.RenameHandle(file.SafeFileHandle, to);
             return FilePaths.ReadStamp(file, to);
         }
-        var snapshot = await FileSnapshot.CaptureAsync(from, CancellationToken.None, approved.NamedStreams is not null).ConfigureAwait(false);
+        var snapshot = await FileSnapshot.CaptureAsync(from, CancellationToken.None).ConfigureAwait(false);
         if (!ProvenFile(approved, snapshot)) throw new IOException("The staged file changed after verification.");
         File.Move(from, to, overwrite: false);
         return snapshot;
@@ -226,8 +224,7 @@ internal sealed class FileJournal : IDisposable
             return "The recovery journal has no verified backup for this destination.";
         if (FilePaths.Attributes(target) is not null)
         {
-            var current = await FileSnapshot.CaptureAsync(target, CancellationToken.None,
-                previous.Previous.NamedStreams is not null || member.Staged?.NamedStreams is not null).ConfigureAwait(false);
+            var current = await FileSnapshot.CaptureAsync(target, CancellationToken.None).ConfigureAwait(false);
             if (ProvenFile(previous.Previous, current) || ProvenFile(previous.Backup, current) ||
                 (previous.Recycled || previous.Detached) && member.Staged is { } staged && ProvenFile(staged, current)) return null;
             return $"A different file occupies the destination. The old destination remains at {previous.BackupPath}.";
@@ -240,7 +237,7 @@ internal sealed class FileJournal : IDisposable
     internal static Task CleanupDestinationAsync(Guid id, JournalMember member) => member.ReplacedDestination is { } previous
         ? CleanupOwnedAsync(id, previous.BackupPath, previous.Backup, "destination") : Task.CompletedTask;
 
-    internal static bool ProvenFile(FileSnapshot approved, FileSnapshot current) => approved.SameContent(current) && approved.StreamsMatch(current)
+    internal static bool ProvenFile(FileSnapshot approved, FileSnapshot current) => approved.SameContent(current)
         && (approved.Identity is null || approved.Identity == current.Identity);
 
     internal static async Task CleanupOwnedAsync(Guid id, string? path, FileSnapshot? approved, string category)
@@ -251,14 +248,13 @@ internal sealed class FileJournal : IDisposable
         if (OperatingSystem.IsWindows())
         {
             using var file = FilePaths.OpenRead(path, allowDeleteByHandle: true);
-            var current = await FileSnapshot.CaptureAsync(file, path, approved.Sha256 is not null, CancellationToken.None,
-                streams: approved.NamedStreams is not null).ConfigureAwait(false);
+            var current = await FileSnapshot.CaptureAsync(file, path, approved.Sha256 is not null, CancellationToken.None).ConfigureAwait(false);
             if (!AcceptOwned(approved, current)) throw new IOException($"A temporary path was replaced or modified: {path}");
             FilePaths.DeleteHandle(file.SafeFileHandle);
         }
         else
         {
-            var current = await FileSnapshot.CaptureAsync(path, CancellationToken.None, approved.NamedStreams is not null).ConfigureAwait(false);
+            var current = await FileSnapshot.CaptureAsync(path, CancellationToken.None).ConfigureAwait(false);
             if (!AcceptOwned(approved, current)) throw new IOException($"A temporary path was replaced or modified: {path}");
             File.Delete(path);
         }

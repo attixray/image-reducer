@@ -30,6 +30,7 @@ internal sealed partial class MainWindow : Window
     private bool _outputSelected;
     private bool _permanent;
     private bool _removeFolders;
+    private bool _fixMismatchedExtensions;
     private bool _inventoryLoading;
     private string? _inventoryIssue;
     private string? _notice;
@@ -176,7 +177,7 @@ internal sealed partial class MainWindow : Window
             _previewButton.IsEnabled = PreviewSource is not null;
             SetHelp(_previewButton, busy ?? (_previewButton.IsEnabled
                 ? T("Compare the focused image with the output from the current profile.")
-                : T("Select a JPEG, WebP, or JPEG XL image in Sources.")), showOnDisabled: true);
+                : T("Select a supported image in Sources.")), showOnDisabled: true);
         }
     }
 
@@ -363,7 +364,8 @@ internal sealed partial class MainWindow : Window
         ["check"] = "M 5,12 L 9,16 L 19,6",
         ["file"] = "M 5,3 L 15,3 L 19,7 L 19,21 L 5,21 Z M 15,3 L 15,7 L 19,7 M 8,12 L 16,12 M 8,16 L 16,16",
         ["left"] = "M 14,6 L 8,12 L 14,18",
-        ["right"] = "M 10,6 L 16,12 L 10,18"
+        ["right"] = "M 10,6 L 16,12 L 10,18",
+        ["down"] = "M 6,9 L 12,15 L 18,9"
     };
 
     internal static Color LightAccent { get; } = Color.Parse("#755C53");

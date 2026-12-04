@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <iosfwd>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -39,7 +40,11 @@ struct Info {
     Dimensions size;
     unsigned orientation = 1, bits = 8, colorChannels = 3;
     bool animated = false, alpha = false, cmyk = false, invertedInk = false, hdr = false, floating = false, headerLimited = false;
+    bool pngIndexed = false, sourceOnly = false, containerThumbnail = false;
+    std::size_t jpegDqtPadding = 0;
+    bool isHeif() const { return format == "heif" || format == "avif"; }
     Metadata metadata;
+    bool pngLosslessOnly() const { return format == "png" && (pngIndexed || alpha || bits == 16); }
     Dimensions display() const {
         return orientation >= 5 && orientation <= 8 ? Dimensions{size.height, size.width} : size;
     }
@@ -58,6 +63,7 @@ struct Encoding {
     bool progressive = false, optimize = true, subsample = false;
 };
 
+inline constexpr std::size_t headerByteLimit = 1024 * 1024;
 inline constexpr std::uint64_t pixelLimit = 160'000'000;
 inline constexpr std::uint64_t fileLimit = 768ull * 1024 * 1024;
 inline std::size_t pixelCount(Dimensions size) {
@@ -68,7 +74,13 @@ inline std::size_t pixelCount(Dimensions size) {
 inline void require(bool ok, const char* reason) { if (!ok) throw std::runtime_error(reason); }
 
 Info inspect(ByteView data, std::uint64_t totalBytes = 0);
+Info inspectPng(ByteView data, std::uint64_t totalBytes);
+bool isHeif(ByteView header);
+Info inspectHeif(ByteView data);
+Info inspectHeifFile(std::ifstream& stream, ByteView head, std::uint64_t size, const Stop& stop);
+Image decodeHeif(ByteView data, Info& info, const Stop& stop);
 Image decode(ByteView data, const Info& info, const Stop& stop);
+Image decodePng(ByteView data, const Info& info, const Stop& stop);
 Bytes encode(const Image& image, const std::string& format, const Encoding& settings,
              bool pixelLossless, const Metadata& metadata, const Stop& stop);
 Bytes reversibleJxl(ByteView source, int effort, const Stop& stop);
@@ -77,7 +89,9 @@ Bytes reconstructJpeg(ByteView source, const Stop& stop, std::size_t expectedByt
 Bytes previewPng(const Image& image, const Stop& stop);
 float jxlDistance(int quality);
 
-Metadata readMetadata(ByteView data, const std::string& format, std::uint64_t totalBytes = 0);
+Metadata readMetadata(ByteView data, const std::string& format, std::uint64_t totalBytes = 0,
+                      std::size_t* loneDqtPadding = nullptr);
+void inspectMetadata(Metadata& metadata);
 unsigned exifOrientation(ByteView exif);
 bool adjustMetadata(Metadata& metadata, Dimensions size, bool preserveThumbnail, ByteView thumbnail);
 

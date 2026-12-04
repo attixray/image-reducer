@@ -1,0 +1,13 @@
+{
+  "name": "libheif",
+  "version": "1.23.7",
+  "description": "HEIF and AVIF container parser with HEVC and AV1 decoders",
+  "homepage": "https://github.com/strukturag/libheif",
+  "license": "LGPL-3.0-only",
+  "dependencies": [
+    "dav1d",
+    "libde265",
+    { "name": "vcpkg-cmake", "host": true },
+    { "name": "vcpkg-cmake-config", "host": true }
+  ]
+}

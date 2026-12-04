@@ -14,6 +14,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
+if (!$NativeBuildDirectory) { $NativeBuildDirectory = Join-Path $repo 'build/native' }
 $packId = 'ImageReducer.Desktop'
 $title = 'Image Reducer'
 $channel = 'win-x64'
@@ -66,10 +67,14 @@ try {
     $noticeDestination = Join-Path $stage.FullName 'licenses/velopack'
     Copy-Item -LiteralPath $notices -Destination $noticeDestination -Recurse
 
+    $guard = Get-ChildItem -LiteralPath $NativeBuildDirectory -Filter ImageReducer.SetupGuard.exe -File -Recurse |
+        Where-Object { $_.FullName -notmatch '[\\/]Debug[\\/]' } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if (!$guard) { throw 'Build the native setup guard before packaging.' }
+    $release = New-Item -Path (Join-Path $scratch.FullName 'release') -ItemType Directory
     $pack = @('pack', '--packId', $packId, '--packTitle', $title, '--packAuthors', 'attixray',
         '--packVersion', $Version, '--packDir', $stage.FullName, '--mainExe', 'ImageReducer.exe',
         '--icon', (Join-Path $repo 'src/ImageReducer.App/Assets/ImageReducer.ico'),
-        '--runtime', 'win-x64', '--channel', $channel, '--outputDir', $OutputDirectory, '--noPortable')
+        '--runtime', 'win-x64', '--channel', $channel, '--outputDir', $release.FullName, '--noPortable')
     if ($ReleaseNotes) { $pack += @('--releaseNotes', $ReleaseNotes) }
     Push-Location -LiteralPath $repo
     try {
@@ -77,7 +82,15 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "Restore the pinned Velopack tool failed ($LASTEXITCODE)." }
         & dotnet tool run vpk -- --skip-updates @pack
         if ($LASTEXITCODE -ne 0) { throw "Velopack packaging failed ($LASTEXITCODE)." }
-        if (!$LocalUpdateTest) { Move-Item -LiteralPath $portable -Destination $OutputDirectory }
+        $setup = Join-Path $release.FullName "$packId-$channel-Setup.exe"
+        $guarded = Join-Path $scratch.FullName 'GuardedSetup.exe'
+        & (Join-Path $PSScriptRoot 'Protect-Setup.ps1') -Setup $setup -Guard $guard.FullName -PackageId $packId -Output $guarded
+        Move-Item -LiteralPath $guarded -Destination $setup -Force
+        if (!$LocalUpdateTest) { Move-Item -LiteralPath $portable -Destination $release.FullName }
+        New-Item -Path $OutputDirectory -ItemType Directory -Force | Out-Null
+        Get-ChildItem -LiteralPath $release.FullName -File | ForEach-Object {
+            Move-Item -LiteralPath $_.FullName -Destination $OutputDirectory
+        }
     }
     finally { Pop-Location }
 }

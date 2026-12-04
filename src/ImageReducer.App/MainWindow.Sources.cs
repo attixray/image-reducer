@@ -22,6 +22,13 @@ internal sealed partial class MainWindow
     private ListBox? _sourceList;
     private int _shownSourceCount;
     private string _sourceFilter = "";
+    private HashSet<ImageKind>? _sourceFormats;
+    private static readonly (ImageKind Kind, string Label)[] SourceFormats =
+    [
+        (ImageKind.Jpeg, "JPEG (.jpg, .jpeg, .jpe, .jfif)"), (ImageKind.Png, "PNG (.png, .apng)"),
+        (ImageKind.Jxl, "JPEG XL (.jxl)"), (ImageKind.WebP, "WebP (.webp)"),
+        (ImageKind.Heif, "HEIC / HEIF (.heic, .heif, .hif)"), (ImageKind.Avif, "AVIF (.avif)")
+    ];
 
     private Control BuildSources()
     {
@@ -56,6 +63,7 @@ internal sealed partial class MainWindow
         if (_sources.Count == 0)
         {
             _sourceFilter = "";
+            _sourceFormats = null;
             var icon = new Border
             {
                 Width = 38, Height = 38, CornerRadius = new CornerRadius(8), Background = _colors.Active,
@@ -68,7 +76,7 @@ internal sealed partial class MainWindow
             empty.VerticalAlignment = VerticalAlignment.Center;
             var well = new Border { Background = _colors.Subtle, CornerRadius = new CornerRadius(7), Child = empty, MinHeight = 100 };
             _sourceBody.Children.Add(well);
-            _sourceBody.Children.Add(Hint(T("JPEG, WebP, and JPEG XL can be processed. Other files follow File handling.")));
+            _sourceBody.Children.Add(Hint(T("JPEG, WebP, PNG, JPEG XL, HEIC / HEIF and AVIF can be processed. Other files follow File handling.")));
             return;
         }
 
@@ -137,10 +145,11 @@ internal sealed partial class MainWindow
             VerticalContentAlignment = VerticalAlignment.Center
         };
         AutomationProperties.SetName(filter, T("Filter files"));
+        var formats = ActionButton(T("Formats"));
         var all = new CheckBox { Content = T("Include all"), IsThreeState = true, FontSize = 12 };
         AutomationProperties.SetName(all, T("Include all"));
-        SetHelp(all, T("Changes selection for every source file, including files hidden by the filter."));
-        var actions = Across(filter, all);
+        SetHelp(all, T("Changes selection for all files shown by the current filters."));
+        var actions = Across(filter, Row(9, formats, all));
         actions.ColumnSpacing = 10;
         body.Children.Add(actions);
         var sizeHeader = Text(T("Size"), 11, FontWeight.SemiBold, true);
@@ -153,33 +162,51 @@ internal sealed partial class MainWindow
         empty.Margin = new Thickness(8, 7);
         body.Children.Add(Stack(0, header, list, empty));
         var totals = Text(null, 12, FontWeight.SemiBold, muted: true, wrap: true);
+        IReadOnlyList<SourceFile> shown = [];
+        var includeShown = ActionButton(T("Include only shown files"), () =>
+        {
+            var matches = shown.ToHashSet();
+            SetSourceSelection(_inventory, matches.Contains);
+            return Task.CompletedTask;
+        });
+        SetHelp(includeShown, T("Select the files that match both filters and exclude all other source files from the conversion."));
         _previewButton = ActionButton(T("Compare output quality"), PreviewSelectedOutputAsync, icon: "compare");
         _previewButton.HotKey = new KeyGesture(Key.P, KeyModifiers.Control);
-        body.Children.Add(Across(totals, _previewButton));
+        var sourceActions = Across(totals, Row(5, includeShown, _previewButton));
+        sourceActions.ColumnSpacing = 8;
+        body.Children.Add(sourceActions);
 
         var syncingHeader = false;
         void RefreshSelection()
         {
             syncingHeader = true;
-            all.IsChecked = _excluded.Count == 0 ? true : _excluded.Count == _inventory.Count ? false : null;
+            var selectedShown = ReferenceEquals(shown, _inventory) ? _inventory.Count - _excluded.Count : shown.Count(file => file.Included);
+            all.IsEnabled = shown.Count > 0;
+            all.IsChecked = selectedShown == 0 ? false : selectedShown == shown.Count ? true : null;
             syncingHeader = false;
             totals.Text = F("{0:N0} selected of {1:N0} files", _inventory.Count - _excluded.Count, _inventory.Count);
             if (_shownSourceCount != _inventory.Count) totals.Text += "  ·  " + F("{0:N0} shown", _shownSourceCount);
             UpdateRuleStatus();
         }
 
+        void SetSourceSelection(IEnumerable<SourceFile> files, Func<SourceFile, bool> included)
+        {
+            foreach (var file in files)
+            {
+                bool include = included(file);
+                if (include) _excluded.Remove(file.Path);
+                else _excluded.Add(file.Path);
+                file.Included = include;
+            }
+            RefreshSelection();
+        }
+
         // A mixed header selects all with one click or Space. The checkbox's normal three-state cycle is overridden.
         all.IsCheckedChanged += (_, _) =>
         {
             if (syncingHeader) return;
-            var include = _excluded.Count != 0;
-            _excluded.Clear();
-            foreach (var file in _inventory)
-            {
-                if (!include) _excluded.Add(file.Path);
-                file.Included = include;
-            }
-            RefreshSelection();
+            var include = shown.Any(file => !file.Included);
+            SetSourceSelection(shown, _ => include);
         };
         list.ItemTemplate = new FuncDataTemplate<SourceFile>((file, _) =>
         {
@@ -221,15 +248,17 @@ internal sealed partial class MainWindow
             var previous = _focusedSourceFile?.Path;
             _sourceFilter = filter.Text ?? "";
             var term = _sourceFilter.Trim();
-            IReadOnlyList<SourceFile> matches = term.Length == 0 ? _inventory :
-                _inventory.Where(file => file.Relative.Contains(term, StringComparison.OrdinalIgnoreCase)).ToArray();
-            _shownSourceCount = matches.Count;
-            list.ItemsSource = matches;
-            list.IsVisible = matches.Count > 0;
-            empty.IsVisible = matches.Count == 0;
+            shown = _sourceFormats is null && term.Length == 0 ? _inventory :
+                _inventory.Where(file => (_sourceFormats is null || file.ExtensionKind is { } kind && _sourceFormats.Contains(kind)) &&
+                    file.Relative.Contains(term, StringComparison.OrdinalIgnoreCase)).ToArray();
+            _shownSourceCount = shown.Count;
+            list.ItemsSource = shown;
+            list.IsVisible = shown.Count > 0;
+            empty.IsVisible = shown.Count == 0;
+            includeShown.IsEnabled = shown.Count > 0;
             AlignSizeHeader();
-            var focused = matches.FirstOrDefault(file => PathComparer.Equals(file.Path, previous)) ??
-                matches.FirstOrDefault(IsConvertible);
+            var focused = shown.FirstOrDefault(file => PathComparer.Equals(file.Path, previous)) ??
+                shown.FirstOrDefault(IsConvertible);
             list.SelectedItem = focused;
             FocusSourceFile(focused);
             if (focused is not null)
@@ -244,7 +273,66 @@ internal sealed partial class MainWindow
         }
         list.SizeChanged += (_, _) => AlignSizeHeader();
         filter.TextChanged += (_, _) => ApplyFilter();
+        AttachSourceFormatFlyout(formats, ApplyFilter);
         ApplyFilter();
+    }
+
+    private void AttachSourceFormatFlyout(Button button, Action applyFilter)
+    {
+        var label = Text(null, 12.5, FontWeight.SemiBold);
+        label.ClearValue(TextBlock.ForegroundProperty);
+        button.Content = Row(5, label, LineIcon("down", size: 12, inheritForeground: true));
+        SetHelp(button, T("Filter the source list by file extension."));
+        bool synchronizing = false;
+        var checks = SourceFormats.Select(format => Check(T(format.Label), false)).ToArray();
+        var all = ActionButton(T("All files"));
+        var supported = ActionButton(T("All supported formats"));
+        var clear = ActionButton(T("Clear"));
+        all.Click += (_, _) => SelectFormats(null);
+        supported.Click += (_, _) => SelectFormats(SourceFormats.Select(format => format.Kind).ToHashSet());
+        clear.Click += (_, _) => SelectFormats([]);
+        foreach (var (format, check) in SourceFormats.Zip(checks))
+        {
+            check.IsCheckedChanged += (_, _) =>
+            {
+                if (synchronizing) return;
+                var selected = _sourceFormats ?? [];
+                if (check.IsChecked == true) selected.Add(format.Kind);
+                else selected.Remove(format.Kind);
+                SelectFormats(selected);
+            };
+        }
+        button.Flyout = new Flyout
+        {
+            Placement = PlacementMode.BottomEdgeAlignedLeft,
+            Content = Stack(7, Row(5, all, supported, clear), Divider(), Stack(2, checks))
+        };
+        UpdateFormats();
+
+        void SelectFormats(HashSet<ImageKind>? selection)
+        {
+            _sourceFormats = selection;
+            UpdateFormats();
+            applyFilter();
+        }
+
+        void UpdateFormats()
+        {
+            synchronizing = true;
+            for (int i = 0; i < checks.Length; i++) checks[i].IsChecked = _sourceFormats?.Contains(SourceFormats[i].Kind) == true;
+            synchronizing = false;
+            var description = _sourceFormats?.Count switch
+            {
+                null => T("All files"),
+                0 => T("No formats"),
+                var count when count == SourceFormats.Length => T("All supported formats"),
+                var count => F("Formats · {0}", count)
+            };
+            label.Text = description;
+            AutomationProperties.SetItemStatus(button, description);
+            StyleActionButton(all, active: _sourceFormats is null);
+            StyleActionButton(supported, active: _sourceFormats?.Count == SourceFormats.Length);
+        }
     }
 
     private static void AddSelectionStyle(ListBox list, IBrush background, string? interaction = null)
@@ -301,7 +389,8 @@ internal sealed partial class MainWindow
         var items = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
         {
             Title = T("Add source files"), AllowMultiple = true, SuggestedStartLocation = start,
-            FileTypeFilter = [FilePickerFileTypes.All, new FilePickerFileType(T("Processable images")) { Patterns = ["*.jpg", "*.jpeg", "*.webp", "*.jxl"] }]
+            FileTypeFilter = [FilePickerFileTypes.All, new FilePickerFileType(T("Processable images"))
+                { Patterns = FileInventory.SupportedInputExtensions.Select(extension => "*" + extension).ToArray() }]
         });
         await AddSourcesAsync(items);
     }
@@ -464,6 +553,7 @@ internal sealed partial class MainWindow
         public string Path { get; } = file.Path;
         public string Relative { get; } = file.RelativePath;
         public long Bytes { get; } = file.Bytes;
+        public ImageKind? ExtensionKind { get; } = file.ExtensionKind;
         public bool? CanPreview { get; set; } = file.HasPreviewExtension ? true : null;
         public event PropertyChangedEventHandler? PropertyChanged;
 

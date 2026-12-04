@@ -64,11 +64,14 @@ Path nativePath(const Path& path) {
 #else
 Path nativePath(const Path& path) { return path; }
 #endif
-Bytes readFile(const Path& path,const Stop& stop) {
+constexpr std::uint64_t thumbnailFileLimit = 24 * 1024 * 1024;
+constexpr std::uint64_t thumbnailPixelLimit = 32'000'000;
+
+Bytes readFile(const Path& path,const Stop& stop,std::uint64_t limit = fileLimit) {
     std::ifstream input(nativePath(path),std::ios::binary | std::ios::ate);
     require(bool(input),"Cannot open image for reading");
     const auto length = input.tellg();
-    require(length > 0 && static_cast<std::uint64_t>(length) <= fileLimit,"Image is empty or exceeds the worker file budget");
+    require(length > 0 && static_cast<std::uint64_t>(length) <= limit,"Image is empty or exceeds the worker file budget");
     input.seekg(0);
     Bytes result(static_cast<std::size_t>(length));
     constexpr std::size_t block = 1024 * 1024;
@@ -132,20 +135,24 @@ Info inspectFile(const Path& path,const Stop& stop) {
     const auto length = input.tellg();
     require(length > 0 && static_cast<std::uint64_t>(length) <= fileLimit,"Image is empty or exceeds the worker file budget");
     constexpr std::uint64_t initialSize = 4096;
-    constexpr std::uint64_t maxHeader = 1024 * 1024;
     const auto total = static_cast<std::uint64_t>(length);
-    const auto limit = std::min(maxHeader,total);
+    const auto limit = std::min<std::uint64_t>(headerByteLimit,total);
     Bytes head;
     Info result;
     for (auto size = std::min(initialSize,limit);; size = std::min(size*4,limit)) {
         const auto buffered = head.size();
         head.resize(static_cast<std::size_t>(size));
         readInspectionBytes(input,buffered,std::span(head).subspan(buffered),stop);
+        if (isHeif(head)) return inspectHeifFile(input,head,total,stop);
         try {
             result = inspect(head,total);
             break;
-        } catch (const std::runtime_error&) {
-            if (size == limit) throw;
+        } catch (const std::runtime_error& error) {
+            if (size != limit) continue;
+            if (size < total && head[0] == 0xff && head[1] == 0xd8 &&
+                std::string_view(error.what()) == "Premature end of JPEG file")
+                throw std::runtime_error("JPEG header could not be verified within the Review read limit.");
+            throw;
         }
     }
     inspectWebpOrientation(input,head,result,stop);
@@ -200,14 +207,14 @@ struct Settings {
     std::string resolution, format, privacy, filter;
     unsigned width, height;
     double megapixel;
-    bool requireLimits, force, lossy, preserve, strict, thumbnail, archive, fullVerification;
+    bool requireLimits, force, lossy, pngLossy, preserve, strict, thumbnail, archive, fullVerification;
     Encoding encoding;
     explicit Settings(const Json& p)
         : resolution(p.value("resolution",std::string("keep"))), format(p.value("outputFormat",std::string("original"))),
           privacy(p.value("privacy",std::string("none"))), filter(p.value("filter",std::string("lanczos3"))),
           width(limit<unsigned>(p,"widthLimit")), height(limit<unsigned>(p,"heightLimit")), megapixel(limit<double>(p,"megapixelLimit")),
           requireLimits(p.value("requireLimits",false)), force(p.value("forceFormat",false)),
-          lossy(p.value("allowLossyFullJxl",false)), preserve(p.value("preserveMetadata",true)),
+          lossy(p.value("allowLossyFullJxl",false)), pngLossy(p.value("allowLossyPngJxl",false)), preserve(p.value("preserveMetadata",true)),
           strict(p.value("coverage",std::string("strict")) == "strict"), thumbnail(p.value("preserveThumbnail",true)),
           archive(p.value("archiveMotion",false)), fullVerification(p.value("fullVerification",true)),
           encoding{p.value("jpegQuality",92),p.value("webpQuality",90),p.value("jxlQuality",90),
@@ -247,6 +254,8 @@ Json inspection(const Info& info,const Settings& settings) {
         "CMYK/YCCK without a usable ICC profile and known channel interpretation requires the original or a reversible route.");
     if (info.hdr || info.floating) m.warnings.emplace_back("The source's HDR or floating-point representation requires an unchanged or reversible output.");
     if (info.bits > 8 && !info.floating) m.warnings.emplace_back("Pixel-based output requires JPEG XL to retain the source precision.");
+    if (info.jpegDqtPadding) m.warnings.emplace_back("The JPEG header has one extra byte. Conversion requires byte-for-byte JPEG reconstruction.");
+    if (info.pngLosslessOnly()) m.warnings.emplace_back("Indexed-color, transparent and 16-bit PNGs require full-resolution lossless encoding.");
     if (m.thumbnail && !settings.thumbnail) m.warnings.emplace_back("A pixel re-encode can omit the source thumbnail under this profile.");
     if (settings.privacy == "gps" && !privacyClear(info,settings.privacy))
         m.warnings.emplace_back("GPS-safe re-encoding can omit embedded descriptive metadata that cannot be sanitized independently.");
@@ -255,6 +264,8 @@ Json inspection(const Info& info,const Settings& settings) {
     return Json{{"format",info.format},{"width",w},{"height",h},{"orientation",info.orientation},{"bits",info.bits},
         {"mandatoryResizeOnly",settings.requireLimits && settings.target(display) != display},
         {"estimatedMemoryBytes",std::uint64_t(w)*h*24},{"animated",info.animated},{"alpha",info.alpha},
+        {"pngLosslessOnly",info.pngLosslessOnly()},{"jpegReversibleOnly",info.jpegDqtPadding != 0},
+        {"hdr",info.hdr},{"sourceOnly",info.sourceOnly},
         {"motion",m.motion},{"secondary",m.secondary},{"metadataPresent",m.hasDescriptive() || !m.icc.empty()},
         // Arbitrary source codestreams, padding, thumbnails and profiles can carry uninspected data.
         // Only fresh, allow-listed encoder output is eligible when the profile requires removal.
@@ -271,7 +282,8 @@ PreparedMetadata outputMetadata(const Info& original,const Image& image,const st
         return {{},settings.privacy == "gps" && original.metadata.hasDescriptive()};
     }
     auto m = original.metadata;
-    bool loss = m.uncertain || (settings.strict && (m.vendor || m.maker));
+    bool loss = m.uncertain || (settings.strict && (m.vendor || m.maker)) ||
+        (original.containerThumbnail && (settings.strict || settings.thumbnail));
     if (target != "jpeg" && !m.iptc.empty()) { m.iptc.clear(); loss = true; }
     auto fit = [&](Bytes& data,std::size_t limit) {
         if (data.size() > limit) { data.clear(); loss = true; }
@@ -297,16 +309,23 @@ std::string extension(const std::string& format) { return format == "jpeg" ? "jp
 
 class Pipeline {
 public:
-    Pipeline(Path dir,const Settings& settings,const Stop& stop,bool preview,const ReportProgress& reportProgress)
-        : dir_(std::move(dir)), settings_(settings), stop_(stop), preview_(preview), reportProgress_(reportProgress) { ensureStage(dir_); }
+    Pipeline(Path dir,const Settings& settings,const Stop& stop,bool preview,const ReportProgress& reportProgress,bool thumbnail = false)
+        : dir_(std::move(dir)), settings_(settings), stop_(stop), preview_(preview), thumbnail_(thumbnail), reportProgress_(reportProgress) {
+        ensureStage(dir_);
+    }
     Json run(const Path& path) {
         phase("readSource");
-        const auto original = readFile(path,stop_);
+        const auto original = readFile(path,stop_,thumbnail_ ? thumbnailFileLimit : fileLimit);
         auto info = inspect(original);
-        // Fully decode the source before reporting usable output or an unchanged fallback.
-        auto image = decode(original,info,stop_);
+        if (thumbnail_ && (info.animated || info.hdr || info.floating || info.sourceOnly || pixelCount(info.size) > thumbnailPixelLimit))
+            return finish();
+        const bool protectedContainer = info.isHeif() && (info.animated || info.hdr || info.sourceOnly ||
+            (info.metadata.secondary && !preview_));
+        Image image;
+        if (!protectedContainer)
+            image = info.isHeif() ? decodeHeif(original,info,stop_) : decode(original,info,stop_);
         std::optional<Bytes> embeddedJpeg;
-        if (info.format == "jxl" && info.metadata.reconstructable && !info.animated) {
+        if (!thumbnail_ && info.format == "jxl" && info.metadata.reconstructable && !info.animated) {
             embeddedJpeg = reconstructJpeg(original,stop_);
             const auto embedded = inspect(*embeddedJpeg);
             info.metadata.motion |= embedded.metadata.motion;
@@ -316,6 +335,7 @@ public:
         }
         result_["sourceInfo"] = inspection(info,settings_);
         warnings_ = result_["sourceInfo"]["warnings"].get<std::vector<std::string>>();
+        if (protectedContainer || info.sourceOnly || (info.isHeif() && info.hdr)) return finish();
         std::optional<Image> normalized;
         std::exception_ptr pixelError;
         const auto pixels = [&]() -> const Image& {
@@ -330,6 +350,13 @@ public:
             }
             return *normalized;
         };
+        if (thumbnail_) {
+            const auto& input = pixels();
+            const auto size = limitedDimensions(input.size,320,240,0);
+            if (size == input.size) addPreview(result_,"sourcePreview","thumbnail",input);
+            else addPreview(result_,"sourcePreview","thumbnail",resize(input,size,"bilinear",stop_));
+            return finish();
+        }
         if (preview_) {
             phase("sourcePreview");
             try { addPreview(result_,"sourcePreview","source",pixels()); }
@@ -340,6 +367,8 @@ public:
         }
         if (info.animated) return finish();
         const auto format = settings_.format == "original" ? info.format : settings_.format;
+        if (info.format == "png" && format != "jxl") return finish();
+        if (info.isHeif() && (format == info.format || (format == "jpeg" && (info.alpha || info.bits > 8)))) return finish();
         const auto originalPrivacy = settings_.privacy == "none";
         const auto display = info.display();
         const auto target = settings_.target(display);
@@ -366,6 +395,8 @@ public:
                 candidates_.push_back(std::move(c));
             });
         }
+        // The extra byte can only be carried into an output by verified JPEG reconstruction.
+        if (info.jpegDqtPadding) return finish();
         bool restored = false;
         if (fullResolutionEligible && format == "jpeg" && embeddedJpeg && !info.metadata.independentSecondary && originalPrivacy) {
             restored = attempt("Restored JPEG",[&] {
@@ -480,8 +511,11 @@ public:
             if (!restored && format == "jpeg" && settings_.force && (info.format != "jpeg" || !originalPrivacy))
                 emit("fullLossy",false,false);
         }
-        if (needsResize) emit("resized",false,true);
-        if (settings_.lossy && settings_.resolution == "keep" && format == "jxl" && settings_.encoding.jxlQuality < 100)
+        const bool comparePng = info.format == "png" && settings_.pngLossy && !info.pngLosslessOnly() &&
+            fullResolutionEligible && !candidates_.empty(); // The verified full-resolution lossless result is the baseline.
+        if (needsResize && !info.pngLosslessOnly()) emit("resized",false,true);
+        const bool compareOther = info.format != "png" && settings_.lossy && settings_.resolution == "keep";
+        if ((comparePng || compareOther) && format == "jxl" && settings_.encoding.jxlQuality < 100)
             emit("fullLossy",false,false);
         return finish();
     }
@@ -489,7 +523,7 @@ private:
     Path dir_;
     const Settings& settings_;
     const Stop& stop_;
-    bool preview_;
+    bool preview_, thumbnail_;
     const ReportProgress& reportProgress_;
     Json result_ = Json::object(), candidates_ = Json::array();
     std::vector<std::string> warnings_;
@@ -531,6 +565,8 @@ Json dispatch(const Json& request,const Stop& stop,const ReportProgress& reportP
     Settings settings(request.value("profile",Json::object()));
     auto src = pathFromUtf8(request.at("source").get<std::string>());
     if (op == "inspect") return inspection(inspectFile(src,stop),settings);
+    if (op == "thumbnail") return Pipeline(pathFromUtf8(request.at("stage").get<std::string>()),settings,stop,
+        true,reportProgress,true).run(src);
     if (op == "process") return Pipeline(pathFromUtf8(request.at("stage").get<std::string>()),settings,stop,
         request.value("renderPreview",false),reportProgress).run(src);
     throw std::runtime_error("Unsupported worker operation");

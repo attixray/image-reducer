@@ -15,12 +15,14 @@ internal static class Integration
         await File.WriteAllBytesAsync(file, Jpeg);
         await VerifyDeferredContentChecksAsync(fixture.Path);
         await VerifySkippedVideosAsync(fixture.Path);
+        await PngIntegration.RunAsync(fixture.Path);
         var digest = SHA256.HashData(Jpeg);
         var engine = new BatchEngine(Path.Combine(fixture.Path, "journal"));
         var copy = new BatchSettings { Mode = "copy", Sources = [file], OutputFolder = Path.Combine(fixture.Path, "output"),
             PreventSleep = false, MaxCpuCores = maxCpuCores };
         var archive = Presets.All.Single(x => x.Name == "Lossless JXL Archive") with { ForceFormat = true, JxlEffort = 3 };
         await VerifyUnavailableMoveReviewAsync(fixture.Path, engine, archive);
+        await VerifyCheckedSourcesAsync(fixture.Path, engine, archive);
         var plan = await engine.ScanAsync(copy, archive, null, default);
         var row = plan.Rows.Single();
         Check(row.Action == "Process" && row.Width == 64 && row.Height == 48, "Unicode input inspection: " + row.Reason);
@@ -200,8 +202,8 @@ internal static class Integration
         var bin = Directory.CreateDirectory(Path.Combine(fixture.Path, "simulated-recycle-bin")).FullName;
         var simulatedRecycle = new DestinationRecycler(_ => RecycleAvailability.Available, async (path, previous) =>
         {
-            var current = await FileSnapshot.CaptureAsync(path, default, streams: true);
-            Check(previous.Matches(current) && previous.StreamsMatch(current), "The recycle adapter was asked to remove a changed destination.");
+            var current = await FileSnapshot.CaptureAsync(path, default);
+            Check(previous.Matches(current), "The recycle adapter was asked to remove a changed destination.");
             File.Move(path, Path.Combine(bin, Path.GetFileName(path)));
             return new(true);
         });
@@ -244,6 +246,50 @@ internal static class Integration
             Console.WriteLine("Windows Shell confirmed recycling of all three previous destinations.");
         }
         Console.WriteLine("Worker integration passed: publication, previews, restore, pause, resume, abort and live size statistics.");
+    }
+
+    private static async Task VerifyCheckedSourcesAsync(string root, BatchEngine engine, ProcessingProfile profile)
+    {
+        var source = Path.Combine(root, "checked-source");
+        var nested = Directory.CreateDirectory(Path.Combine(source, "nested")).FullName;
+        var ignoredFolder = Directory.CreateDirectory(Path.Combine(source, "unchecked")).FullName;
+        var selected = Path.Combine(nested, "photo.jpg");
+        var uncheckedSibling = Path.Combine(nested, "photo.jxl");
+        var uncheckedNested = Path.Combine(ignoredFolder, "unchecked.jpg");
+        var companion = selected + ".xmp";
+        var explicitUnchecked = Path.Combine(root, "unchecked-explicit.jpg");
+        foreach (var path in new[] { selected, uncheckedSibling, uncheckedNested, explicitUnchecked })
+            await File.WriteAllBytesAsync(path, Jpeg);
+        using var locked = new FileStream(uncheckedNested, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        var settings = new BatchSettings
+        {
+            Sources = [source, explicitUnchecked], IncludedPaths = [selected], Recursive = true,
+            OutputFolder = Path.Combine(root, "checked-output")
+        };
+        var progress = new ProgressRecorder();
+        var plan = await engine.ScanAsync(settings, profile, progress, default);
+        var row = plan.Rows.Single();
+        Check(row.Path == selected && row.Action == "Process" && row.ProposedOutput == Path.Combine("nested", "photo.jxl"),
+            "The checked file was not planned with its original relative directory.");
+        Check(progress.Updates.Where(update => update.Stage == "Discovering").Select(update => update.Done).DefaultIfEmpty().Max() == 1 &&
+            !progress.Updates.Any(update => update.Path == ignoredFolder || update.Path == uncheckedNested || update.Path == explicitUnchecked),
+            "Review visited an unchecked file or an unrelated subdirectory.");
+        Check(plan.Inventory.Directories.Select(dir => dir.Path).ToHashSet().SetEquals([source, nested]),
+            "Review did not preserve the checked file's directory chain.");
+
+        var inplace = await engine.ScanAsync(settings with { Mode = "inplace", PermanentDelete = true }, profile, null, default);
+        Check(inplace.Rows.Single().ProposedOutput == Path.Combine("nested", "photo.jpg.jxl"),
+            "An unchecked input name could be overwritten by in-place conversion.");
+
+        await File.WriteAllTextAsync(companion, "unchecked companion");
+        using var lockedCompanion = new FileStream(companion, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        var withCompanion = await engine.ScanAsync(settings, profile, null, default);
+        Check(withCompanion.Rows.Single().Action == "Skip" && withCompanion.Inventory.Items.Single().FilePath == selected,
+            "The unchecked sidecar was added to the plan or its selected image was not protected.");
+
+        var noSelection = await engine.ScanAsync(settings with { IncludedPaths = [] }, profile, null, default);
+        Check(noSelection.Rows.Count == 0 && noSelection.Inventory.Directories.Count == 0,
+            "An empty explicit selection scanned the source folders.");
     }
 
     private static async Task VerifyCollisionsAsync(string root, BatchEngine engine, ProcessingProfile profile)
@@ -592,7 +638,7 @@ internal static class Integration
         {
             var settings = new BatchSettings { Sources = [source], OutputFolder = Path.Combine(folder, "copy-" + verify), PreventSleep = false };
             var plan = await engine.ScanAsync(settings, profile with { FullVerification = verify }, null, default);
-            Check(plan.Inventory.Items.Single().Snapshot is { Sha256: null, SampleSha256: null, NamedStreams: null },
+            Check(plan.Inventory.Items.Single().Snapshot is { Sha256: null, SampleSha256: null },
                 "Copy review eagerly calculated a content fingerprint.");
             var result = (await engine.RunAsync(plan, true, null, default)).Rows.Single();
             Check(result.Outcome == "Published" && result.Destination is not null && File.ReadAllBytes(result.Destination).SequenceEqual(payload) &&
@@ -604,7 +650,7 @@ internal static class Integration
             OutputFolder = Path.Combine(folder, "move"), PreventSleep = false };
         var stale = await engine.ScanAsync(move, profile with { FullVerification = false }, null, default);
         var reviewed = stale.Inventory.Items.Single().Snapshot!;
-        Check(reviewed is { Sha256: null, SampleSha256: null, NamedStreams: null, Identity: not null },
+        Check(reviewed is { Sha256: null, SampleSha256: null, Identity: not null },
             "Move review eagerly calculated a content fingerprint.");
         payload[0] = 0x55;
         await File.WriteAllBytesAsync(source, payload);

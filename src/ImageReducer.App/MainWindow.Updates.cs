@@ -28,19 +28,12 @@ internal sealed partial class MainWindow
 
         var restart = ActionButton(T("Restart and install"), async () =>
         {
-            if (ready is null) return;
-            if (_recovering)
-            {
-                status.Text = T("Wait for recovery to finish before restarting.");
-                return;
-            }
-            if ((Modified || preferencesModified()) && !await ConfirmAsync(T("Restart with unsaved changes?"),
-                T("Restarting discards unsaved rules and preferences."), T("Restart and install"), owner: window)) return;
-            if (ApplicationUpdates.IsAnotherInstanceRunning())
-            {
-                status.Text = T("Close the other Image Reducer window before restarting.");
-                return;
-            }
+            if (ready is null || !CanRestart()) return;
+            var message = Modified || preferencesModified()
+                ? T("Image Reducer will close and restart. Unsaved rules and preferences will be discarded.")
+                : T("Image Reducer will close and restart to apply the update.");
+            if (!await ConfirmAsync(F("Install version {0}?", ready.Version), message, T("Restart and install"),
+                owner: window, dismiss: T("Keep working")) || !CanRestart()) return;
             try
             {
                 manager.WaitExitThenApplyUpdates(ready);
@@ -52,6 +45,26 @@ internal sealed partial class MainWindow
             }
         }, primary: true);
         restart.IsVisible = false;
+
+        bool CanRestart()
+        {
+            if (_converting)
+            {
+                status.Text = T("Finish or safely abort the conversion before installing the update.");
+                return false;
+            }
+            if (_recovering)
+            {
+                status.Text = T("Wait for recovery to finish before restarting.");
+                return false;
+            }
+            if (ApplicationUpdates.HasRunningPeers())
+            {
+                status.Text = T("Close the other Image Reducer window or wait for its worker to finish before restarting.");
+                return false;
+            }
+            return true;
+        }
 
         Button? download = null;
         download = ActionButton(T("Download update"), async () =>

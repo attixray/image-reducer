@@ -12,7 +12,7 @@ import zlib
 from pathlib import Path
 from threading import Timer
 
-from PIL import Image, ImageCms, ImageDraw, TiffImagePlugin
+from PIL import Image, ImageCms, ImageDraw, PngImagePlugin, TiffImagePlugin
 
 
 class Worker:
@@ -81,6 +81,59 @@ def embedded_thumbnail(exif):
     return values, exif[location:location+length]
 
 
+def check_png(worker, root):
+    size = (256, 192)
+    randomizer = random.Random(570)
+    rgb = Image.new("RGB", size)
+    rgb.putdata([tuple(max(0, min(255, base + randomizer.randint(-9, 9)))
+                      for base in (x, y + 32, (x + y) // 2))
+                 for y in range(size[1]) for x in range(size[0])])
+    disguised = root / "photo-named-jpeg.jpg"
+    rgb.save(disguised, format="PNG")
+    settings = dict(outputFormat="jxl", allowLossyPngJxl=True, jxlEffort=3)
+    info = worker.request("inspect", source=disguised)
+    assert info["format"] == "png" and info["headerLimited"] and not info["pngLosslessOnly"], info
+    result, stage = worker.encode(disguised, preview=True, **settings)
+    lossless, lossy = candidate(result, "pixelLossless"), candidate(result, "fullLossy")
+    assert lossless and lossy and lossy["bytes"] * 100 < lossless["bytes"] * 30, result
+    with Image.open(stage / lossless["preview"]) as preview:
+        assert preview.tobytes() == rgb.tobytes()
+    opt_out, _ = worker.encode(disguised, outputFormat="jxl", jxlEffort=3, allowLossyFullJxl=True)
+    assert {c["kind"] for c in opt_out["candidates"]} == {"pixelLossless"}, opt_out
+
+    palette = rgb.quantize(16)
+    alpha = rgb.convert("RGBA")
+    alpha.putpixel((0, 0), (12, 34, 56, 0))
+    gray16 = Image.frombytes("I;16", (64, 32), struct.pack("<2048H", *(19 * i for i in range(2048))))
+    for label, image, extra in (("palette", palette, {"bits": 4}), ("alpha", alpha, {}),
+                                ("color-key", rgb, {"transparency": rgb.getpixel((0, 0))}), ("gray16", gray16, {})):
+        source = root / f"protected-{label}.png"
+        image.save(source, **extra)
+        protected, _ = worker.encode(source, resolution="resize", widthLimit=20, **settings)
+        assert protected["sourceInfo"]["pngLosslessOnly"] and [c["kind"] for c in protected["candidates"]] == ["pixelLossless"], protected
+        if label == "gray16":
+            verified = worker.request("inspect", source=protected["candidates"][0]["file"])
+            assert verified["bits"] == 16, verified
+
+    animated = root / "animation.png"
+    rgb.save(animated, save_all=True, append_images=[Image.new("RGB", size, "white")], duration=100, loop=0)
+    assert worker.request("inspect", source=animated)["animated"]
+    unchanged, _ = worker.encode(animated, **settings)
+    assert unchanged["sourceInfo"]["animated"] and not unchanged["candidates"], unchanged
+
+    tagged = root / "tagged.png"
+    exif = Image.Exif()
+    exif[274] = 6
+    xmp = PngImagePlugin.PngInfo()
+    xmp.add_itxt("XML:com.adobe.xmp", '<x:xmpmeta xmlns:x="adobe:ns:meta/"/>', zip=True)
+    rgb.save(tagged, exif=exif, pnginfo=xmp, icc_profile=ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes())
+    oriented = worker.request("inspect", source=tagged)
+    assert (oriented["orientation"], oriented["width"], oriented["height"]) == (6, 192, 256), oriented
+    encoded, _ = worker.encode(tagged, **settings)
+    tagged_output = candidate(encoded,"pixelLossless")
+    assert tagged_output and not tagged_output["metadataLoss"], encoded
+
+
 def run(binary, root, ffmpeg=None, cmyk_icc=None):
     image = Image.new("RGB", (640, 360))
     draw = ImageDraw.Draw(image)
@@ -99,6 +152,7 @@ def run(binary, root, ffmpeg=None, cmyk_icc=None):
     with Worker(binary, root) as worker:
         hello = worker.request("hello")
         assert hello["ok"] and abs(hello["jxlDistanceAt90"] - 1.0) < 1e-5, hello
+        check_png(worker, root)
         info = worker.request("inspect", source=jpeg, profile={"privacy": "all"})
         assert (info["width"], info["height"], info["orientation"]) == (360, 640, 6), info
         assert not info["privacyClear"] and info["metadataPresent"], info
@@ -367,6 +421,38 @@ def run(binary, root, ffmpeg=None, cmyk_icc=None):
         collision = worker.request("process", source=jpeg, stage=blocked,
             profile={"outputFormat":"jpeg","resolution":"resize","widthLimit":100})
         assert collision["ok"] and not collision["candidates"] and existing.read_bytes() == b"Existing independent staging path", collision
+
+        regular = root / "jpeg-padding-baseline.jpg"
+        image.save(regular, quality=95)
+        regular_bytes = regular.read_bytes()
+        dqt = regular_bytes.index(b"\xff\xdb")
+        padded = root / "one-extra-byte-before-dqt.jpg"
+        padded_bytes = regular_bytes[:dqt] + b"\x00" + regular_bytes[dqt:]
+        padded.write_bytes(padded_bytes)
+        padding_info = worker.request("inspect", source=padded)
+        assert padding_info["ok"] and padding_info["jpegReversibleOnly"], padding_info
+        archived, _ = worker.encode(padded, outputFormat="jxl", resolution="resize", widthLimit=100, jxlEffort=3)
+        assert [c["kind"] for c in archived["candidates"]] == ["reversible"], archived
+        restored, _ = worker.encode(archived["candidates"][0]["file"], outputFormat="jpeg", forceFormat=True)
+        assert candidate(restored, "restored")["file"].read_bytes() == padded_bytes, restored
+        thumbnail_stage = root / "review-thumbnail"
+        thumbnail_stage.mkdir()
+        thumbnail = worker.request("thumbnail", source=archived["candidates"][0]["file"], stage=thumbnail_stage)
+        assert thumbnail["ok"] and thumbnail["candidates"] == [], thumbnail
+        with Image.open(thumbnail_stage / thumbnail["sourcePreview"]) as preview:
+            assert preview.width == 320 and preview.height <= 240, preview.size
+        mandatory, _ = worker.encode(padded, outputFormat="jxl", resolution="resize", widthLimit=100, requireLimits=True, jxlEffort=3)
+        assert not mandatory["candidates"], mandatory
+        padded.write_bytes(padded_bytes[:len(padded_bytes)//2] + b"\xff\xd9")
+        bad_padding = root / "truncated-with-padding-stage"
+        bad_padding.mkdir()
+        assert not worker.request("process", source=padded, stage=bad_padding)["ok"]
+
+        late_header = root / "header-outside-review-budget.jpg"
+        app = b"\xff\xef\xff\xff" + bytes(65533)
+        late_header.write_bytes(regular_bytes[:2] + app * 17 + regular_bytes[2:])
+        bounded_header = worker.request("inspect", source=late_header)
+        assert not bounded_header["ok"] and "Review read limit" in str(bounded_header), bounded_header
 
         broken = root / "truncated.jpg"
         broken.write_bytes(first[:len(first)//2] + b"\xff\xd9")

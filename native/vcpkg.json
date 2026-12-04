@@ -8,6 +8,7 @@
     "libwebp",
     "lcms",
     "libpng",
+    "libheif",
     "nlohmann-json",
     "zimg"
   ],

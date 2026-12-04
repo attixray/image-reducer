@@ -136,9 +136,9 @@ internal static class WindowsRecycle
             try
             {
                 using var file = FilePaths.OpenRead(path, shareDelete: true);
-                var actual = FileSnapshot.CaptureAsync(file, path, true, CancellationToken.None, streams: approved.NamedStreams is not null)
+                var actual = FileSnapshot.CaptureAsync(file, path, true, CancellationToken.None)
                     .GetAwaiter().GetResult();
-                validated = approved.Matches(actual) && approved.StreamsMatch(actual);
+                validated = approved.Matches(actual);
                 if (!validated) Failure = "The file changed before the Windows Shell could recycle it.";
                 return validated ? 0 : Abort;
             }

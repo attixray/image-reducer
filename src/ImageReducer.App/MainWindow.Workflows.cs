@@ -18,6 +18,7 @@ namespace ImageReducer.App;
 internal sealed partial class MainWindow
 {
     private bool _recovering;
+    private bool _converting;
 
     private async void RecoverOnStartup(object? sender, EventArgs args)
     {
@@ -43,11 +44,14 @@ internal sealed partial class MainWindow
         }
     }
 
-    private BatchSettings CaptureSettings() => new()
+    private BatchSettings CaptureSettings(string? samplePath = null) => new()
     {
-        Sources = _sources.ToArray(), ExcludedPaths = _excluded.ToArray(), Mode = _mode, OutputFolder = _mode == "inplace" ? null : _output,
+        Sources = samplePath is null ? _sources.ToArray() : [samplePath],
+        IncludedPaths = samplePath is null ? _inventory.Where(file => file.Included).Select(file => file.Path).ToArray() : null,
+        Mode = _mode, OutputFolder = _mode == "inplace" ? null : _output,
         Recursive = _recursive, RecycleOtherFiles = _mode == "inplace" && _recycleOther,
         PermanentDelete = _mode != "copy" && _permanent, RemoveEmptyFolders = _mode != "copy" && _removeFolders,
+        FixMismatchedExtensions = _fixMismatchedExtensions,
         Background = _state.Background, PreventSleep = _state.PreventSleep,
         MaxCpuCores = _state.LimitCpuCores ? Math.Max(1, _state.MaxCpuCores ?? 1) : null
     };
@@ -77,10 +81,16 @@ internal sealed partial class MainWindow
             (_, progress, token) => _engine.ScanAsync(settings, profile, progress, token));
         if (plan is null || !await ShowReviewAsync(plan)) return;
         var conversion = new ConversionProgress(plan.TotalInputBytes, new BatchRunControl());
-        var report = await WithProgressAsync(T("Running conversion"), null,
-            (owner, progress, token) => _engine.RunAsync(plan, true, progress, token, conversion.Control,
-                (collision, cancel) => Dispatcher.UIThread.InvokeAsync(() => ShowDestinationCollisionAsync(owner, collision, cancel)),
-                cancel => Dispatcher.UIThread.InvokeAsync(() => ConfirmPermanentOverwriteAsync(owner, cancel))), conversion);
+        BatchReport? report;
+        _converting = true;
+        try
+        {
+            report = await WithProgressAsync(T("Running conversion"), null,
+                (owner, progress, token) => _engine.RunAsync(plan, true, progress, token, conversion.Control,
+                    (collision, cancel) => Dispatcher.UIThread.InvokeAsync(() => ShowDestinationCollisionAsync(owner, collision, cancel)),
+                    cancel => Dispatcher.UIThread.InvokeAsync(() => ConfirmPermanentOverwriteAsync(owner, cancel))), conversion);
+        }
+        finally { _converting = false; }
         if (report is null) return;
         await ShowReportAsync(report, plan.Settings);
         await UpdateInventoryAsync();
@@ -103,13 +113,14 @@ internal sealed partial class MainWindow
         var title = T("Review changes");
         var window = NewDialog(title, 942, 745);
         var settings = plan.Settings;
-        var active = plan.Rows.Count(row => row.Action is "Process" or "Transfer" or "Recycle");
+        var active = plan.Rows.Count(row => row.Action is "Process" or "Transfer" or "Recycle" or "Rename");
         var destructive = active > 0 && settings.Mode != "copy";
         var profile = AllProfiles.FirstOrDefault(entry => entry.Rules.Name == plan.Profile.Name);
         var destination = settings.Mode == "inplace" ? T("Alongside the originals") : settings.OutputFolder;
         var originals = settings.Mode switch
         {
             "copy" => T("Keep at their source"),
+            "inplace" when active > 0 && plan.Rows.Count(r => r.Action == "Rename") == active => T("Rename verified originals in place"),
             _ when settings.PermanentDelete => T("Permanently delete eligible originals after verified publication"),
             _ => T("Recycle eligible originals after verified publication")
         };
@@ -131,7 +142,7 @@ internal sealed partial class MainWindow
         var planRows = plan.Rows;
         var indexed = planRows.GroupBy(row => row.Action).ToDictionary(group => group.Key, group => group.ToArray(), StringComparer.Ordinal);
         var filters = new List<(string Key, string Caption)> { ("all", F("All files ({0:N0})", planRows.Count)) };
-        foreach (var action in new[] { "Process", "Transfer", "Keep", "Recycle", "Skip" })
+        foreach (var action in new[] { "Process", "Transfer", "Rename", "Keep", "Recycle", "Skip" })
         {
             if (indexed.TryGetValue(action, out var rows)) filters.Add((action, F("{0} ({1:N0})", ActionLabel(action), rows.Length)));
         }
@@ -141,7 +152,7 @@ internal sealed partial class MainWindow
             filters.Add((group.Title, F("{0} ({1:N0})", T(group.Title), group.Rows.Count)));
         }
 
-        var files = VirtualRows(planRows, PlanItem);
+        var files = VirtualRows(planRows, row => PlanItem(window, row));
         var filter = Select(T("Filter planned operations"), "all", value => files.ItemsSource = value == "all" ? planRows : indexed[value], filters.ToArray());
         filter.MinWidth = 210;
         var fileHeading = Across(Text(T("Planned operations"), 15, FontWeight.SemiBold), filter);
@@ -160,10 +171,10 @@ internal sealed partial class MainWindow
 
     private Control ReviewFact(string label, string? value) => Across(Text(label, 12, FontWeight.SemiBold), Text(value, 12, muted: true, wrap: true), "126,*");
 
-    private Control PlanItem(PlanRow row)
+    private Control PlanItem(Window owner, PlanRow row)
     {
         var file = Text(row.RelativePath, 13, FontWeight.SemiBold, wrap: true);
-        ToolTip.SetTip(file, row.Path);
+        AttachReviewThumbnail(file, row);
         var line = Stack(3, Across(file, StatusBadge(ActionLabel(row.Action), row.Action == "Recycle" ? _colors.Warning : null)));
         var facts = new List<string> { FormatBytes(row.Bytes) };
         if (row.Width > 0 && row.Height > 0)
@@ -173,16 +184,19 @@ internal sealed partial class MainWindow
                 dimensions = F("{0} × {1} → {2} × {3}", row.Width, row.Height, row.PlannedWidth, row.PlannedHeight);
             facts.Add(dimensions);
         }
-        if (row.ProposedOutput is { } output) facts.Add(F("Output may be {0}", output));
-        line.Children.Add(Hint(string.Join("  ·  ", facts)));
-        line.Children.Add(Hint(row.Reason));
+        if (row.CorrectedOutput is { } corrected) facts.Add(F("Keep original format as {0}", corrected));
+        if (row.ProposedOutput is { } output && output != row.CorrectedOutput) facts.Add(F("Output may be {0}", output));
+        var actions = ReviewFileActions(owner, row.Path);
+        var details = Across(Stack(3, Hint(string.Join("  ·  ", facts)), Hint(row.Reason)), actions);
+        details.ColumnSpacing = 10;
+        line.Children.Add(details);
         return line;
     }
 
     private static string ActionLabel(string action) => action switch
     {
         "Process" => T("Evaluate output"), "Transfer" => T("Transfer"), "Keep" => T("Keep"),
-        "Recycle" => T("Recycle"), "Skip" => T("Skip"), _ => action
+        "Recycle" => T("Recycle"), "Rename" => T("Rename"), "Skip" => T("Skip"), _ => action
     };
 
     private static string ModeLabel(string value) => value switch { "copy" => T("Copy"), "move" => T("Move"), _ => T("In place") };

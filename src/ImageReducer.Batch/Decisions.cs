@@ -7,6 +7,11 @@ internal sealed record ImageInspection
     public int Height { get; init; }
     public bool Animated { get; init; }
     public bool Alpha { get; init; }
+    public int Bits { get; init; } = 8;
+    public bool PngLosslessOnly { get; init; }
+    public bool JpegReversibleOnly { get; init; }
+    public bool Hdr { get; init; }
+    public bool SourceOnly { get; init; }
     public bool Motion { get; init; }
     public bool Secondary { get; init; }
     public bool MetadataPresent { get; init; }
@@ -79,6 +84,13 @@ internal static class Decisions
             if (reason is null) eligible.Add(c);
             else reasons.Add(reason);
         }
+        if (source.Format == "png")
+        {
+            var pngLossless = eligible.FirstOrDefault(c => c.Kind == "pixelLossless");
+            if (eligible.RemoveAll(c => c.Kind == "fullLossy" && (pngLossless is null ||
+                (decimal)c.Bytes * 100 >= (decimal)pngLossless.Bytes * p.PngLossyJxlPercent)) > 0)
+                reasons.Add($"Lossy PNG output must be smaller than {p.PngLossyJxlPercent}% of a verified lossless JPEG XL.");
+        }
 
         // Preserve the source representation on a tie, then prefer reversible over pixel-lossless.
         var full = eligible.Where(c => c.Kind is "original" or "reversible" or "restored" or "pixelLossless")
@@ -132,6 +144,13 @@ internal static class Decisions
         if (p.Privacy != "none" && !c.PrivacyClear) return "Requested metadata removal could not be verified.";
         if (p.RequireLimits && !Fits(c.Width, c.Height, p)) return "The file exceeds a mandatory resolution limit.";
         if (s.Animated && c.Kind != "original") return "Animated images must remain unchanged.";
+        if (s.JpegReversibleOnly && c.Kind is not ("original" or "reversible"))
+            return "The extra byte in the JPEG header requires byte-for-byte reconstruction.";
+        if (s.Format is "heif" or "avif" && c.Kind != "original" &&
+            (s.SourceOnly || s.Hdr || target == "jpeg" && (s.Alpha || s.Bits > 8)))
+            return "The selected output cannot preserve the HEIF/AVIF pixel representation.";
+        if (s.Format == "png" && c.Kind != "original" && (target != "jxl" || s.PngLosslessOnly && c.Kind != "pixelLossless"))
+            return "The PNG requires an unchanged or eligible full-resolution lossless output.";
         if (s.Motion && c.Kind != "original" && !(p.ArchiveMotion && c.Kind == "reversible" && c.SecondarySafe)
             && !(s.Format == "jxl" && c.Kind == "restored" && c.SecondarySafe))
             return "Motion Photo playback or complete JPEG reconstruction is required.";
@@ -141,7 +160,7 @@ internal static class Decisions
             return "The resized candidate does not satisfy the selected limits.";
         if (c.Kind != "resized" && (c.Width != s.Width || c.Height != s.Height)) return "The full-resolution dimensions changed.";
         if (c.Kind == "fullLossy" && !(target == "jpeg" && p.ForceFormat) &&
-            !(p.AllowLossyFullJxl && p.CanEncodeLossyFullResolutionJxl(s.Format)))
+            !(s.Format == "png" ? p.CanCompareLossyPng(s) : p.AllowLossyFullJxl && p.CanEncodeLossyFullResolutionJxl(s.Format)))
             return "Lossy encoding at original resolution was not authorized.";
         if (c.MetadataLoss && p.PreserveMetadata && p.MetadataLoss == "protect" && mode == "inplace")
             return "The replacement could lose protected metadata.";

@@ -1,8 +1,8 @@
 namespace ImageReducer.Batch.Files;
 
-public enum ImageKind { Jpeg, WebP, Jxl, OtherImage, OtherFile, Companion, Uncertain }
+public enum ImageKind { Jpeg, WebP, Jxl, OtherImage, OtherFile, Companion, Uncertain, Png, Heif, Avif }
 public enum CompanionStatus { None, Confirmed, Ambiguous, Unmatched }
-public enum PublicationMode { CopyOriginal, MoveOriginal, EncodedCopy, EncodedMove, InPlace, RecycleOnly }
+public enum PublicationMode { CopyOriginal, MoveOriginal, EncodedCopy, EncodedMove, InPlace, RecycleOnly, RenameOriginal }
 public enum SourceDisposition { Keep, Recycle, DeletePermanently }
 public enum PublicationStatus { Published, PublishedSourceRetained, Recycled, Skipped, Failed, RecoveryRequired }
 public enum DestinationCollisionChoice { SkipThis, SkipAll, OverwriteThis, OverwriteAll, AbortConversion }
@@ -10,15 +10,14 @@ internal enum DestinationReplacement { Recycle, PermanentlyDelete }
 
 public sealed record FileTimes(DateTime CreationUtc, DateTime ModifiedUtc, DateTime AccessUtc);
 public sealed record FileIdentity(ulong Volume, ulong High, ulong Low);
-public sealed record NamedDataStream(string Name, long Bytes, string Sha256);
-public sealed partial record FileSnapshot(long Bytes, FileTimes Times, FileIdentity? Identity, long? ChangeTime, string? Sha256, string? SampleSha256 = null)
-{
-    public NamedDataStream[]? NamedStreams { get; init; }
-}
+public sealed partial record FileSnapshot(long Bytes, FileTimes Times, FileIdentity? Identity, long? ChangeTime, string? Sha256, string? SampleSha256 = null);
 public sealed record DirectorySnapshot(string Path, string RelativePath, FileTimes Times, FileIdentity? Identity, bool IsSelectedRoot);
 public sealed record InventoryIssue(string Path, string Reason);
 
-public sealed record ListedSourceFile(string Path, string RelativePath, long Bytes, bool HasPreviewExtension);
+public sealed record ListedSourceFile(string Path, string RelativePath, long Bytes, bool HasPreviewExtension)
+{
+    public ImageKind? ExtensionKind { get; init; }
+}
 public sealed record SourceListing(IReadOnlyList<ListedSourceFile> Files, IReadOnlyList<InventoryIssue> Issues);
 
 public sealed record InventoryItem(
@@ -27,6 +26,10 @@ public sealed record InventoryItem(
 {
     internal long? UninspectedVideoBytes { get; init; }
     internal long Bytes => Snapshot?.Bytes ?? UninspectedVideoBytes ?? 0;
+    internal string? CorrectExtensionName => GroupId is null ? FileInventory.CorrectExtension(Kind, RelativePath) : null;
+
+    internal bool IsExtensionCorrection(string relative) => CorrectExtensionName is { } corrected &&
+        (relative == corrected || relative == RelativePath + Path.GetExtension(corrected));
 }
 
 public sealed record InventorySnapshot(
@@ -34,6 +37,7 @@ public sealed record InventorySnapshot(
     IReadOnlyList<DirectorySnapshot> Directories, IReadOnlyList<InventoryIssue> Issues)
 {
     internal bool MetadataOnlyReview { get; init; }
+    internal IReadOnlyList<InventoryItem> UninspectedNameOwners { get; init; } = [];
 }
 
 public sealed record DestinationRequest(string FilePath, string RelativePath, bool IsUnchanged);
@@ -56,6 +60,7 @@ public sealed record PublicationRequest(
 {
     internal DestinationApproval? ApprovedDestination { get; init; }
     internal bool VerifyCopyContents { get; init; } = true;
+    internal bool CorrectExtension { get; init; }
 }
 
 public sealed record PublicationResult(

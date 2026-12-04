@@ -9,15 +9,14 @@ public sealed partial record FileSnapshot
 {
     private const int SampleBytes = 4096;
     internal const int FullFingerprintLimit = 16 * 1024;
-    public static Task<FileSnapshot> CaptureAsync(string path, CancellationToken ct = default) => CaptureAsync(path, ct, false);
+    public static Task<FileSnapshot> CaptureAsync(string path, CancellationToken ct = default) => CaptureAsync(path, ct, digest: true);
 
-    internal static async Task<FileSnapshot> CaptureAsync(string path, CancellationToken ct, bool streams,
-        bool digest = true, bool fingerprint = true)
+    internal static async Task<FileSnapshot> CaptureAsync(string path, CancellationToken ct, bool digest, bool fingerprint = true)
     {
         path = FilePaths.Normalize(path);
         using var guard = FilePaths.GuardParent(path);
         await using var file = FilePaths.OpenRead(path);
-        return await CaptureAsync(file, path, digest, ct, fingerprint, streams).ConfigureAwait(false);
+        return await CaptureAsync(file, path, digest, ct, fingerprint).ConfigureAwait(false);
     }
 
     public bool Matches(FileSnapshot current) => SameFileAndTimes(current)
@@ -32,11 +31,9 @@ public sealed partial record FileSnapshot
         && Times.ModifiedUtc == current.Times.ModifiedUtc && (Identity is null || Identity == current.Identity);
 
     internal bool SameContent(FileSnapshot current) => Bytes == current.Bytes && Sha256 is not null && Sha256 == current.Sha256;
-    internal bool StreamsMatch(FileSnapshot current) => NamedStreams is null ||
-        (current.NamedStreams is not null && NamedStreams.SequenceEqual(current.NamedStreams));
 
     internal static async Task<FileSnapshot> CaptureAsync(FileStream file, string path, bool digest, CancellationToken ct,
-        bool fingerprint = true, bool streams = false)
+        bool fingerprint = true)
     {
         var stamp = FilePaths.ReadStamp(file, path);
         string? sample = null;
@@ -57,10 +54,9 @@ public sealed partial record FileSnapshot
             file.Position = 0;
             hash = Convert.ToHexString(await SHA256.HashDataAsync(file, ct).ConfigureAwait(false));
         }
-        var named = streams ? await FilePaths.CaptureNamedStreamsAsync(file, path, ct).ConfigureAwait(false) : null;
         if (!stamp.Matches(FilePaths.ReadStamp(file, path))) throw new IOException("The file changed while being read.");
         file.Position = 0;
-        return stamp with { Sha256 = hash, SampleSha256 = sample, NamedStreams = named };
+        return stamp with { Sha256 = hash, SampleSha256 = sample };
     }
 }
 
@@ -69,9 +65,7 @@ internal static class FilePaths
     private const uint ReadAttributes = 0x80;
     private const uint WriteAttributes = 0x100;
     private const uint GenericRead = 0x80000000;
-    private const uint GenericWrite = 0x40000000;
     private const uint DeleteAccess = 0x10000;
-    private const uint CreateNew = 1;
     private const uint OpenExisting = 3;
     private const uint OpenReparsePoint = 0x00200000;
     private const uint BackupSemantics = 0x02000000;
@@ -264,91 +258,6 @@ internal static class FilePaths
         throw new IOException("Windows could not make the recovery copy.", new Win32Exception());
     }
 
-    internal static async Task<NamedDataStream[]> CaptureNamedStreamsAsync(FileStream file, string path, CancellationToken ct)
-    {
-        if (!OperatingSystem.IsWindows()) return [];
-        var streams = new List<NamedDataStream>();
-        foreach (var (name, bytes) in ReadStreamDirectory(file.SafeFileHandle))
-        {
-            ct.ThrowIfCancellationRequested();
-            await using var stream = OpenNamedStream(path, name, writing: false);
-            if (stream.Length != bytes) throw new IOException("A named data stream changed during verification.");
-            var digest = await SHA256.HashDataAsync(stream, ct).ConfigureAwait(false);
-            streams.Add(new NamedDataStream(name, bytes, Convert.ToHexString(digest)));
-        }
-        return streams.OrderBy(x => x.Name, StringComparer.Ordinal).ToArray();
-    }
-
-    internal static async Task CopyNamedStreamsAsync(string input, string output, NamedDataStream[] streams, CancellationToken ct)
-    {
-        foreach (var expected in streams)
-        {
-            ct.ThrowIfCancellationRequested();
-            await using var source = OpenNamedStream(input, expected.Name, writing: false);
-            await using var destination = OpenNamedStream(output, expected.Name, writing: true);
-            await source.CopyToAsync(destination, ct).ConfigureAwait(false);
-            await destination.FlushAsync(ct).ConfigureAwait(false);
-            destination.Flush(flushToDisk: true);
-        }
-    }
-
-    private static FileStream OpenNamedStream(string path, string name, bool writing)
-    {
-        var handle = CreateFileW(Extended(path) + name, writing ? GenericWrite : GenericRead,
-            writing ? FileShare.None : FileShare.Read | FileShare.Delete, IntPtr.Zero,
-            writing ? CreateNew : OpenExisting, OpenReparsePoint | Overlapped, IntPtr.Zero);
-        if (handle.IsInvalid)
-        {
-            var error = new Win32Exception();
-            handle.Dispose();
-            throw new IOException("Could not open a named data stream for verified transfer.", error);
-        }
-        try { return new FileStream(handle, writing ? FileAccess.Write : FileAccess.Read, 128 * 1024, isAsync: true); }
-        catch { handle.Dispose(); throw; }
-    }
-
-    private static List<(string Name, long Bytes)> ReadStreamDirectory(SafeFileHandle file)
-    {
-        const int fileStreamInfo = 7, endOfFile = 38, insufficientBuffer = 122, moreData = 234, header = 24;
-        const uint namedStreams = 0x00040000;
-        var list = new List<(string Name, long Bytes)>();
-        for (var size = 4096; size <= 1024 * 1024; size *= 2)
-        {
-            var data = new byte[size];
-            if (!GetFileStreamInfo(file, fileStreamInfo, data, data.Length))
-            {
-                var error = Marshal.GetLastWin32Error();
-                if (error == endOfFile) return list;
-                if (error is insufficientBuffer or moreData) continue;
-                if (GetVolumeInformationByHandleW(file, IntPtr.Zero, 0, IntPtr.Zero, IntPtr.Zero, out var flags, IntPtr.Zero, 0) &&
-                    (flags & namedStreams) == 0) return list;
-                throw new IOException("Could not enumerate named data streams.", new Win32Exception(error));
-            }
-            for (var offset = 0; ; )
-            {
-                if (data.Length - offset < header) throw new IOException("Invalid Windows data stream listing.");
-                var next = BitConverter.ToInt32(data, offset);
-                var length = BitConverter.ToInt32(data, offset + 4);
-                var bytes = BitConverter.ToInt64(data, offset + 8);
-                if (length < 0 || length > data.Length - offset - header || length % 2 != 0 || bytes < 0)
-                    throw new IOException("Invalid Windows data stream listing.");
-                var name = new string(MemoryMarshal.Cast<byte, char>(data.AsSpan(offset + header, length)));
-                if (name.Length > 0 && name != "::$DATA")
-                {
-                    if (name.Length < 8 || name[0] != ':' || !name.EndsWith(":$DATA", StringComparison.Ordinal)
-                        || name[1..^6].IndexOfAny([':', '\\', '/', '\0']) >= 0)
-                        throw new IOException("An unsupported named data stream prevents verified transfer.");
-                    list.Add((name, bytes));
-                }
-                if (next == 0) return list;
-                if (next < header + length || next > data.Length - offset)
-                    throw new IOException("Invalid Windows data stream offset.");
-                offset += next;
-            }
-        }
-        throw new IOException("The named data stream listing exceeds the verification limit.");
-    }
-
     internal static bool TryLinkRecoveryFile(string original, string recovery)
     {
         if (!OperatingSystem.IsWindows() || original.StartsWith(@"\\", StringComparison.Ordinal)) return false;
@@ -483,13 +392,6 @@ internal static class FilePaths
 
     [DllImport("kernel32.dll", EntryPoint = "GetFileInformationByHandleEx", SetLastError = true)]
     private static extern bool GetFileCaseInfo(SafeFileHandle file, int informationClass, out uint info, int size);
-
-    [DllImport("kernel32.dll", EntryPoint = "GetFileInformationByHandleEx", SetLastError = true)]
-    private static extern bool GetFileStreamInfo(SafeFileHandle file, int informationClass, [Out] byte[] info, int size);
-
-    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
-    private static extern bool GetVolumeInformationByHandleW(SafeFileHandle file, IntPtr volumeName, uint volumeNameSize,
-        IntPtr serialNumber, IntPtr maximumComponentLength, out uint flags, IntPtr fileSystemName, uint fileSystemNameSize);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool SetFileInformationByHandle(SafeFileHandle file, int informationClass, ref int info, int size);

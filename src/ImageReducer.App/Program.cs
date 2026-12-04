@@ -12,6 +12,7 @@ internal static class Program
     public static void Main(string[] args)
     {
         VelopackApp.Build().SetAutoApplyOnStartup(false).Run();
+        ApplicationUpdates.WaitForSetup();
         AppBuilder.Configure<DesktopApp>().UsePlatformDetect().LogToTrace().StartWithClassicDesktopLifetime(args);
     }
 }

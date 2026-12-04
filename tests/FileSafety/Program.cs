@@ -49,7 +49,7 @@ async Task InventoryAndCopyAsync()
     Expect(listedJpeg.Bytes == 4 && listedJpeg.RelativePath == Path.Combine("photos", picture) && !listedJpeg.HasPreviewExtension,
         "listing obtains size and relative path without guessing a disguised image's type");
     Expect(await FileInventory.IsPreviewableAsync(jpg, default) &&
-        !await FileInventory.IsPreviewableAsync(Path.Combine(photos, "other.dat"), default), "checks focused file signatures on demand");
+        await FileInventory.IsPreviewableAsync(Path.Combine(photos, "other.dat"), default), "checks focused file signatures on demand");
     var flat = await FileInventory.ListAsync([source], output, recursive: false, default);
     Expect(flat.Files.Count == 0, "listing respects the subfolder setting");
     var selected = await FileInventory.ListAsync([source, jpg], output, recursive: false, default);
@@ -59,7 +59,7 @@ async Task InventoryAndCopyAsync()
     var inventory = await ScanAsync([source], output);
     Expect(inventory.Issues.Count == 0, Describe(inventory));
     Expect(inventory.Items.Count == 4, Describe(inventory));
-    Expect(inventory.Items.Any(x => x.Kind == ImageKind.OtherImage && x.FilePath.EndsWith("other.dat")), "recognizes disguised PNG");
+    Expect(inventory.Items.Any(x => x.Kind == ImageKind.Png && x.FilePath.EndsWith("other.dat")), "recognizes disguised PNG");
     Expect(inventory.Items.Any(x => x.Kind == ImageKind.Uncertain && x.FilePath.EndsWith("possible.dng")), "protects unidentified named RAW");
     Expect(inventory.Items.Single(x => x.Kind == ImageKind.Companion).CompanionStatus == CompanionStatus.Unmatched, "protects unmatched companion");
 
@@ -78,6 +78,16 @@ async Task InventoryAndCopyAsync()
     Expect(final.RemovedDirectories == 0, "copy never prunes source folders");
     Expect(Directory.GetLastWriteTimeUtc(Path.GetDirectoryName(result.DestinationPath!)!) == stamp, "new output subfolder receives source folder timestamps");
     Expect(Directory.GetLastWriteTimeUtc(photos) == externalStamp, "copy preserves the current source folder modified time");
+
+    var jpegAlias = Path.Combine(photos, "alias.JFIF");
+    var animatedPng = Path.Combine(photos, "animation.APNG");
+    await File.WriteAllBytesAsync(jpegAlias, [0]);
+    await File.WriteAllBytesAsync(animatedPng, [0]);
+    var formats = await FileInventory.ListAsync([jpegAlias, animatedPng, jpg], null, recursive: false, default);
+    Expect(formats.Files.Single(x => x.Path == jpegAlias).ExtensionKind == ImageKind.Jpeg &&
+        formats.Files.Single(x => x.Path == animatedPng).ExtensionKind == ImageKind.Png &&
+        formats.Files.Single(x => x.Path == jpg).ExtensionKind is null,
+        "fast source listing classifies aliases case-insensitively by extension while leaving disguised images to content inspection");
 }
 
 async Task CollisionsAndChangesAsync()
@@ -186,34 +196,46 @@ async Task NamedStreamsAsync()
     var source = NewFolder("streams");
     var output = NewFolder("streams-output");
     var photo = Path.Combine(source, "photo.jpg");
-    const string stream = ":catalog:$DATA";
-    await File.WriteAllBytesAsync(photo, [0xFF, 0xD8, 0xFF, 0xEF]);
-    await File.WriteAllTextAsync(photo + stream, "catalog contents");
-    var inventory = await FileInventory.ScanAsync([source], output, true, null, default, fullSourceVerification: true);
-    var item = inventory.Items.Single();
-    Expect(item.Snapshot?.NamedStreams is [var data] && data.Name == stream, "review verifies the source's named data stream");
-    await using var publisher = Publisher(inventory);
-    var stamp = File.GetLastWriteTimeUtc(photo);
-    await File.WriteAllTextAsync(photo + stream, "altered contents");
-    File.SetLastWriteTimeUtc(photo, stamp);
-    var stale = await publisher.PublishAsync(new(item, null, PublicationMode.MoveOriginal, item.RelativePath,
-        SourceDisposition.DeletePermanently));
-    Expect(stale.Status == PublicationStatus.Failed && File.Exists(photo) && !Directory.EnumerateFileSystemEntries(output).Any(),
-        "a changed named stream invalidates an approved move despite an unchanged primary stream and last-write time");
-    await File.WriteAllTextAsync(photo + stream, "catalog contents");
-    File.SetLastWriteTimeUtc(photo, stamp);
-    var candidate = Path.Combine(run, "named-streams-encoded");
-    await File.WriteAllBytesAsync(candidate, [0xFF, 0x0A, 0x11, 0x22]);
-    var encoded = await publisher.PublishAsync(new(item, candidate, PublicationMode.EncodedMove, "photo.jxl",
-        SourceDisposition.DeletePermanently, await FileSnapshot.CaptureAsync(candidate)));
-    Expect(encoded.Status == PublicationStatus.Failed && File.Exists(photo) &&
-        await File.ReadAllTextAsync(photo + stream) == "catalog contents" && !File.Exists(Path.Combine(output, "photo.jxl")),
-        "encoded destructive move retains unverifiable named streams. " + encoded.Reason);
-    var moved = await publisher.PublishAsync(new(item, null, PublicationMode.MoveOriginal, item.RelativePath,
-        SourceDisposition.DeletePermanently));
-    Expect(moved.Status == PublicationStatus.Published && !File.Exists(photo)
-        && await File.ReadAllTextAsync(moved.DestinationPath! + stream) == "catalog contents",
-        "unchanged move verifies the complete named data stream. " + moved.Reason);
+    const string catalog = ":catalog:$DATA";
+    const string zone = ":Zone.Identifier:$DATA";
+    byte[] original = [0xFF, 0xD8, 0xFF, 0xEF];
+    byte[] replacement = [0xFF, 0xD8, 0xFF, 0xED, 0x22];
+    var candidate = Path.Combine(run, "streams-encoded");
+    await File.WriteAllBytesAsync(candidate, replacement);
+    var verifiedCandidate = await FileSnapshot.CaptureAsync(candidate);
+
+    foreach (var mode in new[] { PublicationMode.CopyOriginal, PublicationMode.MoveOriginal, PublicationMode.EncodedMove, PublicationMode.InPlace })
+    {
+        await File.WriteAllBytesAsync(photo, original);
+        await File.WriteAllTextAsync(photo + catalog, "custom catalog data");
+        await File.WriteAllTextAsync(photo + zone, "[ZoneTransfer]\r\nZoneId=3\r\n");
+        var inventory = await FileInventory.ScanAsync([photo], mode == PublicationMode.InPlace ? null : output,
+            true, null, default, fullSourceVerification: true);
+        var disposition = mode == PublicationMode.CopyOriginal ? SourceDisposition.Keep : SourceDisposition.DeletePermanently;
+        bool encoded = mode is PublicationMode.EncodedMove or PublicationMode.InPlace;
+        await using var publisher = Publisher(inventory);
+        var result = await publisher.PublishAsync(new(inventory.Items.Single(), encoded ? candidate : null, mode, "photo.jpg",
+            disposition, encoded ? verifiedCandidate : null));
+        Expect(result.Status == PublicationStatus.Published && result.DestinationPath is not null &&
+            File.ReadAllBytes(result.DestinationPath).SequenceEqual(encoded ? replacement : original) &&
+            !HasStream(result.DestinationPath, catalog) && !HasStream(result.DestinationPath, zone),
+            $"{mode} publishes the primary contents without named data streams. {result.Reason}");
+        if (mode == PublicationMode.CopyOriginal)
+            Expect(HasStream(photo, catalog) && HasStream(photo, zone), "Copy leaves the original streams at the source");
+        if (mode is PublicationMode.MoveOriginal or PublicationMode.EncodedMove)
+            Expect(!File.Exists(photo), $"{mode} removes the original after successful publication");
+        File.Delete(result.DestinationPath!);
+    }
+
+    static bool HasStream(string path, string name)
+    {
+        try
+        {
+            using var stream = File.OpenRead(path + name);
+            return true;
+        }
+        catch (FileNotFoundException) { return false; }
+    }
 }
 
 async Task InPlaceAsync()
@@ -325,9 +347,9 @@ async Task StartupRecoveryAsync()
     var original = Path.Combine(source, "original.jpg");
     var backup = Path.Combine(source, $".image-reducer-{id:N}-0.original");
     await File.WriteAllTextAsync(original, "recover these bytes");
-    var expected = await FileSnapshot.CaptureAsync(original);
+    var expected = LegacySnapshot(await FileSnapshot.CaptureAsync(original));
     File.Move(original, backup);
-    var recovery = await FileSnapshot.CaptureAsync(backup);
+    var recovery = LegacySnapshot(await FileSnapshot.CaptureAsync(backup));
     var journalRecord = new
     {
         Id = id,
@@ -341,6 +363,16 @@ async Task StartupRecoveryAsync()
         "startup reconciles a pending commit by restoring the verified original. " + string.Join("; ", issues.Select(x => x.Reason)));
     Expect(!File.Exists(Path.Combine(journal, "interrupted.jsonl")), "startup retires a reconciled journal");
     Expect((await SafeFilePublisher.RecoverAsync(journal)).Count == 0, "startup recovery is idempotent");
+
+    static object LegacySnapshot(FileSnapshot snapshot)
+    {
+        var record = JsonSerializer.SerializeToNode(snapshot)!.AsObject();
+        record["NamedStreams"] = JsonSerializer.SerializeToNode(new[]
+        {
+            new { Name = ":catalog:$DATA", Bytes = 7, Sha256 = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData("catalog"u8)) }
+        });
+        return record;
+    }
 }
 
 async Task DestinationRecoveryAsync(bool permanent)
