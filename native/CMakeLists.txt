@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(ImageReducerWorker VERSION 1.0.0 LANGUAGES CXX)
+project(ImageReducerWorker VERSION 1.0.3 LANGUAGES CXX)
 
 find_package(JPEG REQUIRED)
 find_package(libjpeg-turbo CONFIG REQUIRED)
@@ -17,7 +17,7 @@ find_library(JXL_THREADS_LIB NAMES jxl_threads REQUIRED)
 find_path(ZIMG_INCLUDE_DIR NAMES zimg.h REQUIRED)
 find_library(ZIMG_LIB NAMES zimg REQUIRED)
 
-add_executable(ImageReducer.Worker
+add_executable(ImageReducer.Worker WIN32
     worker/main.cpp worker/codecs.cpp worker/metadata.cpp worker/resize.cpp worker/resize_zimg.cpp)
 target_compile_features(ImageReducer.Worker PRIVATE cxx_std_20)
 target_compile_definitions(ImageReducer.Worker PRIVATE IMAGE_REDUCER_VERSION="${PROJECT_VERSION}")
@@ -27,6 +27,9 @@ target_link_libraries(ImageReducer.Worker PRIVATE
     WebP::libwebpmux WebP::webpdemux WebP::webp PNG::PNG
     nlohmann_json::nlohmann_json "${JXL_LIB}" "${JXL_CMS_LIB}" "${JXL_THREADS_LIB}" "${ZIMG_LIB}" hwy::hwy
     unofficial::brotli::brotlienc unofficial::brotli::brotlidec lcms2::lcms2 Threads::Threads)
+if(MINGW)
+    target_link_options(ImageReducer.Worker PRIVATE -municode)
+endif()
 if(MSVC)
     target_compile_options(ImageReducer.Worker PRIVATE /W4 /utf-8 /EHsc)
     target_compile_definitions(ImageReducer.Worker PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)

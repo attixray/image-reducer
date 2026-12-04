@@ -78,8 +78,9 @@ internal sealed partial class MainWindow
         if (plan is null || !await ShowReviewAsync(plan)) return;
         var conversion = new ConversionProgress(plan.TotalInputBytes, new BatchRunControl());
         var report = await WithProgressAsync(T("Running conversion"), null,
-            (owner, progress, token) => _engine.RunAsync(plan, true, progress, token, conversion.Control, (collision, cancel) =>
-                Dispatcher.UIThread.InvokeAsync(() => ShowDestinationCollisionAsync(owner, collision, cancel))), conversion);
+            (owner, progress, token) => _engine.RunAsync(plan, true, progress, token, conversion.Control,
+                (collision, cancel) => Dispatcher.UIThread.InvokeAsync(() => ShowDestinationCollisionAsync(owner, collision, cancel)),
+                cancel => Dispatcher.UIThread.InvokeAsync(() => ConfirmPermanentOverwriteAsync(owner, cancel))), conversion);
         if (report is null) return;
         await ShowReportAsync(report, plan.Settings);
         await UpdateInventoryAsync();
@@ -338,7 +339,8 @@ internal sealed partial class MainWindow
             FileDetails("Existing destination", collision.DestinationPath, collision.Existing),
             Hint(collision.OutputSizePending ? T("Output size will be measured during conversion.") :
                 F("New output size is {0}.", FormatBytes(collision.OutputBytes))),
-            Hint(T(collision.OverwriteUnavailable ?? "Overwriting sends the existing destination to the Recycle Bin. All applies to this run.")));
+            Hint(T(collision.OverwriteUnavailable ?? (collision.RequiresPermanentOverwrite ? "All applies to this run." :
+                "Overwriting sends the existing destination to the Recycle Bin. All applies to this run."))));
         var footer = new WrapPanel { HorizontalAlignment = HorizontalAlignment.Right };
         void Add(string label, DestinationCollisionChoice choice, bool primary = false, bool overwrite = false)
         {
@@ -361,6 +363,14 @@ internal sealed partial class MainWindow
         SetFixedDialogContent(window, DialogLayoutWithFooter(title, null, Scroll(content), footer));
         using var canceled = ct.Register(() => Dispatcher.UIThread.Post(() => { if (window.IsVisible) window.Close(); }));
         return await window.ShowDialog<DestinationCollisionChoice>(owner);
+    }
+
+    private async Task<bool> ConfirmPermanentOverwriteAsync(Window owner, CancellationToken ct)
+    {
+        if (!await WaitForRestoredOwnerAsync().WaitAsync(ct)) return false;
+        return await ConfirmAsync(T("Allow permanent overwrites?"),
+            T("The Recycle Bin is disabled on at least one destination drive. Overwriting on those drives permanently deletes the previous destination files. Your choice applies to this conversion run."),
+            T("Allow for this run"), danger: true, owner: owner, dismiss: T("Skip permanent overwrites"), ct: ct);
     }
 
     private async Task<TItem?> WithProgressAsync<TItem>(string title, string? note,
@@ -420,7 +430,7 @@ internal sealed partial class MainWindow
         };
         var body = BuildProgressBody(name, () => !finished && !cancel.IsCancellationRequested, out var progress, conversion);
         var layout = conversion is null ? DialogLayout(title, note, body, stop) : DialogLayout(title, note, Scroll(body), pause!, stop);
-        SetFixedDialogContent(window, layout, showMinimize: true);
+        SetFixedDialogContent(window, layout, minimize: () => WindowState = WindowState.Minimized);
         var displayed = window.ShowDialog(this);
         void ProgressStateChanged(object? sender, AvaloniaPropertyChangedEventArgs args)
         {
@@ -429,9 +439,13 @@ internal sealed partial class MainWindow
         }
         void OwnerStateChanged(object? sender, AvaloniaPropertyChangedEventArgs args)
         {
-            if (args.Property != WindowStateProperty || WindowState == WindowState.Minimized) return;
-            if (window.WindowState == WindowState.Minimized) window.WindowState = WindowState.Normal;
-            WindowsWindowBehavior.KeepModalOwnerDisabled(this);
+            if (args.Property != WindowStateProperty) return;
+            // Wait for the native transition before updating the owned modal chain.
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (finished || !window.IsVisible) return;
+                SyncProgressDialogs(window);
+            });
         }
         window.PropertyChanged += ProgressStateChanged;
         PropertyChanged += OwnerStateChanged;
@@ -452,6 +466,29 @@ internal sealed partial class MainWindow
         if ((!cancel.IsCancellationRequested || conversion is not null) && await WaitForRestoredOwnerAsync()) return result;
         (result as IDisposable)?.Dispose();
         return null;
+    }
+
+    private void SyncProgressDialogs(Window progress)
+    {
+        var dialogs = new List<Window> { progress };
+        while (dialogs[^1].OwnedWindows.LastOrDefault(child => child.IsDialog && child.IsVisible) is { } child)
+            dialogs.Add(child);
+        if (WindowState == WindowState.Minimized)
+        {
+            for (var index = dialogs.Count - 1; index >= 0; index--)
+                WindowsWindowBehavior.SetModalVisibility(dialogs[index], visible: false);
+            return;
+        }
+
+        Window owner = this;
+        foreach (var dialog in dialogs)
+        {
+            if (dialog.WindowState == WindowState.Minimized) dialog.WindowState = WindowState.Normal;
+            WindowsWindowBehavior.KeepModalOwnerDisabled(owner);
+            WindowsWindowBehavior.SetModalVisibility(dialog, visible: true);
+            owner = dialog;
+        }
+        dialogs[^1].Activate();
     }
 
     private Control BuildProgressBody(TextBlock stage, Func<bool> isActive, out IProgress<BatchProgress> progress, ConversionProgress? conversion = null)
@@ -599,7 +636,7 @@ internal sealed partial class MainWindow
         return DialogLayoutWithFooter(title, subtitle, body, actions);
     }
 
-    private void SetFixedDialogContent(Window window, Control content, bool showMinimize = false)
+    private void SetFixedDialogContent(Window window, Control content, Action? minimize = null)
     {
         window.CanResize = false;
         if (!OperatingSystem.IsWindows())
@@ -641,7 +678,7 @@ internal sealed partial class MainWindow
         close.Resources["ButtonBackgroundPressed"] = _colors.DangerPressed;
         close.Resources["ButtonForegroundPointerOver"] = _colors.OnAccent;
         close.Resources["ButtonForegroundPressed"] = _colors.OnAccent;
-        var buttons = showMinimize ? Row(0, CaptionButton(T("Minimize window"), "minimize", () => window.WindowState = WindowState.Minimized), close) : Row(0, close);
+        var buttons = minimize is null ? Row(0, close) : Row(0, CaptionButton(T("Minimize window"), "minimize", minimize), close);
         var caption = Across(dragArea, buttons);
         caption.Background = _colors.Canvas;
         var layout = new Grid { RowDefinitions = new RowDefinitions("Auto,*") };
@@ -676,12 +713,15 @@ internal sealed partial class MainWindow
         await window.ShowDialog(owner ?? this);
     }
 
-    private async Task<bool> ConfirmAsync(string caption, string body, string confirm, bool danger = false, Window? owner = null, string? dismiss = null)
+    private async Task<bool> ConfirmAsync(string caption, string body, string confirm, bool danger = false, Window? owner = null,
+        string? dismiss = null, CancellationToken ct = default)
     {
+        ct.ThrowIfCancellationRequested();
         var window = NewDialog(caption, 510, 261);
         SetFixedDialogContent(window, DialogLayout(caption, null, Scroll(Text(body, 13, wrap: true)),
             ActionButton(dismiss ?? T("Cancel"), () => CloseAsync(window)),
             ActionButton(confirm, () => { window.Close(true); return Task.CompletedTask; }, primary: !danger, danger: danger)));
+        using var canceled = ct.Register(() => Dispatcher.UIThread.Post(() => { if (window.IsVisible) window.Close(); }));
         return await window.ShowDialog<bool>(owner ?? this);
     }
 

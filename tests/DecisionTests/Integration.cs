@@ -195,7 +195,7 @@ internal static class Integration
         Check(kept.Outcome == "Kept" && keepProgress.Updates.Last().Sizes == new BatchSizeStatistics(kept.SourceBytes, kept.SourceBytes, 1),
             "An unchanged in-place image should count as a full-size output.");
         var bin = Directory.CreateDirectory(Path.Combine(fixture.Path, "simulated-recycle-bin")).FullName;
-        var simulatedRecycle = new DestinationRecycler(_ => null, async (path, previous) =>
+        var simulatedRecycle = new DestinationRecycler(_ => RecycleAvailability.Available, async (path, previous) =>
         {
             var current = await FileSnapshot.CaptureAsync(path, default, streams: true);
             Check(previous.Matches(current) && previous.StreamsMatch(current), "The recycle adapter was asked to remove a changed destination.");
@@ -205,7 +205,11 @@ internal static class Integration
         var simulatedEngine = new BatchEngine(Path.Combine(fixture.Path, "simulated-recycle-journal"), simulatedRecycle);
         await VerifyCollisionsAsync(fixture.Path, simulatedEngine, archive);
         Check(Directory.GetFiles(bin).Length == 3, "The previous destination files did not reach the simulated bin.");
-        var interruptedRecycle = new DestinationRecycler(_ => null, (path, _) =>
+        await VerifyCollisionQueueAsync(fixture.Path, simulatedEngine, archive, early: true);
+        await VerifyCollisionQueueAsync(fixture.Path, simulatedEngine, archive, early: false);
+        if (OperatingSystem.IsWindows()) await VerifyCollisionQueueAsync(fixture.Path, simulatedEngine, archive, early: false, move: true);
+        await VerifyDeferredOverwriteAsync(fixture.Path, simulatedEngine, archive);
+        var interruptedRecycle = new DestinationRecycler(_ => RecycleAvailability.Available, (path, _) =>
         {
             File.Move(path, Path.Combine(bin, "unconfirmed-" + Path.GetFileName(path)));
             return Task.FromResult(new RecycleResult(false, "Recycle confirmation was interrupted."));
@@ -223,6 +227,7 @@ internal static class Integration
         Check(interrupted.Outcome == "Failed" && interrupted.DestinationRecycledBytes == 0 &&
             File.Exists(interrupted.Path) && beforeInterruption.SequenceEqual(afterInterruption),
             "An unconfirmed recycle did not restore the verified previous destination. " + interrupted.Reason);
+        if (OperatingSystem.IsWindows()) await VerifyPermanentOverwritesAsync(fixture.Path, archive);
         Console.WriteLine("Collision choices, run-local decisions, checked-only review, stale target protection, simulated recycling and recovery passed.");
 
         if (exerciseRecycleBin && OperatingSystem.IsWindows())
@@ -341,6 +346,196 @@ internal static class Integration
         Span<byte> header = stackalloc byte[24];
         file.ReadExactly(header);
         return (BinaryPrimitives.ReadInt32BigEndian(header[16..20]), BinaryPrimitives.ReadInt32BigEndian(header[20..24]));
+    }
+
+    private static async Task VerifyCollisionQueueAsync(string root, BatchEngine engine, ProcessingProfile profile, bool early, bool move = false)
+    {
+        var namePrefix = move ? "move-queue" : early ? "early-queue" : "late-queue";
+        var source = Directory.CreateDirectory(Path.Combine(root, namePrefix + "-source")).FullName;
+        var target = Directory.CreateDirectory(Path.Combine(root, namePrefix + "-output")).FullName;
+        const string existing = "Existing destination";
+        foreach (var name in new[] { "a", "b", "z" })
+        {
+            await File.WriteAllBytesAsync(Path.Combine(source, name + ".jpg"), Jpeg);
+            if (name == "z") continue;
+            await File.WriteAllTextAsync(Path.Combine(target, name + ".jxl"), existing);
+            if (!early) await File.WriteAllTextAsync(Path.Combine(target, name + ".jpg"), existing);
+        }
+
+        // With a single worker, retaining a worker slot or the publication gate would block z until the dialog closes.
+        var settings = new BatchSettings { Sources = [source], OutputFolder = target, Background = true, PreventSleep = false,
+            Mode = move ? "move" : "copy", PermanentDelete = move };
+        var plan = await engine.ScanAsync(settings, profile with { ForceFormat = early }, null, default);
+        var prompt = new TaskCompletionSource<DestinationCollision>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var answer = new TaskCompletionSource<DestinationCollisionChoice>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        int prompts = 0;
+        var pending = engine.RunAsync(plan, true, null, timeout.Token, null, (collision, _) =>
+        {
+            Interlocked.Increment(ref prompts);
+            prompt.TrySetResult(collision);
+            return answer.Task;
+        });
+        var collision = await prompt.Task.WaitAsync(timeout.Token);
+        Check(collision.OutputSizePending == early, "Unexpected collision preflight stage.");
+        while (!File.Exists(Path.Combine(target, "z.jxl")) && !File.Exists(Path.Combine(target, "z.jpg")))
+            await Task.Delay(20, timeout.Token);
+        if (move)
+        {
+            while (File.Exists(Path.Combine(source, "z.jpg"))) await Task.Delay(20, timeout.Token);
+            Check(Directory.GetDirectories(source, ".image-reducer-work-*").Length == 0 &&
+                Directory.GetDirectories(target, ".image-reducer-work-*").Length > 0,
+                "A parked encoded candidate should be in the destination while completed originals are already removed.");
+            Check(File.Exists(Path.Combine(source, "a.jpg")) && File.Exists(Path.Combine(source, "b.jpg")),
+                "A source with an unanswered collision was removed.");
+        }
+        Check(Volatile.Read(ref prompts) == 1 && !pending.IsCompleted, "Destination prompts overlapped or the batch ended without an answer.");
+        Check(await File.ReadAllTextAsync(collision.DestinationPath, timeout.Token) == existing, "The pending collision was modified without approval.");
+        answer.SetResult(DestinationCollisionChoice.SkipAll);
+        var report = await pending.WaitAsync(timeout.Token);
+        Check(!report.Canceled && report.Rows.Count(r => r.Outcome == "Skipped") == 2 &&
+            report.Rows.Single(r => Path.GetFileName(r.Path) == "z.jpg").Outcome == "Published" && prompts == 1,
+            "Skip all affected the non-conflicting file or prompted again.");
+        Check(Directory.GetDirectories(target, ".image-reducer-work-*").Length == 0, "Codec workspaces leaked after completion.");
+        if (move)
+        {
+            Check(report.Rows.Single(r => Path.GetFileName(r.Path) == "z.jpg").SourceDisposed &&
+                report.Volumes.Single().RemovedBytes == Jpeg.Length, "Move did not report the removed original.");
+            if (WindowsRecycle.Availability(source) != RecycleAvailability.Available)
+            {
+                var unavailable = settings with { Sources = [Path.Combine(source, "a.jpg")], PermanentDelete = false,
+                    OutputFolder = Path.Combine(root, "move-unavailable") };
+                var blocked = await engine.RunAsync(await engine.ScanAsync(unavailable, profile, null, default), true, null, default);
+                Check(blocked.Rows.Single().Outcome == "Skipped" && blocked.Rows.Single().Reason.Contains("Move requires recycling") &&
+                    File.Exists(unavailable.Sources.Single()) && !Directory.Exists(unavailable.OutputFolder),
+                    "Move with unavailable recycling must retain the original and avoid writing a duplicate.");
+            }
+        }
+        Console.WriteLine($"{namePrefix}: a non-conflicting file completed with one worker and an unanswered prompt.");
+    }
+
+    private static async Task VerifyDeferredOverwriteAsync(string root, BatchEngine engine, ProcessingProfile profile)
+    {
+        var source = Path.Combine(root, "deferred.jpg");
+        var target = Directory.CreateDirectory(Path.Combine(root, "deferred-output")).FullName;
+        await File.WriteAllBytesAsync(source, Jpeg);
+        foreach (var extension in new[] { ".jpg", ".jxl" })
+            await File.WriteAllTextAsync(Path.Combine(target, "deferred" + extension), "Previous output");
+        var settings = new BatchSettings { Sources = [source], OutputFolder = target, PreventSleep = false };
+        const string changed = "Changed after the late prompt";
+        string? promptedPath = null;
+        var resize = profile with { ForceFormat = false, Resolution = "resize", WidthLimit = 32, HeightLimit = 32,
+            JxlQuality = 80, OriginalSavings = 0, FullSavings = null };
+        Task<BatchPlan> Plan() => engine.ScanAsync(settings, resize, null, default);
+        var stale = (await engine.RunAsync(await Plan(), true, null, default, null, async (collision, token) =>
+        {
+            Check(!collision.OutputSizePending && collision.CanOverwrite && collision.DestinationPath.EndsWith(".jxl", StringComparison.Ordinal),
+                "Expected an approvable collision for the encoded output after candidate selection.");
+            promptedPath = collision.DestinationPath;
+            await File.WriteAllTextAsync(promptedPath, changed, token);
+            return DestinationCollisionChoice.OverwriteThis;
+        })).Rows.Single();
+        Check(stale.Outcome == "Failed" && promptedPath is not null && File.ReadAllText(promptedPath) == changed && File.Exists(source),
+            "The deferred publication overwrote a destination that changed while the prompt was open.");
+
+        var replaced = (await engine.RunAsync(await Plan(), true, null, default, null, async (_, token) =>
+        {
+            await Task.Delay(50, token);
+            return DestinationCollisionChoice.OverwriteThis;
+        })).Rows.Single();
+        Check(replaced.Outcome == "Published" && replaced.Destination == promptedPath && replaced.DestinationRecycledBytes == changed.Length &&
+            replaced.Reason.Contains("resized:", StringComparison.Ordinal),
+            "Deferred publication did not recycle the unchanged approved destination and publish the verified output.");
+    }
+
+    private static async Task VerifyPermanentOverwritesAsync(string root, ProcessingProfile profile)
+    {
+        var source = Directory.CreateDirectory(Path.Combine(root, "permanent-source")).FullName;
+        var target = Directory.CreateDirectory(Path.Combine(root, "permanent-output")).FullName;
+        var bin = Directory.CreateDirectory(Path.Combine(root, "permanent-test-bin")).FullName;
+        const string old = "Old destination";
+        foreach (var name in new[] { "a", "b", "c", "z" })
+            await File.WriteAllBytesAsync(Path.Combine(source, name + ".jpg"), Jpeg);
+        string Output(string name) => Path.Combine(target, name + ".jxl");
+        var adapter = new DestinationRecycler(path => path == Output("a") ? RecycleAvailability.Available : RecycleAvailability.Disabled,
+            (path, _) =>
+            {
+                Check(path == Output("a"), "Requested recycling on a volume with recycling disabled.");
+                File.Move(path, Path.Combine(bin, Guid.NewGuid().ToString("N")));
+                return Task.FromResult(new RecycleResult(true));
+            });
+        var engine = new BatchEngine(Path.Combine(root, "permanent-journal"), adapter);
+        var settings = new BatchSettings { Sources = [source], OutputFolder = target, Background = true, PreventSleep = false };
+        async Task<BatchPlan> Plan(params string[] existing)
+        {
+            foreach (var name in existing) await File.WriteAllTextAsync(Output(name), old);
+            return await engine.ScanAsync(settings, profile, null, default);
+        }
+
+        var prompt = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var answer = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        int decisions = 0, warnings = 0;
+        var pending = engine.RunAsync(await Plan("a", "b", "c"), true, null, timeout.Token, null, (collision, _) =>
+        {
+            decisions++;
+            Check(collision.CanOverwrite && !collision.RequiresPermanentOverwrite, "Expected the first collision to support recycling.");
+            return Task.FromResult(DestinationCollisionChoice.OverwriteAll);
+        }, _ =>
+        {
+            Interlocked.Increment(ref warnings);
+            prompt.TrySetResult();
+            return answer.Task;
+        });
+        await prompt.Task.WaitAsync(timeout.Token);
+        while (!File.Exists(Output("z"))) await Task.Delay(20, timeout.Token);
+        Check(File.ReadAllText(Output("b")) == old && File.ReadAllText(Output("c")) == old && warnings == 1,
+            "An existing destination was modified before the warning was accepted, or more than one warning opened.");
+        answer.SetResult(true);
+        var accepted = await pending.WaitAsync(timeout.Token);
+        Check(decisions == 1 && warnings == 1 && accepted.Rows.All(row => row.Outcome == "Published") &&
+            accepted.Rows.Sum(row => row.DestinationDeletedBytes) == 2 * old.Length &&
+            accepted.Volumes.Single().RecycledBytes == old.Length && accepted.Volumes.Single().RemovedBytes == 3 * old.Length &&
+            Directory.EnumerateFiles(target).Count() == 4,
+            "Overwrite all did not reuse the one-time warning or removed the old destinations incorrectly. " +
+            string.Join(" | ", accepted.Rows.Select(r => r.Reason)));
+
+        decisions = warnings = 0;
+        settings = settings with { Sources = [Path.Combine(source, "b.jpg"), Path.Combine(source, "c.jpg")] };
+        Task<DestinationCollisionChoice> OverwriteThis(DestinationCollision collision, CancellationToken _)
+        {
+            decisions++;
+            Check(collision.CanOverwrite && collision.RequiresPermanentOverwrite, "Disabled recycling was not reported for this collision.");
+            return Task.FromResult(DestinationCollisionChoice.OverwriteThis);
+        }
+        var oneAtATime = await engine.RunAsync(await Plan("b", "c"), true, null, default, null, OverwriteThis, _ =>
+            Task.FromResult(++warnings == 1));
+        Check(decisions == 2 && warnings == 1 && oneAtATime.Rows.All(row => row.Outcome == "Published"),
+            "One-time consent implicitly applied Overwrite all or was asked for again.");
+
+        decisions = warnings = 0;
+        var declined = await engine.RunAsync(await Plan("b", "c"), true, null, default, null, OverwriteThis, _ =>
+        {
+            warnings++;
+            return Task.FromResult(false);
+        });
+        Check(decisions == 1 && warnings == 1 && declined.Rows.All(row => row.Outcome == "Skipped") &&
+            File.ReadAllText(Output("b")) == old && File.ReadAllText(Output("c")) == old,
+            "Declining permanent overwrite reopened the warning or changed an existing destination.");
+
+        var unapproved = await engine.RunAsync(await Plan("b", "c"), true, null, default, null, OverwriteThis);
+        Check(unapproved.Rows.All(row => row.Outcome == "Skipped") && File.ReadAllText(Output("b")) == old && File.ReadAllText(Output("c")) == old,
+            "An ordinary overwrite approval permitted deletion without explicit run consent.");
+
+        settings = settings with { Sources = [Path.Combine(source, "b.jpg")] };
+        var stale = await engine.RunAsync(await Plan("b"), true, null, default, null, OverwriteThis, async token =>
+        {
+            await File.WriteAllTextAsync(Output("b"), "Changed while waiting", token);
+            return true;
+        });
+        Check(stale.Rows.Single().Outcome == "Failed" && File.ReadAllText(Output("b")) == "Changed while waiting",
+            "Permanent overwrite did not revalidate the destination after the warning.");
+        Console.WriteLine("Permanent overwrite confirmation, mixed recycle policy, Skip, one-time consent and stale destination protection passed.");
     }
 
     private static void Check(bool cond, string error)

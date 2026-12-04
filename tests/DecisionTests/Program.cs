@@ -42,6 +42,11 @@ Expect("privacy authorized pixels", "pixelLossless", image, p with { Privacy = "
 Expect("full JXL lossy off", "pixelLossless", image, p with { Resolution = "keep" }, original, Make("pixelLossless", 800_000), Make("fullLossy", 540_000));
 Expect("full JXL lossy opt in", "fullLossy", image, p with { Resolution = "keep", AllowLossyFullJxl = true }, original, Make("pixelLossless", 800_000), Make("fullLossy", 540_000));
 Expect("full JXL lossy misses secondary", "pixelLossless", image, p with { Resolution = "keep", AllowLossyFullJxl = true }, original, Make("pixelLossless", 800_000), Make("fullLossy", 790_000));
+var fullJxl = p with { Resolution = "keep", AllowLossyFullJxl = true };
+Expect("JPEG with a lossless JXL only 5 percent larger", "reversible", image, fullJxl,
+    original, Make("reversible", 840_000), Make("fullLossy", 800_000));
+Expect("same JPEG with the extra savings goal disabled", "fullLossy", image, fullJxl with { FullSavings = null },
+    original, Make("reversible", 840_000), Make("fullLossy", 800_000));
 Expect("full JPEG required", "fullLossy", image with { Format = "webp" }, p with { Resolution = "keep", OutputFormat = "jpeg", ForceFormat = true },
     Make("original", mb, "webp"), Make("fullLossy", 1_100_000, "jpeg"));
 Expect("restored JPEG", "restored", image with { Format = "jxl" }, p with { OutputFormat = "jpeg", ForceFormat = true }, Make("original", mb), Make("restored", 1_100_000, "jpeg"));

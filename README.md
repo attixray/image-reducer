@@ -59,7 +59,7 @@ Image Reducer reads **JPEG** (`.jpg`, `.jpeg`), **JPEG XL** (`.jxl`), and **WebP
 | **Move** | Writes and verifies the output in the destination before removing the original according to your settings. |
 | **In place** | Replaces the original with a verified output when the rules allow it. If the original wins unchanged, it stays in place. |
 
-Copy and Move preserve the relative folder structure. The review includes protected companions such as XMP sidecars and Live Photo videos. If Windows cannot confirm recycling, Image Reducer keeps or recovers the source and records the reason. Results distinguish file-size savings from estimated free space, since files in the Recycle Bin still occupy space.
+Copy and Move preserve the relative folder structure. The review includes protected companions such as XMP sidecars and Live Photo videos. If Windows cannot confirm recycling, Image Reducer keeps or recovers the source and records the reason. When the Recycle Bin is disabled on a destination drive, overwriting existing outputs requires a separate confirmation once per run. Results distinguish file-size savings from estimated free space, since files in the Recycle Bin still occupy space.
 
 In **Preferences**, set the input and output folders independently. For example, remember the last input folder so you can work through different albums, and select a fixed output folder for your converted copies. You can override the destination for the current session under **File handling**.
 

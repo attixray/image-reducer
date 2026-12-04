@@ -13,7 +13,8 @@ try
     await NamedStreamsAsync();
     await WindowsLockAndRecycleAsync();
     await StartupRecoveryAsync();
-    await DestinationRecoveryAsync();
+    await DestinationRecoveryAsync(permanent: false);
+    await DestinationRecoveryAsync(permanent: true);
     await LongPathAsync();
     Console.WriteLine($"Verified {checks} filesystem and publication checks.");
 }
@@ -322,10 +323,10 @@ async Task StartupRecoveryAsync()
     Expect((await SafeFilePublisher.RecoverAsync(journal)).Count == 0, "startup recovery is idempotent");
 }
 
-async Task DestinationRecoveryAsync()
+async Task DestinationRecoveryAsync(bool permanent)
 {
-    var folder = NewFolder("interrupted-replacement");
-    var journal = NewFolder("destination-journal");
+    var folder = NewFolder(permanent ? "interrupted-permanent-replacement" : "interrupted-replacement");
+    var journal = NewFolder(permanent ? "destination-permanent-journal" : "destination-journal");
     var id = Guid.NewGuid();
     var source = Path.Combine(folder, "source.jpg");
     var target = Path.Combine(folder, "output.jxl");
@@ -342,7 +343,7 @@ async Task DestinationRecoveryAsync()
         Members = new[] { new {
             SourcePath = source, Source = await FileSnapshot.CaptureAsync(source), DestinationPath = target,
             StagePath = stage, Staged = await FileSnapshot.CaptureAsync(stage),
-            ReplacedDestination = new { Previous = previous, BackupPath = backup, Backup = previous, Recycled = true }
+            ReplacedDestination = new { Previous = previous, BackupPath = backup, Backup = previous, Recycled = !permanent, Detached = false }
         } },
         FolderTimes = Array.Empty<object>()
     };
@@ -355,6 +356,24 @@ async Task DestinationRecoveryAsync()
     issues = await SafeFilePublisher.RecoverAsync(journal);
     Expect(issues.Count == 0 && !File.Exists(backup) && await File.ReadAllTextAsync(target) == "old destination",
         "startup restores the verified old destination when its name becomes available");
+
+    if (permanent)
+    {
+        File.Move(target, backup);
+        await File.WriteAllTextAsync(stage, "verified candidate");
+        var staged = await FileSnapshot.CaptureAsync(stage);
+        File.Move(stage, target);
+        var member = journalRecord.Members[0];
+        var installed = journalRecord with
+        {
+            Phase = 2,
+            Members = [member with { Staged = staged, ReplacedDestination = member.ReplacedDestination with { Detached = true } }]
+        };
+        await File.WriteAllTextAsync(Path.Combine(journal, "interrupted.jsonl"), JsonSerializer.Serialize(installed) + "\n");
+        issues = await SafeFilePublisher.RecoverAsync(journal);
+        Expect(issues.Count == 0 && !File.Exists(backup) && await File.ReadAllTextAsync(target) == "verified candidate",
+            "startup keeps the verified installed replacement and removes its detached backup");
+    }
 }
 
 Task<InventorySnapshot> ScanAsync(IReadOnlyList<string> sources, string? output) =>

@@ -7,20 +7,31 @@ using Microsoft.Win32;
 namespace ImageReducer.Batch.Files;
 
 internal sealed record RecycleResult(bool Confirmed, string? Reason = null);
-internal sealed record DestinationRecycler(Func<string, string?> UnavailableReason, Func<string, FileSnapshot, Task<RecycleResult>> SendAsync)
+internal enum RecycleAvailability { Available, Disabled, Unsupported }
+
+internal sealed record DestinationRecycler(Func<string, RecycleAvailability> Availability, Func<string, FileSnapshot, Task<RecycleResult>> SendAsync)
 {
-    internal static readonly DestinationRecycler WindowsShell = new(WindowsRecycle.UnavailableReason, WindowsRecycle.SendAsync);
+    internal static readonly DestinationRecycler WindowsShell = new(WindowsRecycle.Availability, WindowsRecycle.SendAsync);
 }
 
 internal static class WindowsRecycle
 {
-    internal static string? UnavailableReason(string path)
+    internal static RecycleAvailability Availability(string path)
     {
         if (!OperatingSystem.IsWindows() || path.StartsWith(@"\\", StringComparison.Ordinal) ||
             Path.GetPathRoot(path) is not { Length: > 0 } root || new DriveInfo(root).DriveType != DriveType.Fixed)
-            return "Recycling requires a supported local Windows volume.";
-        return RecyclingDisabled(root) ? "The Recycle Bin is disabled for this drive in Windows." : null;
+            return RecycleAvailability.Unsupported;
+        return RecyclingDisabled(root) ? RecycleAvailability.Disabled : RecycleAvailability.Available;
     }
+
+    internal static string? UnavailableReason(string path) => UnavailableReason(Availability(path));
+
+    internal static string? UnavailableReason(RecycleAvailability availability) => availability switch
+    {
+        RecycleAvailability.Disabled => "The Recycle Bin is disabled for this drive in Windows.",
+        RecycleAvailability.Unsupported => "Recycling requires a supported local Windows volume.",
+        _ => null
+    };
 
     [SupportedOSPlatform("windows")]
     private static bool RecyclingDisabled(string root)

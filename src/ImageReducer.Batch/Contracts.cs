@@ -190,6 +190,7 @@ public sealed record ResultRow(string Path, string? Destination, string Outcome,
 {
     public bool SourceDisposed { get; internal init; }
     public long DestinationRecycledBytes { get; internal init; }
+    public long DestinationDeletedBytes { get; internal init; }
 }
 public sealed record VolumeResult(string Volume, long WrittenBytes, long RemovedBytes, long RecycledBytes)
 {
@@ -222,7 +223,8 @@ public sealed record BatchReport(IReadOnlyList<ResultRow> Rows, bool Canceled)
                 {
                     var dest = Current(row.Destination);
                     totals[dest.Volume] = dest with { WrittenBytes = dest.WrittenBytes + row.OutputBytes,
-                        RemovedBytes = dest.RemovedBytes + row.DestinationRecycledBytes, RecycledBytes = dest.RecycledBytes + row.DestinationRecycledBytes };
+                        RemovedBytes = dest.RemovedBytes + row.DestinationRecycledBytes + row.DestinationDeletedBytes,
+                        RecycledBytes = dest.RecycledBytes + row.DestinationRecycledBytes };
                 }
             }
             return totals.Values.ToArray();
@@ -231,12 +233,13 @@ public sealed record BatchReport(IReadOnlyList<ResultRow> Rows, bool Canceled)
     public void ExportCsv(string path)
     {
         using var writer = new StreamWriter(path, false, new UTF8Encoding(true));
-        writer.WriteLine("Source,Destination,Outcome,Reason,Source bytes,Output bytes,Recycled bytes,Replaced destination recycled bytes");
+        writer.WriteLine("Source,Destination,Outcome,Reason,Source bytes,Output bytes,Recycled bytes,Replaced destination recycled bytes,Replaced destination permanently deleted bytes");
         foreach (var row in Rows)
         {
             writer.WriteLine(string.Join(",", Csv(row.Path), Csv(row.Destination), Csv(row.Outcome), Csv(row.Reason),
                 row.SourceBytes.ToString(CultureInfo.InvariantCulture), row.OutputBytes.ToString(CultureInfo.InvariantCulture),
-                row.RecycledBytes.ToString(CultureInfo.InvariantCulture), row.DestinationRecycledBytes.ToString(CultureInfo.InvariantCulture)));
+                row.RecycledBytes.ToString(CultureInfo.InvariantCulture), row.DestinationRecycledBytes.ToString(CultureInfo.InvariantCulture),
+                row.DestinationDeletedBytes.ToString(CultureInfo.InvariantCulture)));
         }
     }
 

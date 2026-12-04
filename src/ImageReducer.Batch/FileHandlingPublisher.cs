@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+
 namespace ImageReducer.Batch.Files;
 
 public sealed class SafeFilePublisher : IAsyncDisposable
@@ -13,6 +15,7 @@ public sealed class SafeFilePublisher : IAsyncDisposable
     private readonly Dictionary<string, DirectorySnapshot> sourceFolders;
     private readonly Dictionary<string, DirectorySnapshot> sourceRelativeFolders;
     private readonly Dictionary<string, DirectorySnapshot> touched = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, DirectorySnapshot> workspaceParents = new(StringComparer.Ordinal);
     private readonly HashSet<string> pruneCandidates = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim gate = new(1);
     private FileJournal? journal;
@@ -42,11 +45,75 @@ public sealed class SafeFilePublisher : IAsyncDisposable
     public static Task<IReadOnlyList<InventoryIssue>> RecoverAsync(string journalDirectory, CancellationToken ct = default) =>
         FileJournal.RecoverAsync(FilePaths.Normalize(journalDirectory), ct);
 
+    internal async Task CreateCodecWorkspaceAsync(InventoryItem item, TemporaryDirectory workspace, CancellationToken ct)
+    {
+        var parent = inventory.OutputRoot ?? Path.GetDirectoryName(item.FilePath)!;
+        if (!workspaceParents.TryGetValue(parent, out var expected))
+        {
+            await gate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                if (!workspaceParents.TryGetValue(parent, out expected))
+                {
+                    var folderTimes = new Dictionary<string, DirectorySnapshot>(StringComparer.Ordinal);
+                    if (inventory.OutputRoot is not null) RecordDestinationFolders(parent, folderTimes);
+                    using var setup = FilePaths.GuardDirectory(parent, create: inventory.OutputRoot is not null);
+                    if (inventory.OutputRoot is null)
+                    {
+                        CheckScannedParent(item.FilePath);
+                        RecordSourceFolder(item.FilePath, folderTimes);
+                    }
+                    else RecordNewDestinationFolders(parent, folderTimes);
+                    if (preserveFolderTimes && folderTimes.Count != 0)
+                    {
+                        journal ??= new FileJournal(journalPath);
+                        journal.Append(new JournalRecord(Guid.NewGuid(), JournalPhase.Complete, [], folderTimes.Values.ToArray()));
+                    }
+                    expected = FilePaths.ReadDirectory(parent, "", false);
+                    workspaceParents[parent] = expected;
+                }
+            }
+            finally { gate.Release(); }
+        }
+        var guard = FilePaths.GuardDirectory(parent);
+        try
+        {
+            if (FilePaths.ReadDirectory(parent, "", false).Identity != expected.Identity)
+                throw new IOException("The codec workspace parent changed during the run.");
+            workspace.CreateIn(parent, guard);
+        }
+        catch { guard.Dispose(); throw; }
+    }
+
     public async Task<PublicationResult> PublishAsync(PublicationRequest request, CancellationToken ct = default) =>
         (await PublishGroupAsync([request], ct).ConfigureAwait(false))[0];
 
-    public async Task<IReadOnlyList<PublicationResult>> PublishGroupAsync(IReadOnlyList<PublicationRequest> requests, CancellationToken ct = default,
-        Func<DestinationCollision, CancellationToken, Task<bool>>? approveReplacement = null)
+    public Task<IReadOnlyList<PublicationResult>> PublishGroupAsync(IReadOnlyList<PublicationRequest> requests, CancellationToken ct = default,
+        Func<DestinationCollision, CancellationToken, Task<bool>>? approveReplacement = null) =>
+        PublishWithCollisionApprovalAsync(requests, ct, approveReplacement is null ? null : async (collision, token) =>
+            !collision.RequiresPermanentOverwrite && await approveReplacement(collision, token).ConfigureAwait(false) ? DestinationReplacement.Recycle : null);
+
+    internal async Task<IReadOnlyList<PublicationResult>> PublishWithCollisionApprovalAsync(IReadOnlyList<PublicationRequest> requests,
+        CancellationToken ct, Func<DestinationCollision, CancellationToken, Task<DestinationReplacement?>>? approveReplacement)
+    {
+        while (true)
+        {
+            try { return await PublishAttemptAsync(requests, approveReplacement is not null, ct).ConfigureAwait(false); }
+            catch (DestinationApprovalRequired pending)
+            {
+                // The attempt has unwound its staging and released the publication gate before asking.
+                var collision = pending.Collision;
+                var replacement = await approveReplacement!(collision, ct).ConfigureAwait(false);
+                if (!collision.CanOverwrite || replacement != collision.Replacement)
+                    return requests.Select(x => new PublicationResult(x.Item, PublicationStatus.Skipped, null, CollisionSkipped(collision))).ToArray();
+                requests = requests.Select(x => x.Item.FilePath == collision.SourcePath
+                    ? x with { ApprovedDestination = new(collision.Existing!, collision.Replacement) } : x).ToArray();
+            }
+        }
+    }
+
+    private async Task<IReadOnlyList<PublicationResult>> PublishAttemptAsync(IReadOnlyList<PublicationRequest> requests, bool canAsk,
+        CancellationToken ct)
     {
         if (requests.Count == 0) return [];
         await gate.WaitAsync(ct).ConfigureAwait(false);
@@ -72,12 +139,16 @@ public sealed class SafeFilePublisher : IAsyncDisposable
             }
 
             ConfirmCompanionsUnchanged(work);
+            foreach (var member in work)
+                if (member.Disposition == SourceDisposition.Recycle && member.Request.Mode is PublicationMode.MoveOriginal or PublicationMode.EncodedMove &&
+                    WindowsRecycle.UnavailableReason(member.SourcePath) is { } reason)
+                    throw new PublicationSkippedException(reason + " Move requires recycling or explicitly choosing Permanently delete.");
             await ApproveConflictsAsync().ConfigureAwait(false);
             journal ??= new FileJournal(journalPath);
             for (var index = 0; index < work.Count; index++)
             {
                 var member = work[index];
-                if (inventory.OutputRoot is null && member.Target is not null) RecordSourceFolder(member, folderTimes);
+                if (inventory.OutputRoot is null && member.Target is not null) RecordSourceFolder(member.SourcePath, folderTimes);
                 if (member.Target is not null)
                 {
                     var destinationParent = Path.GetDirectoryName(member.Target)!;
@@ -92,14 +163,22 @@ public sealed class SafeFilePublisher : IAsyncDisposable
             }
             Checkpoint(JournalPhase.Preparing);
 
-            foreach (var member in work)
+            for (var index = 0; index < work.Count; index++)
             {
                 ct.ThrowIfCancellationRequested();
+                var member = work[index];
                 if (member.Target is not null)
                 {
                     var destinationParent = Path.GetDirectoryName(member.Target)!;
                     lockedDirectories.Add(FilePaths.GuardDirectory(destinationParent, create: inventory.OutputRoot is not null));
                     RecordNewDestinationFolders(destinationParent, folderTimes);
+                    if (inventory.OutputRoot is not null && member.Recovery is not null && member.Source.Identity is { } sourceId &&
+                        FilePaths.ReadDirectory(destinationParent, "", false).Identity?.Volume == sourceId.Volume)
+                    {
+                        // A rollback rename or hard link must remain on the source volume.
+                        member.Recovery = FileJournal.NewOwnedPath(destinationParent, id, index, "original");
+                        Checkpoint(JournalPhase.Preparing);
+                    }
                     await StageAsync(member, () => Checkpoint(JournalPhase.Preparing), ct).ConfigureAwait(false);
                 }
             }
@@ -111,7 +190,7 @@ public sealed class SafeFilePublisher : IAsyncDisposable
                 ct.ThrowIfCancellationRequested();
                 if (member.Disposition == SourceDisposition.Recycle)
                 {
-                    if (RecordSourceFolder(member, folderTimes)) Checkpoint(JournalPhase.Preparing);
+                    if (RecordSourceFolder(member.SourcePath, folderTimes)) Checkpoint(JournalPhase.Preparing);
                     member.RecoveryReadGuard = await BackUpAsync(member.SourcePath, member.Source, member.OriginalTimes, member.Recovery!, snapshot =>
                     {
                         member.RecoverySnapshot = snapshot;
@@ -119,6 +198,12 @@ public sealed class SafeFilePublisher : IAsyncDisposable
                     }, member.Notes.Add, ct).ConfigureAwait(false);
                 }
                 if (member.ReplacedDestination is not { } previous) continue;
+                if (member.Request.ApprovedDestination!.Replacement == DestinationReplacement.PermanentlyDelete)
+                {
+                    // This exact file becomes the backup when its directory entry is detached by handle.
+                    member.ReplacedDestination = previous with { Backup = previous.Previous };
+                    continue;
+                }
                 member.DestinationReadGuard = await BackUpAsync(member.Target!, previous.Previous, previous.Previous.Times, previous.BackupPath, snapshot =>
                 {
                     member.ReplacedDestination = previous with { Backup = snapshot };
@@ -135,10 +220,25 @@ public sealed class SafeFilePublisher : IAsyncDisposable
             foreach (var member in work.Where(x => x.ReplacedDestination is not null))
             {
                 var previous = member.ReplacedDestination!;
-                var recycled = await destinationRecycler.SendAsync(member.Target!, previous.Previous).ConfigureAwait(false);
-                if (!recycled.Confirmed || FilePaths.Attributes(member.Target!) is not null)
-                    throw new IOException(recycled.Reason ?? "The Recycle Bin could not confirm removal of the existing destination.");
-                member.ReplacedDestination = previous with { Recycled = true };
+                if (member.Request.ApprovedDestination!.Replacement == DestinationReplacement.PermanentlyDelete)
+                {
+                    if (destinationRecycler.Availability(member.Target!) != RecycleAvailability.Disabled)
+                        throw new IOException("The destination's Recycle Bin setting changed before permanent overwrite.");
+                    using var target = FilePaths.OpenRead(member.Target!, allowDeleteByHandle: true);
+                    var current = await FileSnapshot.CaptureAsync(target, member.Target!, true, CancellationToken.None, streams: true)
+                        .ConfigureAwait(false);
+                    if (!previous.Previous.Matches(current) || !previous.Previous.StreamsMatch(current))
+                        throw new IOException("The existing destination changed after overwrite approval.");
+                    FilePaths.RenameHandle(target.SafeFileHandle, previous.BackupPath);
+                    member.ReplacedDestination = previous with { Detached = true };
+                }
+                else
+                {
+                    var recycled = await destinationRecycler.SendAsync(member.Target!, previous.Previous).ConfigureAwait(false);
+                    if (!recycled.Confirmed || FilePaths.Attributes(member.Target!) is not null)
+                        throw new IOException(recycled.Reason ?? "The Recycle Bin could not confirm removal of the existing destination.");
+                    member.ReplacedDestination = previous with { Recycled = true };
+                }
                 Checkpoint(JournalPhase.Verified);
             }
             foreach (var member in work.Where(x => x.Target is not null && !x.SamePath))
@@ -166,7 +266,7 @@ public sealed class SafeFilePublisher : IAsyncDisposable
                     {
                         // Detaching the verified original by handle avoids overwriting a third party that claims the final name.
                         // Journal recovery can restore this exact file after interruption between detach and no-overwrite install.
-                        if (RecordSourceFolder(member, folderTimes)) Checkpoint(JournalPhase.PendingDisposition);
+                        if (RecordSourceFolder(member.SourcePath, folderTimes)) Checkpoint(JournalPhase.PendingDisposition);
                         using var source = FilePaths.OpenRead(member.SourcePath, allowDeleteByHandle: true);
                         var current = await FileSnapshot.CaptureAsync(source, member.SourcePath, true, CancellationToken.None, streams: true)
                             .ConfigureAwait(false);
@@ -189,6 +289,7 @@ public sealed class SafeFilePublisher : IAsyncDisposable
                     await FileJournal.CleanupOwnedAsync(id, member.Recovery, member.RecoverySnapshot, "original").ConfigureAwait(false);
                     await FileJournal.CleanupOwnedAsync(id, member.Stage, member.StageSnapshot, "stage").ConfigureAwait(false);
                     await FileJournal.CleanupDestinationAsync(id, member.Record()).ConfigureAwait(false);
+                    member.DestinationBackupRemoved = member.ReplacedDestination is { Detached: true };
                 }
                 catch (Exception ex) when (FilePaths.Recoverable(ex))
                 {
@@ -242,12 +343,17 @@ public sealed class SafeFilePublisher : IAsyncDisposable
                 catch (Exception checkpointError) when (FilePaths.Recoverable(checkpointError))
                 {
                     hasPendingRecovery = true;
-                    foreach (var member in work) member.Notes.Add($"Could not finalize the recovery record: {checkpointError.Message}");
+                    foreach (var member in work)
+                    {
+                        member.Notes.Add($"Could not finalize the recovery record: {checkpointError.Message}");
+                        member.NeedsRecovery = true;
+                    }
                 }
             }
             else if (checkpointed) hasPendingRecovery = true;
             if (cancellation) throw;
-            return requests.Select(x => work.FirstOrDefault(member => member.Request == x)?.Result(ex.Message, ex is DestinationSkippedException)
+            if (ex is DestinationApprovalRequired && work.All(x => !x.NeedsRecovery)) throw;
+            return requests.Select(x => work.FirstOrDefault(member => member.Request == x)?.Result(ex.Message, ex is PublicationSkippedException)
                 ?? new PublicationResult(x.Item, PublicationStatus.Failed, null, ex.Message)).ToArray();
         }
         finally
@@ -267,15 +373,19 @@ public sealed class SafeFilePublisher : IAsyncDisposable
             {
                 var member = work[index];
                 if (member.SamePath || member.ReplacedDestination is not null || member.Target is not { } target || FilePaths.Attributes(target) is null) continue;
-                var prior = member.Request.ApprovedExistingDestination;
-                if (prior is null && approveReplacement is null) throw DestinationConflict();
+                var prior = member.Request.ApprovedDestination;
+                if (prior is null && !canAsk) throw DestinationConflict();
                 ct.ThrowIfCancellationRequested();
                 var collision = await InspectCollisionAsync(member.SourcePath, member.Source, target, member.InputMatches.Bytes, ct).ConfigureAwait(false);
-                if (prior is not null && (collision.Existing is not { } current || !prior.Matches(current) || !prior.StreamsMatch(current)))
+                if (prior is not null && (collision.Existing is not { } current || !prior.Existing.Matches(current) || !prior.Existing.StreamsMatch(current)))
                     throw new IOException("The existing destination changed after overwrite approval.");
-                if ((prior is null && !await approveReplacement!(collision, ct).ConfigureAwait(false)) || !collision.CanOverwrite)
-                    throw new DestinationSkippedException(collision.OverwriteUnavailable is { } reason
-                        ? $"Destination conflict skipped. {reason}" : "Destination conflict skipped. Existing file and source retained.");
+                if (prior is null) throw new DestinationApprovalRequired(collision);
+                if (!collision.CanOverwrite) throw new PublicationSkippedException(CollisionSkipped(collision));
+                if (prior.Replacement != collision.Replacement)
+                {
+                    if (canAsk) throw new DestinationApprovalRequired(collision);
+                    throw new PublicationSkippedException("The destination's Recycle Bin setting changed after overwrite approval.");
+                }
                 member.ReplacedDestination = new(collision.Existing!, FileJournal.NewOwnedPath(Path.GetDirectoryName(target)!, id, index, "destination"));
             }
         }
@@ -402,18 +512,25 @@ public sealed class SafeFilePublisher : IAsyncDisposable
     {
         FileSnapshot? existing = null;
         string? reason = null;
+        DestinationReplacement replacement = DestinationReplacement.Recycle;
         try
         {
             existing = await FileSnapshot.CaptureAsync(target, ct, streams: true).ConfigureAwait(false);
             if (existing.Identity is { } identity && sourceIdentities.Contains(identity))
                 reason = "The destination shares a file identity with an approved source.";
-            else reason = destinationRecycler.UnavailableReason(target);
+            else
+            {
+                var availability = destinationRecycler.Availability(target);
+                if (availability == RecycleAvailability.Disabled && OperatingSystem.IsWindows()) replacement = DestinationReplacement.PermanentlyDelete;
+                else reason = WindowsRecycle.UnavailableReason(availability);
+            }
         }
         catch (Exception error) when (FilePaths.Recoverable(error))
         {
             reason = "The existing destination could not be safely verified. " + error.Message;
         }
-        return new(sourcePath, source, target, existing, outputBytes.GetValueOrDefault(), reason) { OutputSizePending = outputBytes is null };
+        return new(sourcePath, source, target, existing, outputBytes.GetValueOrDefault(), reason)
+            { OutputSizePending = outputBytes is null, Replacement = replacement };
     }
 
     private void ValidateGroup(IReadOnlyList<PublicationRequest> requests)
@@ -528,9 +645,9 @@ public sealed class SafeFilePublisher : IAsyncDisposable
         }
     }
 
-    private bool RecordSourceFolder(Member member, Dictionary<string, DirectorySnapshot> folderTimes)
+    private bool RecordSourceFolder(string sourcePath, Dictionary<string, DirectorySnapshot> folderTimes)
     {
-        var path = Path.GetDirectoryName(member.SourcePath)!;
+        var path = Path.GetDirectoryName(sourcePath)!;
         if (folderTimes.ContainsKey(path) || !sourceFolders.TryGetValue(path, out var snapshot)) return false;
         AddTouched(FilePaths.ReadDirectory(path, snapshot.RelativePath, snapshot.IsSelectedRoot), folderTimes);
         return true;
@@ -595,7 +712,14 @@ public sealed class SafeFilePublisher : IAsyncDisposable
 
     private static IOException ChangedSource() => new("The source changed after review and was retained.");
     private static IOException DestinationConflict() => new("The destination exists or was claimed after review.");
-    private sealed class DestinationSkippedException(string message) : IOException(message);
+    private sealed class PublicationSkippedException(string message) : IOException(message);
+    private sealed class DestinationApprovalRequired(DestinationCollision collision) : IOException("Destination overwrite approval is required.")
+    {
+        internal DestinationCollision Collision { get; } = collision;
+    }
+
+    private static string CollisionSkipped(DestinationCollision collision) => collision.OverwriteUnavailable is { } reason
+        ? $"Destination conflict skipped. {reason}" : "Destination conflict skipped. Existing file and source retained.";
 
     private sealed class Member(PublicationRequest request, FileSnapshot source, string inputPath, FileSnapshot inputMatches,
         string? target, bool samePath, bool preserveStreams)
@@ -621,6 +745,7 @@ public sealed class SafeFilePublisher : IAsyncDisposable
         internal bool Published { get; set; }
         internal bool NeedsRecovery { get; set; }
         internal long RecycledBytes { get; set; }
+        internal bool DestinationBackupRemoved { get; set; }
         internal List<string> Notes { get; } = [];
 
         internal JournalMember Record() => new(SourcePath, Source, Target, Stage, StageSnapshot, Recovery, RecoverySnapshot,
@@ -635,11 +760,20 @@ public sealed class SafeFilePublisher : IAsyncDisposable
                 : DispositionConfirmed ? PublicationStatus.Recycled : PublicationStatus.Failed;
             var result = failure ?? (status == PublicationStatus.PublishedSourceRetained ? "Output published and source retained."
                 : status == PublicationStatus.Recycled ? "Source moved to the Recycle Bin." : "Output published and verified.");
+            if (Published && DispositionConfirmed && failure is null)
+                result += Disposition == SourceDisposition.Recycle ? " The original was sent to the Recycle Bin."
+                    : " The original was permanently removed from its source path.";
             var recycledDestination = Published && ReplacedDestination is { Recycled: true } previous ? previous.Previous.Bytes : 0;
             if (Published && ReplacedDestination is { Recycled: true }) result += " The previous destination was sent to the Recycle Bin.";
+            var deletedDestination = Published && DestinationBackupRemoved ? ReplacedDestination!.Previous.Bytes : 0;
+            if (Published && ReplacedDestination is { Detached: true })
+                result += DestinationBackupRemoved
+                    ? " The previous destination was permanently deleted."
+                    : " The previous destination was set aside for recovery.";
             if (Notes.Count > 0) result += " " + string.Join(" ", Notes);
             return new PublicationResult(Request.Item, status, Published ? Target : null, result, Published ? StageSnapshot!.Bytes : 0,
-                RecycledBytes, NeedsRecovery ? Recovery : null) { DestinationRecycledBytes = recycledDestination };
+                RecycledBytes, NeedsRecovery ? Recovery : null)
+                { DestinationRecycledBytes = recycledDestination, DestinationDeletedBytes = deletedDestination };
         }
     }
 }

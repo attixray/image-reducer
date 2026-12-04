@@ -88,6 +88,8 @@ internal sealed partial class MainWindow
         if (_mode == "copy") content.Children.Add(Field(T("Original files"), Text(T("Keep in source"), 12, muted: true)));
         else
         {
+            if (_mode == "move")
+                content.Children.Add(Hint(T("Move removes each original after its output is verified. Recycled originals occupy space until you empty the Recycle Bin. You can empty it during conversion.")));
             var warning = Hint(T("Eligible originals can be permanently deleted after verified publication."));
             warning.Foreground = _colors.Warning;
             var warningRow = Across(LineIcon("shield", _colors.Warning, 15), warning, "23,*");

@@ -6,6 +6,7 @@ public enum PublicationMode { CopyOriginal, MoveOriginal, EncodedCopy, EncodedMo
 public enum SourceDisposition { Keep, Recycle, DeletePermanently }
 public enum PublicationStatus { Published, PublishedSourceRetained, Recycled, Skipped, Failed, RecoveryRequired }
 public enum DestinationCollisionChoice { SkipThis, SkipAll, OverwriteThis, OverwriteAll, AbortConversion }
+internal enum DestinationReplacement { Recycle, PermanentlyDelete }
 
 public sealed record FileTimes(DateTime CreationUtc, DateTime ModifiedUtc, DateTime AccessUtc);
 public sealed record FileIdentity(ulong Volume, ulong High, ulong Low);
@@ -32,14 +33,18 @@ public sealed record DestinationCollision(string SourcePath, FileSnapshot Source
 {
     public bool CanOverwrite => Existing is not null && OverwriteUnavailable is null;
     public bool OutputSizePending { get; internal init; }
+    public bool RequiresPermanentOverwrite => Replacement == DestinationReplacement.PermanentlyDelete;
+    internal DestinationReplacement Replacement { get; init; }
 }
+
+internal sealed record DestinationApproval(FileSnapshot Existing, DestinationReplacement Replacement);
 
 public sealed record PublicationRequest(
     InventoryItem Item, string? CandidatePath, PublicationMode Mode, string DestinationRelativePath,
     SourceDisposition Disposition = SourceDisposition.Keep, FileSnapshot? CandidateSnapshot = null,
     bool AllowExplicitCompanionOmission = false, FileSnapshot? VerifiedSource = null)
 {
-    internal FileSnapshot? ApprovedExistingDestination { get; init; }
+    internal DestinationApproval? ApprovedDestination { get; init; }
 }
 
 public sealed record PublicationResult(
@@ -47,6 +52,7 @@ public sealed record PublicationResult(
     long OutputBytes = 0, long RecycledBytes = 0, string? RecoveryPath = null)
 {
     public long DestinationRecycledBytes { get; init; }
+    public long DestinationDeletedBytes { get; init; }
 }
 
 public sealed record FinalizeResult(int RemovedDirectories, IReadOnlyList<InventoryIssue> Issues);

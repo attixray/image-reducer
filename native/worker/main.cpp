@@ -490,10 +490,13 @@ Json dispatch(const Json& request,const Stop& stop,const ReportProgress& reportP
 }
 }
 
-int main() {
 #ifdef _WIN32
+// The GUI subsystem avoids allocating a console. The parent provides the protocol pipes.
+int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     _setmode(_fileno(stdin),_O_BINARY);
     _setmode(_fileno(stdout),_O_BINARY);
+#else
+int main() {
 #endif
     using ir::Json;
     std::atomic_bool busy{false}, canceled{false};
@@ -540,4 +543,5 @@ int main() {
         } catch (const std::exception& e) { send(Json{{"ok",false},{"error",e.what()}},id); }
     }
     if (operation.joinable()) operation.join();
+    return 0;
 }

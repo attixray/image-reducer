@@ -10,7 +10,8 @@ internal sealed record JournalMember(string SourcePath, FileSnapshot Source, str
     public JournalDestination? ReplacedDestination { get; init; }
 }
 
-internal sealed record JournalDestination(FileSnapshot Previous, string BackupPath, FileSnapshot? Backup = null, bool Recycled = false);
+internal sealed record JournalDestination(FileSnapshot Previous, string BackupPath, FileSnapshot? Backup = null, bool Recycled = false,
+    bool Detached = false);
 
 internal sealed record JournalRecord(Guid Id, JournalPhase Phase, JournalMember[] Members, DirectorySnapshot[] FolderTimes);
 
@@ -159,9 +160,15 @@ internal sealed class FileJournal : IDisposable
     internal static async Task<string?> RestoreOriginalAsync(Guid id, JournalMember member)
     {
         using var guard = FilePaths.GuardParent(member.SourcePath);
-        if (member.RecoveryPath is null || member.Recovery is null || !IsOwned(id, member.RecoveryPath, "original")
-            || !FilePaths.SamePath(Path.GetDirectoryName(member.SourcePath)!, Path.GetDirectoryName(member.RecoveryPath)!))
+        if (member.RecoveryPath is null || member.Recovery is null || !IsOwned(id, member.RecoveryPath, "original"))
             return "The recovery journal has no verified original for this source.";
+        var recoveryParent = Path.GetDirectoryName(member.RecoveryPath)!;
+        using var recoveryGuard = FilePaths.GuardDirectory(recoveryParent);
+        if (!FilePaths.SamePath(Path.GetDirectoryName(member.SourcePath)!, recoveryParent) &&
+            (member.SamePath || member.DestinationPath is null || member.Source.Identity is not { } sourceId ||
+             !FilePaths.SamePath(Path.GetDirectoryName(member.DestinationPath)!, recoveryParent) ||
+             FilePaths.ReadDirectory(recoveryParent, "", false).Identity?.Volume != sourceId.Volume))
+            return "The recovery path is not beside the original or its same-volume destination.";
         var sourceExists = FilePaths.Attributes(member.SourcePath) is not null;
         if (sourceExists)
         {
@@ -215,7 +222,7 @@ internal sealed class FileJournal : IDisposable
             var current = await FileSnapshot.CaptureAsync(target, CancellationToken.None,
                 previous.Previous.NamedStreams is not null || member.Staged?.NamedStreams is not null).ConfigureAwait(false);
             if (ProvenFile(previous.Previous, current) || ProvenFile(previous.Backup, current) ||
-                previous.Recycled && member.Staged is { } staged && ProvenFile(staged, current)) return null;
+                (previous.Recycled || previous.Detached) && member.Staged is { } staged && ProvenFile(staged, current)) return null;
             return $"A different file occupies the destination. The old destination remains at {previous.BackupPath}.";
         }
         if (FilePaths.Attributes(previous.BackupPath) is null) return "The old destination and its recovery backup are missing.";

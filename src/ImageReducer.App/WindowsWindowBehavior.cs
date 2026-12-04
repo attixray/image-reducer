@@ -37,9 +37,26 @@ internal static class WindowsWindowBehavior
     public static void KeepModalOwnerDisabled(Window owner)
     {
         // Avalonia's Win32 style update can re-enable the modal owner during minimize/restore.
-        if (OperatingSystem.IsWindows() && owner.TryGetPlatformHandle() is { HandleDescriptor: "HWND" } handle)
-            EnableWindow(handle.Handle, false);
+        if (OperatingSystem.IsWindows() && owner.TryGetPlatformHandle() is { HandleDescriptor: "HWND" } parent)
+            EnableWindow(parent.Handle, false);
     }
+
+    public static void SetModalVisibility(Window dialog, bool visible)
+    {
+        // Win32 ownership changes can hide the direct child and leave a nested window visible.
+        if (OperatingSystem.IsWindows() && dialog.TryGetPlatformHandle() is { HandleDescriptor: "HWND" } modal &&
+            IsWindowVisible(modal.Handle) != visible)
+        {
+            const int hide = 0, showNoActivate = 8;
+            ShowWindow(modal.Handle, visible ? showNoActivate : hide);
+        }
+    }
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern bool IsWindowVisible(nint window);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern bool ShowWindow(nint window, int command);
 
     [DllImport("user32.dll", ExactSpelling = true)]
     private static extern bool EnableWindow(nint window, bool enable);

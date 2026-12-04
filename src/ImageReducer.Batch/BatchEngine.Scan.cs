@@ -193,7 +193,10 @@ public sealed partial class BatchEngine
             risks.Add($"{removals:N0} originals may be {(s.PermanentDelete ? "permanently deleted" : "sent to the Recycle Bin")} after verified publication.");
         int misc = rows.Count(r => r.Action == "Recycle");
         if (misc > 0) risks.Add($"{misc:N0} unrelated files will be sent to the Recycle Bin.");
-        if ((s.Mode != "copy" && !s.PermanentDelete) || misc > 0) risks.Add("Recycled files occupy space until the Recycle Bin is emptied.");
+        if ((s.Mode != "copy" && !s.PermanentDelete) || misc > 0)
+            risks.Add("Recycled files occupy space until you empty the Recycle Bin. You can empty it during conversion.");
+        if (s.Mode == "move" && !s.PermanentDelete)
+            risks.Add("Move skips files it already knows it cannot recycle and never permanently deletes an original without that setting.");
         if (s.RemoveEmptyFolders && s.Mode != "copy") risks.Add("Source subfolders left empty by this run may be removed.");
         int skip = rows.Count(r => r.Action == "Skip");
         if (skip > 0) risks.Add($"{skip:N0} items will be skipped. See the file list for reasons.");
