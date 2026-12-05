@@ -164,7 +164,25 @@ def check_png(worker, root):
     assert tagged_output and not tagged_output["metadataLoss"], encoded
 
 
-def run(binary, root, ffmpeg=None, cmyk_icc=None):
+def check_legacy_grayscale(worker, legacy_binary, root):
+    legacy_root = root / "legacy"
+    legacy_root.mkdir()
+    pixels = random.Random(463183).randbytes(192 * 128 * 3)
+    image = Image.frombytes("RGB", (192, 128), pixels).convert("L")
+    with Worker(legacy_binary, legacy_root) as legacy:
+        for progressive in (False, True):
+            jpeg = root / f"legacy-gray-{progressive}.jpg"
+            image.save(jpeg, quality=91, progressive=progressive)
+            for encoder, decoder in ((legacy, worker), (worker, legacy)):
+                archive, _ = encoder.encode(jpeg, outputFormat="jxl", resolution="keep", jxlEffort=7)
+                reversible = candidate(archive, "reversible")
+                assert reversible, archive
+                restore, _ = decoder.encode(reversible["file"], outputFormat="jpeg", forceFormat=True, resolution="keep")
+                restored = candidate(restore, "restored")
+                assert restored and restored["file"].read_bytes() == jpeg.read_bytes(), restore
+
+
+def run(binary, root, ffmpeg=None, cmyk_icc=None, legacy_worker=None):
     image = Image.new("RGB", (640, 360))
     draw = ImageDraw.Draw(image)
     for i in range(640):
@@ -222,6 +240,8 @@ def run(binary, root, ffmpeg=None, cmyk_icc=None):
         restored = candidate(restore, "restored")
         assert restored and restored["file"].read_bytes() == first, restore
         check_fast_savings(worker, jpeg, reversible["file"])
+        if legacy_worker is not None:
+            check_legacy_grayscale(worker, legacy_worker, root)
 
         unprofiled = root / "mandatory-unprofiled.jpg"
         image.save(unprofiled, quality=96)
@@ -577,7 +597,9 @@ if __name__ == "__main__":
     parser.add_argument("scratch", type=Path, nargs="?")
     parser.add_argument("--ffmpeg", help="Run the independent 16-bit SDR and HDR JXL cases with this FFmpeg executable")
     parser.add_argument("--cmyk-icc", type=Path, help="Also test the tagged CMYK route with this optional ICC profile")
+    parser.add_argument("--legacy-worker", type=Path, help="Check reversible grayscale JPEGs against the 1.0.22 worker")
     args = parser.parse_args()
     parent = args.scratch.resolve() if args.scratch else None
     with tempfile.TemporaryDirectory(prefix="imagereducer-codecs-", dir=parent) as directory:
-        run(args.worker.resolve(),Path(directory),args.ffmpeg,args.cmyk_icc)
+        run(args.worker.resolve(), Path(directory), args.ffmpeg, args.cmyk_icc,
+            args.legacy_worker.resolve() if args.legacy_worker else None)

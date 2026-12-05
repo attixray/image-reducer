@@ -83,7 +83,7 @@ Image decode(ByteView data, const Info& info, const Stop& stop);
 Image decodePng(ByteView data, const Info& info, const Stop& stop);
 Bytes encode(const Image& image, const std::string& format, const Encoding& settings,
              bool pixelLossless, const Metadata& metadata, const Stop& stop);
-Bytes reversibleJxl(ByteView source, int effort, const Stop& stop);
+Bytes reversibleJxl(ByteView source, int effort, bool grayscale, const Stop& stop);
 Bytes stripJpegMarkers(ByteView source, const Stop& stop);
 Bytes reconstructJpeg(ByteView source, const Stop& stop, std::size_t expectedBytes = 0);
 Bytes previewPng(const Image& image, const Stop& stop);

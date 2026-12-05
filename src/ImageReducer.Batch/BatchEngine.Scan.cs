@@ -294,7 +294,7 @@ public sealed partial class BatchEngine
         var risks = new List<string>();
         if (moveBlocked > 0)
             risks.Add($"Move will skip {moveBlocked:N0} of the reviewed files because the Recycle Bin is unavailable at their source. " +
-                "Under Destination, choose Copy to convert and keep the originals.");
+                "Under Destination, choose Copy to convert and keep the originals, or choose Permanently delete in Move mode to remove them after verification.");
         var process = rows.Where(r => r.Action == "Process").ToList();
         int lossyPng = process.Count(r => r.ConvertedName is not null && images.TryGetValue(r.Path, out var png) && p.CanCompareLossyPng(png));
         if (lossyPng > 0) risks.Add($"{lossyPng:N0} PNG images may use full-resolution lossy JPEG XL below {p.PngLossyJxlPercent}% of the lossless JPEG XL size.");

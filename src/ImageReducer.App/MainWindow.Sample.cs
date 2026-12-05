@@ -14,7 +14,8 @@ internal sealed partial class MainWindow
 {
     private bool _previewOpen;
 
-    private string? PreviewSource => !_inventoryLoading && !_recovering && _focusedSourceFile is { } file && IsConvertible(file) ? file.Path : null;
+    private string? PreviewSource => !_inventoryLoading && !_recovering && !_deletingSource &&
+        _focusedSourceFile is { } file && IsConvertible(file) ? file.Path : null;
 
     private async Task PreviewSelectedOutputAsync()
     {
@@ -126,12 +127,18 @@ internal sealed partial class MainWindow
         var outputActualSize = false;
         var panPosition = new Point(0.5, 0.5);
         var fileName = DisplayName(path);
+        var folder = Path.GetFileName(Path.GetDirectoryName(path));
         var sourceTitle = PreviewText(T("Original"), 14, FontWeight.SemiBold);
         var resultTitle = PreviewText(T("Selected output"), 14, FontWeight.SemiBold);
-        var sourceName = PreviewText(fileName, 12, FontWeight.SemiBold, muted: true);
+        var sourceName = PreviewText(string.IsNullOrEmpty(folder) ? fileName : F("{0} / {1}", folder, fileName),
+            12, FontWeight.SemiBold, muted: true);
         sourceName.TextTrimming = TextTrimming.CharacterEllipsis;
-        sourceName.MaxWidth = 210;
-        ToolTip.SetTip(sourceName, fileName);
+        sourceName.HorizontalAlignment = HorizontalAlignment.Right;
+        ToolTip.SetTip(sourceName, path);
+        var (openSource, openCaption) = SourceAction(T("Open"), T("Open source file"), "image", reveal: false);
+        var revealLabel = T(OperatingSystem.IsWindows() ? "Reveal in File Explorer" : "Open containing folder");
+        var (revealSource, revealCaption) = SourceAction(revealLabel, revealLabel, "openFolder", reveal: true);
+        var sourceActions = Row(4, openSource, revealSource);
         var badgeLabel = Text("", 10, FontWeight.Bold);
         badgeLabel.Foreground = _colors.OnLime;
         badgeLabel.TextTrimming = TextTrimming.CharacterEllipsis;
@@ -140,6 +147,7 @@ internal sealed partial class MainWindow
             Background = _colors.Lime, Padding = new Thickness(7, 3), CornerRadius = new CornerRadius(4),
             Child = badgeLabel, MaxWidth = 142, VerticalAlignment = VerticalAlignment.Center, IsVisible = false
         };
+        var outputBadgeSlot = new Panel { Children = { outputBadge } };
         var sourceZoom = PreviewText("", 12);
         var resultZoom = PreviewText("", 12);
         foreach (var label in new[] { sourceZoom, resultZoom })
@@ -166,12 +174,11 @@ internal sealed partial class MainWindow
         StyleActionButton(inspect);
         AutomationProperties.SetName(inspect, inspectLabel);
         ToolTip.SetShowOnDisabled(inspect, true);
-        var alternativeUnavailable = Hint("");
-        alternativeUnavailable.IsVisible = false;
-        alternativeUnavailable.TextAlignment = TextAlignment.Left;
         var zoom = SliderControl(T("Zoom"), 1, 20, 1);
         zoom.IsEnabled = false;
         zoom.MinWidth = 58;
+        zoom.MinHeight = 0;
+        zoom.Height = 26;
         zoom.Width = 108;
         zoom.Foreground = _colors.Lime;
         zoom.Resources["SliderTrackFill"] = _colors.BandMuted;
@@ -198,6 +205,19 @@ internal sealed partial class MainWindow
             UpdateZoom();
         }, T("Show the output at 100%"));
         sourceActual.IsEnabled = resultActual.IsEnabled = false;
+
+        (Button Button, TextBlock Caption) SourceAction(string label, string description, string icon, bool reveal)
+        {
+            var button = ActionButton(description, () => OpenSourceFileAsync(window, path, reveal));
+            var caption = Text(label, 12, FontWeight.SemiBold);
+            caption.ClearValue(TextBlock.ForegroundProperty);
+            button.Content = Row(4, LineIcon(icon, size: 14, inheritForeground: true), caption);
+            StylePreviewButton(button);
+            button.MinHeight = 24;
+            button.Padding = new Thickness(5, 1);
+            SetHelp(button, description);
+            return (button, caption);
+        }
 
         Button ActualSizeButton(Action showActualSize, string description)
         {
@@ -351,72 +371,86 @@ internal sealed partial class MainWindow
         var compareHints = Row(14,
             Row(6, LineIcon("link", _colors.BandMuted, 15), PreviewText(T("Linked framing"), 12, muted: true)),
             Row(6, LineIcon("hand", _colors.BandMuted, 15), PreviewText(T("Drag to pan"), 12, muted: true)));
-        var toolbar = Across(zoomRow, compareHints);
-        toolbar.ColumnSpacing = 10;
-        var toolbarViewport = new ScrollViewer
-        {
-            Content = toolbar, HorizontalContentAlignment = HorizontalAlignment.Stretch,
-            HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, VerticalScrollBarVisibility = ScrollBarVisibility.Disabled
-        };
+        var profile = PreviewText(profileName, 12, muted: true);
+        profile.TextTrimming = TextTrimming.CharacterEllipsis;
+        profile.HorizontalAlignment = HorizontalAlignment.Center;
+        ToolTip.SetTip(profile, profileName);
+        var toolbar = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto"), ColumnSpacing = 12 };
+        Put(toolbar, zoomRow);
+        Put(toolbar, profile, 1);
+        Put(toolbar, compareHints, 2);
 
         var compare = Across(
-            PreviewCard(sourceTitle, sourceName, Row(7, sourceZoom, sourceActual), sourceFacts, source, sourceStatus, sourceBusy),
-            PreviewCard(resultTitle, outputBadge, Row(7, resultZoom, resultActual), resultFacts, result, resultStatus, resultBusy), "*,*");
-        compare.ColumnSpacing = 14;
-        var frame = new Grid { RowDefinitions = new RowDefinitions("Auto,*"), RowSpacing = 13 };
-        Put(frame, toolbarViewport);
+            PreviewCard(sourceTitle, sourceName, Row(7, sourceZoom, sourceActual), sourceFacts, source, sourceStatus, sourceBusy, sourceActions),
+            PreviewCard(resultTitle, outputBadgeSlot, Row(7, resultZoom, resultActual), resultFacts, result, resultStatus, resultBusy), "*,*");
+        var frame = new Grid { RowDefinitions = new RowDefinitions("Auto,*") };
+        Put(frame, toolbar);
         Put(frame, compare, 0, 1);
-        var frameBand = new Border { Background = _colors.Band, Padding = new Thickness(22, 14, 22, 18), Child = frame };
+        var frameBand = new Border { Background = _colors.Band, Child = frame };
 
-        var decisionTitle = Text(T("Why this result?"), 15, FontWeight.Bold, wrap: true);
+        var decisionTitle = Text("", 13, FontWeight.Bold);
+        decisionTitle.TextTrimming = TextTrimming.CharacterEllipsis;
+        decisionTitle.IsVisible = false;
         AutomationProperties.SetHeadingLevel(decisionTitle, 2);
         var note = Hint("");
         var notes = Scroll(note);
-        notes.MaxHeight = 61;
-        var metricValue = Text("", 27, FontWeight.SemiBold);
+        var decision = Stack(1, decisionTitle, notes);
+        decision.VerticalAlignment = VerticalAlignment.Center;
+        decision.IsVisible = false;
+
+        var metricValue = Text("", 20, FontWeight.SemiBold);
         metricValue.Foreground = _colors.Success;
         var metricCaption = Text(T("saved"), 12, muted: true);
-        metricCaption.Margin = new Thickness(0, 7, 0, 0);
-        var metric = Row(5, metricValue, metricCaption);
+        var metric = Row(4, metricValue, metricCaption);
+        metric.HorizontalAlignment = HorizontalAlignment.Right;
         metric.IsVisible = false;
-        var decision = Across(Stack(4, decisionTitle, notes), metric);
-        decision.ColumnSpacing = 14;
-        var decisionBand = new Border { Background = _colors.Canvas, Padding = new Thickness(22, 13), Child = decision };
 
         var close = ActionButton(T("Done"), () => CloseAsync(window), primary: true);
         StyleDialogDone(close);
         close.IsVisible = false;
-        var footerAction = new Grid { HorizontalAlignment = HorizontalAlignment.Right, Children = { cancel, close } };
-        var profile = Text(profileName, 12, muted: true);
-        profile.TextTrimming = TextTrimming.CharacterEllipsis;
-        profile.MaxWidth = 220;
-        ToolTip.SetTip(profile, profileName);
-        var inspectArea = Stack(3, inspect, alternativeUnavailable);
-        var footer = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto,Auto"), ColumnSpacing = 12 };
-        Put(footer, inspectArea);
-        Put(footer, profile, 1);
-        Put(footer, footerAction, 2);
+        var footerAction = new Grid
+        {
+            HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center,
+            Children = { cancel, close }
+        };
+        var footer = new Grid
+        {
+            RowDefinitions = new RowDefinitions("Auto,Auto"), ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto,Auto"),
+            ColumnSpacing = 8
+        };
+        Put(footer, inspect);
+        Put(footer, decision, 1);
+        Put(footer, metric, 2);
+        Put(footer, footerAction, 3);
+        var footerBand = WorkspaceDialogFooter(footer);
 
-        var root = new Grid { RowDefinitions = new RowDefinitions("Auto,*,Auto,Auto") };
-        var folder = Path.GetFileName(Path.GetDirectoryName(path));
-        var crumb = string.IsNullOrEmpty(folder) ? fileName : F("{0} / {1}", folder, fileName);
-        Put(root, WorkspaceDialogHeading(window, T("Compare output quality"), crumb));
-        Put(root, frameBand, 0, 1);
-        Put(root, decisionBand, 0, 2);
-        Put(root, WorkspaceDialogFooter(footer), 0, 3);
+        var root = new Grid { RowDefinitions = new RowDefinitions("*,Auto") };
+        Put(root, frameBand);
+        Put(root, footerBand, 0, 1);
 
         void UpdateDensity(double width, double height)
         {
             bool narrow = width < 670;
             compareHints.IsVisible = !narrow;
-            profile.IsVisible = !narrow;
-            sourceName.MaxWidth = Math.Clamp((width - 100) / 3, 60, 210);
+            openCaption.IsVisible = revealCaption.IsVisible = width >= 900;
+            outputBadgeSlot.IsVisible = width >= 480;
             outputBadge.MaxWidth = narrow ? 92 : 142;
-            frameBand.Padding = narrow ? new Thickness(12, 9, 12, 11) : new Thickness(22, 14, 22, 18);
-            frame.RowSpacing = narrow ? 7 : 13;
-            compare.ColumnSpacing = narrow ? 8 : 14;
-            decisionBand.Padding = narrow ? new Thickness(12, 8) : new Thickness(22, 13);
-            notes.MaxHeight = height < 540 ? 34 : 61;
+            frameBand.Padding = narrow ? new Thickness(12, 3.5, 12, 9) : new Thickness(18, 4, 18, 10);
+            frame.RowSpacing = narrow ? 3 : 4.5;
+            compare.ColumnSpacing = narrow ? 8 : 12;
+            footerBand.Padding = narrow ? new Thickness(12, 4) : new Thickness(18, 7);
+            inspect.MaxWidth = narrow ? Math.Clamp(width - 194, 160, 320) : 320;
+
+            Grid.SetRow(decision, narrow ? 1 : 0);
+            Grid.SetColumn(decision, narrow ? 0 : 1);
+            Grid.SetColumnSpan(decision, narrow ? 2 : 1);
+            Grid.SetRow(metric, narrow ? 1 : 0);
+            Grid.SetColumnSpan(metric, narrow ? 2 : 1);
+            Grid.SetColumn(footerAction, narrow ? 2 : 3);
+            Grid.SetColumnSpan(footerAction, narrow ? 2 : 1);
+            decision.Margin = narrow ? new Thickness(0, 4, 0, 0) : default;
+            metric.Margin = narrow ? new Thickness(0, 4, 0, 0) : default;
+            notes.MaxHeight = height < 540 ? 29 : 43;
         }
 
         window.SizeChanged += (_, args) => UpdateDensity(args.NewSize.Width, args.NewSize.Height);
@@ -427,7 +461,14 @@ internal sealed partial class MainWindow
         window.Closing += CloseInspection;
         window.Content = root;
         UpdateZoom();
-        return (Report, () => note.Text = T("Canceling…"), Complete, Finish, ReleasePreviews);
+        return (Report, () => SetDecisionNote(T("Canceling…")), Complete, Finish, ReleasePreviews);
+
+        void SetDecisionNote(string message)
+        {
+            note.Text = message;
+            ToolTip.SetTip(decision, message);
+            decision.IsVisible = true;
+        }
 
         void SetOriginal(string? path)
         {
@@ -485,7 +526,7 @@ internal sealed partial class MainWindow
             sourceStatus.Text = resultStatus.Text = T("Preview unavailable");
             sourceStatus.IsVisible = sourceBitmap is null;
             resultStatus.IsVisible = outputBitmap is null;
-            note.Text = message;
+            SetDecisionNote(message);
             cancel.IsVisible = false;
             close.IsVisible = true;
         }
@@ -499,6 +540,7 @@ internal sealed partial class MainWindow
                 IsResizedPreview(item.SourceImage, item.OutputImage) ? "Resized output selected" :
                 PathComparer.Equals(item.SourcePreview, item.OutputPreview) && item.SourcePreview is not null
                     ? "Original selected" : "Full-resolution output selected");
+            decisionTitle.IsVisible = true;
             var savings = item.SourceBytes - item.OutputBytes;
             metric.IsVisible = item.OutputBytes > 0 && savings > 0;
             if (metric.IsVisible) metricValue.Text = FormatBytes(savings);
@@ -507,14 +549,10 @@ internal sealed partial class MainWindow
             var hasAlternative = item.AlternativeBytes is > 0 && item.AlternativePreview is not null;
             if (hasAlternative) alternativeBitmap = LoadPreview(item.AlternativePreview);
             inspect.IsEnabled = alternativeBitmap is not null;
-            alternativeUnavailable.IsVisible = !inspect.IsEnabled;
-            if (!inspect.IsEnabled)
-                alternativeUnavailable.Text = T(hasAlternative
-                    ? "The unresized encoded alternative could not be displayed."
-                    : "No unresized encoded alternative is available for this image and profile.");
-            var help = inspect.IsEnabled
-                ? T("Hold the mouse button, Space, or Enter to inspect. Release to return to the selected output.")
-                : alternativeUnavailable.Text;
+            var help = T(inspect.IsEnabled
+                ? "Hold the mouse button, Space, or Enter to inspect. Release to return to the selected output."
+                : hasAlternative ? "The unresized encoded alternative could not be displayed."
+                : "No unresized encoded alternative is available for this image and profile.");
             ToolTip.SetTip(inspect, help);
             AutomationProperties.SetHelpText(inspect, help);
 
@@ -599,16 +637,17 @@ internal sealed partial class MainWindow
     private static readonly IBrush CompareImageFill = Brush.Parse("#151E18");
 
     private Control PreviewCard(TextBlock title, Control tag, Control zoom, TextBlock facts, MatchedPreview visual,
-        Control placeholder, Control activity)
+        Control placeholder, Control activity, Control? actions = null)
     {
         title.TextTrimming = TextTrimming.CharacterEllipsis;
         facts.TextTrimming = TextTrimming.CharacterEllipsis;
-        var heading = Across(title, tag);
+        var heading = Across(title, tag, actions is null ? "*,Auto" : "Auto,*,Auto");
         heading.ColumnSpacing = 7;
+        if (actions is not null) Put(heading, actions, 2);
         var metrics = Across(facts, zoom);
         metrics.ColumnSpacing = 6;
         var content = new Grid { RowDefinitions = new RowDefinitions("Auto,*,Auto") };
-        Put(content, new Border { Child = heading, Padding = new Thickness(11, 8), MinHeight = 37 });
+        Put(content, new Border { Child = heading, Padding = new Thickness(10, 3), MinHeight = 31 });
         var crop = new Grid { Background = CompareImageFill, Children = { visual, placeholder, activity } };
         foreach (var overlay in new[] { placeholder, activity })
         {
@@ -618,7 +657,7 @@ internal sealed partial class MainWindow
             overlay.IsHitTestVisible = false;
         }
         Put(content, crop, 0, 1);
-        Put(content, new Border { Child = metrics, Padding = new Thickness(11, 6), MinHeight = 40 }, 0, 2);
+        Put(content, new Border { Child = metrics, Padding = new Thickness(10, 4), MinHeight = 33 }, 0, 2);
         return new Border
         {
             Child = content, Background = CompareCardFill, BorderBrush = _colors.BandTrack,

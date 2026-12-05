@@ -97,8 +97,9 @@ public sealed partial class BatchEngine
         long freeMemory = memoryBudget;
         int freeCpu = cpuBudget;
         var progressLock = new object();
-        string currentPath = "";
+        BatchFileActivity? latestActivity = null;
         int finished = 0;
+        int skipped = 0;
         int totalRows = 0;
         long processedInputBytes = 0, outputBytes = 0, totalInputBytes = 0;
         double relativeSizeSum = 0;
@@ -107,12 +108,18 @@ public sealed partial class BatchEngine
         bool inspecting = review is not null;
         bool inspectionDeferred = false;
         bool inputCountKnown = false;
-        void Report(string stage, int done, string path) => progress?.Report(new(stage, done, inputCountKnown ? totalRows : 0, path)
+        void Report(string stage, int done, BatchFileActivity? activity = null)
         {
-            Sizes = new(processedInputBytes, outputBytes, imageCount > 0 ? relativeSizeSum / imageCount : null),
-            TotalInputBytes = totalInputBytes,
-            ScanInProgress = !canceled && inspecting
-        });
+            if (activity is not null) latestActivity = activity;
+            progress?.Report(new(stage, done, inputCountKnown ? totalRows : 0, activity?.Plan.Path ?? "")
+            {
+                Sizes = new(processedInputBytes, outputBytes, imageCount > 0 ? relativeSizeSum / imageCount : null),
+                TotalInputBytes = totalInputBytes,
+                ScanInProgress = !canceled && inspecting,
+                Skipped = skipped,
+                FileActivity = latestActivity
+            });
+        }
 
         // A prompt can come from the encoding preflight or the publisher. Both use the same run-local policy.
         async Task<DestinationReplacement?> ChooseReplacementAsync(DestinationCollision collision, CancellationToken token)
@@ -221,7 +228,7 @@ public sealed partial class BatchEngine
                                 lock (progressLock)
                                 {
                                     inspecting = false;
-                                    Report("Processing", finished, currentPath);
+                                    Report("Processing", finished);
                                 }
                                 break;
                             }
@@ -263,7 +270,7 @@ public sealed partial class BatchEngine
                             morePlans = null;
                             inspecting = false;
                             inputCountKnown = true;
-                            Report("Processing", finished, currentPath);
+                            Report("Processing", finished);
                         }
                         allInputsRegistered.SetResult();
                     }
@@ -361,7 +368,7 @@ public sealed partial class BatchEngine
                     lock (progressLock)
                     {
                         inspecting = true;
-                        Report("Processing", finished, "");
+                        Report("Checking files…", finished);
                     }
                     review!.InspectNextBatch();
                 }
@@ -378,7 +385,8 @@ public sealed partial class BatchEngine
                 if (waitingToPublish.TryPeek(out var parkedPublication)) pending.Add(parkedPublication.Completion);
                 if (control?.ResumeSignal is { } resume)
                 {
-                    if (!inspecting && active.Count == 0 && waitingToPublish.Count == 0) Report("Paused", finished, "");
+                    if (!inspecting && active.Count == 0 && waitingToPublish.Count == 0)
+                        lock (progressLock) Report("Paused", finished);
                     pending.Add(resume);
                 }
                 else if (!inspecting && active.Count == 0 && undispatched)
@@ -423,7 +431,7 @@ public sealed partial class BatchEngine
                 new ResultRow(i.FilePath, null, "Canceled", "Canceled before publication.", i.Bytes, 0, 0)));
         }
         results.AddRange(issues.Select(i => new ResultRow(i.Path, null, "Skipped", i.Reason, 0, 0, 0)));
-        Report(canceled ? "Canceled" : "Complete", canceled ? finished : totalRows, "");
+        Report(canceled ? "Canceled" : "Complete", canceled ? finished : totalRows);
         return new(results.AsReadOnly(), canceled);
 
         async Task<List<ResultRow>> ProcessGroupAsync(CheckedGroup group, WorkerClient worker, int codecThreads, TaskCompletionSource parked)
@@ -446,11 +454,8 @@ public sealed partial class BatchEngine
                     {
                         lock (progressLock)
                         {
-                            if (row.Action is not ("Skip" or "Keep") || finished % 64 == 0)
-                            {
-                                currentPath = row.Path;
-                                Report("Processing", finished, currentPath);
-                            }
+                            if (row.Action is not ("Skip" or "Keep"))
+                                Report("Processing", finished, new(row, "Processing"));
                         }
                     }
                     if (early?.SkipReason is { } skip)
@@ -523,6 +528,7 @@ public sealed partial class BatchEngine
                 finished += completed.Count;
                 foreach (var result in completed)
                 {
+                    if (result.Outcome == "Skipped") skipped++;
                     long bytes;
                     if (result.Outcome == "Kept" && plan.Settings.Mode == "inplace") bytes = result.SourceBytes;
                     else if (result.Destination is not null && result.Outcome is "Published" or "PublishedSourceRetained") bytes = result.OutputBytes;
@@ -536,7 +542,9 @@ public sealed partial class BatchEngine
                         imageCount++;
                     }
                 }
-                Report("Processing", finished, currentPath);
+                var latest = completed.LastOrDefault();
+                if (latest is not null)
+                    Report(inspecting ? "Checking files…" : "Processing", finished, new(selected[latest.Path], latest.Outcome, latest.Reason));
             }
             completed.AddRange(cleanupIssues.Select(issue => new ResultRow(issue.Path, null, "Warning", issue.Reason, 0, 0, 0)));
             return completed;

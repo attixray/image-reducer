@@ -34,7 +34,7 @@ internal sealed partial class MainWindow
         Control? location = null;
         var modeRow = Across(modeField, Hint(_mode switch
         {
-            "move" => T("Windows recycles verified originals, or permanently deletes them if the Recycle Bin is disabled on their drive."),
+            "move" => T("Move removes originals after their output has been verified."),
             "inplace" => T("Validated replacements are written next to their originals."),
             _ => ""
         }), "Auto,*");
@@ -101,7 +101,13 @@ internal sealed partial class MainWindow
         content.Children.Add(options);
 
         if (_mode != "copy")
+        {
+            var originals = Select(T("Processed originals"), _permanent ? "delete" : "recycle", value =>
+                _permanent = value == "delete", ("recycle", T("Move to Recycle Bin")), ("delete", T("Permanently delete")));
+            SetHelp(originals, T("For Move from a network share, choose Permanently delete or use Copy to keep the originals."));
+            policies.Children.Add(CompactField(T("Processed originals"), originals));
             options.Children.Add(Check(T("Remove folders emptied by the run"), _removeFolders, value => _removeFolders = value));
+        }
 
         var panel = WorkspacePanel(T("Destination"), "folder", content, _fileHandlingExpanded, expanded =>
         {

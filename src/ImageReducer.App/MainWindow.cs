@@ -32,6 +32,7 @@ internal sealed partial class MainWindow : Window
     private string _mode = "copy";
     private string? _output;
     private bool _outputSelected;
+    private bool _permanent;
     private bool _removeFolders;
     private bool _fixMismatchedExtensions;
     private bool _sourcesExpanded;
@@ -266,7 +267,7 @@ internal sealed partial class MainWindow : Window
     private void UpdateWorkspaceActions()
     {
         var busy = _recovering ? T("Checking for interrupted operations…") :
-            _inventoryLoading ? T("Listing source files…") : null;
+            _inventoryLoading ? T("Listing source files…") : _deletingSource ? T("Deleting a source file…") : null;
         if (_reviewButton is not null)
         {
             _reviewButton.IsEnabled = busy is null && !_reviewing && _sources.Count > 0;
@@ -529,8 +530,8 @@ internal sealed partial class MainWindow : Window
         ["down"] = "M 6,9 L 12,15 L 18,9"
     };
 
-    internal static Color LightAccent { get; } = Color.Parse("#285641");
-    internal static Color DarkAccent { get; } = Color.Parse("#B4D7A4");
+    internal static Color LightAccent { get; } = Color.Parse("#15803D");
+    internal static Color DarkAccent { get; } = Color.Parse("#4ADE80");
 
     private sealed partial class Palette
     {
@@ -569,37 +570,37 @@ internal sealed partial class MainWindow : Window
 
         public Palette()
         {
-            Canvas = Pair("#F0F2ED", "#171E1A");
-            Surface = Pair("#FFFFFF", "#242D27");
-            Subtle = Pair("#F3F5F0", "#1C251F");
-            Line = Pair("#D8DFD7", "#425046");
-            Text = Pair("#1D2822", "#F1F5EE");
-            Muted = Pair("#54635A", "#BFCBC1");
-            ButtonHover = Pair("#E8EEE7", "#38473D");
-            ButtonPressed = Pair("#D5E2D6", "#44574A");
+            Canvas = Pair("#F4F5F7", "#141619");
+            Surface = Pair("#FFFFFF", "#1E2024");
+            Subtle = Pair("#ECEEF2", "#181A1E");
+            Line = Pair("#DCDFE6", "#2E323A");
+            Text = Pair("#16181D", "#F3F4F6");
+            Muted = Pair("#59606D", "#9BA3B0");
+            ButtonHover = Pair("#E4E7ED", "#2A2D34");
+            ButtonPressed = Pair("#D6DAE2", "#343842");
             Accent = Pair(LightAccent, DarkAccent);
-            AccentHover = Pair("#336A50", "#C6E4B7");
-            AccentPressed = Pair("#204A36", "#9CBD8E");
-            OnAccent = Pair("#FFFFFF", "#1B2C1E");
-            Active = Pair("#E8F1E5", "#344A36");
-            ActiveHover = Pair("#DCEAD8", "#3E5641");
-            ActivePressed = Pair("#D0E2CC", "#405943");
-            ActiveInk = Pair("#285641", "#C2E5B5");
-            ModifiedFill = Pair("#FFF1BC", "#403409", semantic: true);
-            ModifiedInk = Pair("#755300", "#FFE065", semantic: true);
-            DangerFill = Pair("#864E4A", "#D69E98", semantic: true);
-            DangerHover = Pair("#753E3A", "#E6ADA7", semantic: true);
-            DangerPressed = Pair("#64322F", "#BE847E", semantic: true);
-            Warning = Pair("#735B34", "#D9BF95", semantic: true);
-            Success = Pair("#39654C", "#9BC7AF", semantic: true);
-            LimePressed = Pair("#ACD982", "#ACD982");
-            LimeHover = Pair("#D1F5AD", "#D1F5AD");
-            OnLime = Pair("#17291C", "#17291C");
-            Lime = Pair("#C0ED90", "#C0ED90");
-            BandTrack = Pair("#405345", "#405345");
-            BandMuted = Pair("#C3CFC5", "#C3CFC5");
-            OnBand = Pair("#F3F7F1", "#F3F7F1");
-            Band = Pair("#1D2822", "#1D2822");
+            AccentHover = Pair("#1B9347", "#86EFAC");
+            AccentPressed = Pair("#14532D", "#22C55E");
+            OnAccent = Pair("#FFFFFF", "#052010");
+            Active = Pair("#E6F4EC", "#193524");
+            ActiveHover = Pair("#D5ECE0", "#21442F");
+            ActivePressed = Pair("#C3E3D2", "#285239");
+            ActiveInk = Pair("#15803D", "#6EE7A0");
+            ModifiedFill = Pair("#FEF3C7", "#3A2D0B", semantic: true);
+            ModifiedInk = Pair("#92400E", "#FCD34D", semantic: true);
+            DangerFill = Pair("#C93B3B", "#F87171", semantic: true);
+            DangerHover = Pair("#B32D2D", "#FCA5A5", semantic: true);
+            DangerPressed = Pair("#992323", "#EF4444", semantic: true);
+            Warning = Pair("#9A5B00", "#FBBF24", semantic: true);
+            Success = Pair("#15803D", "#4ADE80", semantic: true);
+            LimePressed = Pair("#84CC16", "#84CC16");
+            LimeHover = Pair("#BEF264", "#BEF264");
+            OnLime = Pair("#122408", "#122408");
+            Lime = Pair("#A3E635", "#A3E635");
+            BandTrack = Pair("#2C3039", "#252932");
+            BandMuted = Pair("#A1A8B5", "#A1A8B5");
+            OnBand = Pair("#F4F6F8", "#F4F6F8");
+            Band = Pair("#181A1F", "#101216");
         }
 
         private SolidColorBrush Pair(string light, string dark, bool semantic = false) => Pair(Color.Parse(light), Color.Parse(dark), semantic);
@@ -611,9 +612,9 @@ internal sealed partial class MainWindow : Window
             return brush;
         }
 
-        public void Apply(bool dark, HslColor? hue, string intensity)
+        public void Apply(bool dark, string accentTheme, HslColor? systemHue, string intensity)
         {
-            var tints = hue is { } source ? AccentTints(source, dark) : null;
+            var tints = ResolveTints(accentTheme, systemHue, dark);
             foreach (var entry in _brushes)
             {
                 var color = dark ? entry.Dark : entry.Light;

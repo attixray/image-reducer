@@ -425,7 +425,7 @@ public:
         const bool canArchiveMotion = !info.metadata.motion || settings_.archive;
         if (fullResolutionEligible && format == "jxl" && info.format == "jpeg" && canArchiveMotion && originalPrivacy) {
             reversible = attempt("Reversible JPEG XL",[&] {
-                auto bytes = reversibleJxl(original,settings_.encoding.effort,stop_);
+                auto bytes = reversibleJxl(original,settings_.encoding.effort,info.colorChannels == 1,stop_);
                 const auto stage = stageFile("reversible","jxl",bytes);
                 auto readback = readFile(dir_/stage,stop_);
                 auto saved = inspect(readback);

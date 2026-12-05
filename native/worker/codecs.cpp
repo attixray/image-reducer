@@ -580,7 +580,7 @@ Bytes stripJpegMarkers(ByteView source,const Stop& stop) {
     return Bytes(data,data+length);
 }
 
-Bytes reversibleJxl(ByteView source,int effort,const Stop& stop) {
+Bytes reversibleJxl(ByteView source,int effort,bool grayscale,const Stop& stop) {
     JxlRunner runner(stop);
     auto e = encoder(runner);
     auto* enc = e.get();
@@ -588,6 +588,8 @@ Bytes reversibleJxl(ByteView source,int effort,const Stop& stop) {
     auto* frame = JxlEncoderFrameSettingsCreate(enc,nullptr);
     require(frame != nullptr,"Cannot create reversible JPEG XL frame");
     jxlCheck(enc,JxlEncoderFrameSettingsSetOption(frame,JXL_ENC_FRAME_SETTING_EFFORT,effort));
+    // Older decoders can change grayscale JPEG coefficients when LF smoothing is enabled.
+    if (grayscale) jxlCheck(enc,JxlEncoderFrameSettingsSetOption(frame,JXL_ENC_FRAME_SETTING_JPEG_RECON_LFS,0));
     jxlCheck(enc,JxlEncoderAddJPEGFrame(frame,source.data(),source.size()));
     return finishJxl(enc,stop);
 }

@@ -5,6 +5,7 @@ using Avalonia.Controls.Primitives;
 using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Media;
+using Avalonia.Platform;
 using ImageReducer.Batch;
 
 namespace ImageReducer.App;
@@ -14,7 +15,13 @@ internal sealed partial class MainWindow
     private void SetWorkflowContent(Window window, string title, BatchSettings settings, Control body, Control footer,
         Action? minimize = null)
     {
-        if (OperatingSystem.IsWindows()) window.SystemDecorations = SystemDecorations.BorderOnly;
+        if (OperatingSystem.IsWindows())
+        {
+            window.ExtendClientAreaChromeHints = ExtendClientAreaChromeHints.NoChrome;
+            window.ExtendClientAreaTitleBarHeightHint = 0;
+            window.ExtendClientAreaToDecorationsHint = true;
+            window.Bind(PaddingProperty, window.GetObservable(OffScreenMarginProperty));
+        }
         window.Background = _colors.Canvas;
         window.MinWidth = Math.Min(window.Width, 500);
         window.MinHeight = Math.Min(window.Height, 460);

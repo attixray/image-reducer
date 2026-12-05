@@ -10,6 +10,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
+$nativeManifest = Get-Content -LiteralPath (Join-Path $repo 'native/vcpkg.json') -Raw | ConvertFrom-Json
 if (!$NativeBuildDirectory) { $NativeBuildDirectory = Join-Path $repo 'build/native' }
 if (!$OutputDirectory) { $OutputDirectory = Join-Path $repo 'artifacts/win-x64' }
 if (!$Version) {
@@ -19,7 +20,7 @@ if (!$Version) {
 function Check-Exit($step) { if ($LASTEXITCODE -ne 0) { throw "$step failed ($LASTEXITCODE)" } }
 if (!$SkipNativeBuild) {
     if (!$VcpkgRoot) { throw 'Set VCPKG_ROOT to a bootstrapped vcpkg checkout. See README.md.' }
-    $expected = (Get-Content -LiteralPath (Join-Path $repo 'native/vcpkg.json') -Raw | ConvertFrom-Json).'builtin-baseline'
+    $expected = $nativeManifest.'builtin-baseline'
     $actual = git -C $VcpkgRoot rev-parse HEAD
     Check-Exit 'Read vcpkg revision'
     if ($actual -ne $expected) { throw "Use vcpkg revision $expected (found $actual)." }
@@ -44,6 +45,21 @@ if (!(Test-Path -LiteralPath $share -PathType Container)) { throw "Missing nativ
 if (Test-Path -LiteralPath (Join-Path $share 'exiv2') -PathType Container) {
     throw 'Use a native release build without the optional Exiv2 audit feature.'
 }
+function Get-VerifiedCodecVersion($codec) {
+    $metadata = Get-Content -LiteralPath (Join-Path $share "$codec/vcpkg.spdx.json") -Raw | ConvertFrom-Json
+    $port = $metadata.packages | Where-Object name -eq $codec | Select-Object -First 1
+    if (!$port.versionInfo) { throw "Could not determine the installed $codec version." }
+    $installed = ($port.versionInfo -split '#', 2)[0]
+    $minimum = ($nativeManifest.dependencies | Where-Object name -eq $codec).'version>='
+    if ([version]$installed -lt [version]$minimum) {
+        throw "$codec $installed is older than the required $minimum. Rebuild the native worker before packaging."
+    }
+    return $installed
+}
+$jxlVersion = Get-VerifiedCodecVersion 'libjxl'
+$null = Get-VerifiedCodecVersion 'brotli'
+$jxlPatents = Join-Path $repo "docs/licenses/libjxl/$jxlVersion/PATENTS"
+if (!(Test-Path -LiteralPath $jxlPatents -PathType Leaf)) { throw "Missing patent grant for libjxl $jxlVersion." }
 $publishArgs = @('publish', (Join-Path $repo 'src/ImageReducer.App/ImageReducer.App.csproj'), '-c', 'Release', '-r', 'win-x64', '-o', $OutputDirectory, '-p:DebugType=None', '-p:DebugSymbols=false', '-p:UsedAvaloniaProducts=')
 $publishArgs += "-p:Version=$Version"
 if ($FrameworkDependent) { $publishArgs += '--no-self-contained' } else { $publishArgs += '--self-contained' }
@@ -63,12 +79,6 @@ foreach ($port in $nativePorts) {
     if (!(Test-Path -LiteralPath $license -PathType Leaf)) { throw "Missing native notice at $license" }
     Copy-Item -LiteralPath $license -Destination (Join-Path $licenses "$port.txt") -Force
 }
-$jxlMetadata = Get-Content -LiteralPath (Join-Path $share 'libjxl/vcpkg.spdx.json') -Raw | ConvertFrom-Json
-$jxlPort = $jxlMetadata.packages | Where-Object { $_.name -eq 'libjxl' } | Select-Object -First 1
-if (!$jxlPort.versionInfo) { throw 'Could not determine the installed libjxl version.' }
-$jxlVersion = ($jxlPort.versionInfo -split '#', 2)[0]
-$jxlPatents = Join-Path $repo "docs/licenses/libjxl/$jxlVersion/PATENTS"
-if (!(Test-Path -LiteralPath $jxlPatents -PathType Leaf)) { throw "Missing patent grant for libjxl $jxlVersion." }
 Copy-Item -LiteralPath $jxlPatents -Destination (Join-Path $licenses 'libjxl-PATENTS.txt') -Force
 
 Copy-Item -LiteralPath (Join-Path $repo 'LICENSE') -Destination $OutputDirectory -Force

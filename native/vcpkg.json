@@ -3,7 +3,8 @@
   "version-string": "0.1.9",
   "builtin-baseline": "74e6536215718009aae747d86d84b78376bf9e09",
   "dependencies": [
-    "libjxl",
+    { "name": "brotli", "version>=": "1.2.1" },
+    { "name": "libjxl", "version>=": "0.13.0" },
     "libjpeg-turbo",
     "libwebp",
     "lcms",

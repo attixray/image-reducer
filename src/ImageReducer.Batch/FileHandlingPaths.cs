@@ -23,6 +23,9 @@ public sealed partial record FileSnapshot
         && (Sha256 is not null ? Sha256 == current.Sha256 : SampleSha256 is not null ? SampleSha256 == current.SampleSha256
             : ChangeTime is null || ChangeTime == current.ChangeTime);
 
+    internal Task<FileSnapshot> ReadComparableAsync(FileStream file, string path) =>
+        CaptureAsync(file, path, Sha256 is not null, CancellationToken.None, fingerprint: Sha256 is null && SampleSha256 is not null);
+
     internal bool HasStableStamp => Identity is not null && ChangeTime is not (null or 0);
 
     internal bool MatchesStamp(FileSnapshot current) => SameFileAndTimes(current) && (ChangeTime is null || ChangeTime == current.ChangeTime);

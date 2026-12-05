@@ -1426,6 +1426,39 @@
   <data name="Open containing folder" xml:space="preserve">
     <value>Open containing folder</value>
   </data>
+  <data name="Copy file name" xml:space="preserve">
+    <value>Copy file name</value>
+  </data>
+  <data name="Copy Full Path" xml:space="preserve">
+    <value>Copy Full Path</value>
+  </data>
+  <data name="The clipboard is unavailable." xml:space="preserve">
+    <value>The clipboard is unavailable.</value>
+  </data>
+  <data name="The source file is no longer available." xml:space="preserve">
+    <value>The source file is no longer available.</value>
+  </data>
+  <data name="Could not copy to the clipboard. {0}" xml:space="preserve">
+    <value>Could not copy to the clipboard. {0}</value>
+  </data>
+  <data name="Delete source file" xml:space="preserve">
+    <value>Delete source file</value>
+  </data>
+  <data name="Delete permanently" xml:space="preserve">
+    <value>Delete permanently</value>
+  </data>
+  <data name="Move this file to the Recycle Bin?&#10;&#10;{0}" xml:space="preserve">
+    <value>Move this file to the Recycle Bin?&#10;&#10;{0}</value>
+  </data>
+  <data name="{0}&#10;&#10;Permanently delete this file?&#10;&#10;{1}" xml:space="preserve">
+    <value>{0}&#10;&#10;Permanently delete this file?&#10;&#10;{1}</value>
+  </data>
+  <data name="Could not delete the source file. {0}" xml:space="preserve">
+    <value>Could not delete the source file. {0}</value>
+  </data>
+  <data name="Deleting a source file…" xml:space="preserve">
+    <value>Deleting a source file…</value>
+  </data>
   <data name="The source file could not be opened." xml:space="preserve">
     <value>The source file could not be opened.</value>
   </data>
@@ -1731,6 +1764,21 @@
   </data>
   <data name="Reported" xml:space="preserve">
     <value>Reported</value>
+  </data>
+  <data name="Checking files…" xml:space="preserve">
+    <value>Checking files…</value>
+  </data>
+  <data name=" · {0:N0} skipped" xml:space="preserve">
+    <value> · {0:N0} skipped</value>
+  </data>
+  <data name="Move removes originals after their output has been verified." xml:space="preserve">
+    <value>Move removes originals after their output has been verified.</value>
+  </data>
+  <data name="For Move from a network share, choose Permanently delete or use Copy to keep the originals." xml:space="preserve">
+    <value>For Move from a network share, choose Permanently delete or use Copy to keep the originals.</value>
+  </data>
+  <data name="The source does not support recycling. Choose Permanently delete in Move mode, or use Copy to keep the original." xml:space="preserve">
+    <value>The source does not support recycling. Choose Permanently delete in Move mode, or use Copy to keep the original.</value>
   </data>
   <data name="Resized {0}" xml:space="preserve">
     <value>Resized {0}</value>

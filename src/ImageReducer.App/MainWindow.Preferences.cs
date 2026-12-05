@@ -406,29 +406,6 @@ internal sealed partial class MainWindow
         };
     }
 
-    private Control WorkspaceDialogHeading(Window window, string title, string trail)
-    {
-        var close = ActionButton(T("Close window"), () => CloseAsync(window));
-        close.Content = LineIcon("cross", size: 14, inheritForeground: true);
-        close.Width = 34;
-        close.Padding = new Thickness(0);
-        close.HorizontalContentAlignment = HorizontalAlignment.Center;
-        ToolTip.SetTip(close, T("Close window"));
-        var trailLabel = Text(trail, 12, muted: true);
-        trailLabel.TextTrimming = TextTrimming.CharacterEllipsis;
-        ToolTip.SetTip(trailLabel, trail);
-        var breadcrumb = Across(LineIcon("folder", size: 14), trailLabel, "Auto,*");
-        breadcrumb.ColumnSpacing = 7;
-
-        var heading = Text(title, 31, FontWeight.SemiBold, wrap: true);
-        AutomationProperties.SetHeadingLevel(heading, 1);
-        var content = new Grid { RowDefinitions = new RowDefinitions("Auto,Auto"), ColumnDefinitions = new ColumnDefinitions("*,Auto"), RowSpacing = 7, ColumnSpacing = 10 };
-        Put(content, breadcrumb);
-        Put(content, heading, 0, 1);
-        Put(content, close, 1, 1);
-        return new Border { Background = _colors.Canvas, Child = content, Padding = new Thickness(26, 19, 26, 16) };
-    }
-
     private Border WorkspaceDialogFooter(Control content) => new()
     {
         Child = content, Background = _colors.Surface, Padding = new Thickness(26, 12),

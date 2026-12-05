@@ -1,3 +1,17 @@
 {
-  "overlay-ports": ["ports"]
+  "overlay-ports": [
+    "ports"
+  ],
+  "registries": [
+    {
+      "kind": "git",
+      "repository": "https://github.com/microsoft/vcpkg",
+      "reference": "fe8e78fac7df2793f9848ed0d27aa59d9c035998",
+      "baseline": "fe8e78fac7df2793f9848ed0d27aa59d9c035998",
+      "packages": [
+        "brotli",
+        "libjxl"
+      ]
+    }
+  ]
 }

@@ -52,6 +52,7 @@ internal sealed partial class MainWindow
         IncludedPaths = samplePath is null ? _inventory.Where(file => file.Included).Select(file => file.Path).ToArray() : null,
         Mode = _mode, OutputFolder = _mode == "inplace" ? null : _output,
         Recursive = _recursive, RecycleOtherFiles = _mode == "inplace" && _recycleOther,
+        PermanentDelete = _mode != "copy" && _permanent,
         RemoveEmptyFolders = _mode != "copy" && _removeFolders,
         FixMismatchedExtensions = _fixMismatchedExtensions,
         Background = _state.Background, PreventSleep = _state.PreventSleep,
@@ -64,11 +65,11 @@ internal sealed partial class MainWindow
 
     private async Task ReviewAsync()
     {
-        if (_reviewing || _recovering || _inventoryLoading || _sources.Count == 0) return;
+        if (_reviewing || _recovering || _inventoryLoading || _deletingSource || _sources.Count == 0) return;
         if (_mode != "inplace" && !_outputSelected && _output is { } inheritedOutput && !IsExistingFolder(inheritedOutput))
         {
             await ApplyPreferredOutputAsync();
-            if (_reviewing || _recovering || _inventoryLoading || _sources.Count == 0) return;
+            if (_reviewing || _recovering || _inventoryLoading || _deletingSource || _sources.Count == 0) return;
         }
         var settings = CaptureSettings();
         var profile = CaptureProfile();
@@ -144,6 +145,7 @@ internal sealed partial class MainWindow
         var originalDisposition = Hint(settings.Mode switch
         {
             "copy" => T("Copy writes to the destination and keeps source files in place."),
+            _ when settings.PermanentDelete => T("Permanently delete eligible originals after verified publication"),
             _ => T("Windows recycles verified originals, or permanently deletes them if the Recycle Bin is disabled on their drive.")
         });
         var dispositionTitle = Text(settings.Mode switch
@@ -290,6 +292,8 @@ internal sealed partial class MainWindow
         if (settings.FixMismatchedExtensions)
             yield return T("Image filenames may receive a corrected extension when the original format is kept.");
         if (settings.RecycleOtherFiles) yield return T("Unrelated files may be sent to the Recycle Bin.");
+        if (settings.Mode == "move" && !settings.PermanentDelete)
+            yield return T("For Move from a network share, choose Permanently delete or use Copy to keep the originals.");
         if ((settings.Mode != "copy" && !settings.PermanentDelete) || settings.RecycleOtherFiles)
             yield return T("Recycled files occupy space until you empty the Recycle Bin. You can empty it during conversion.");
         if (settings.RemoveEmptyFolders && settings.Mode != "copy")
@@ -621,8 +625,8 @@ internal sealed partial class MainWindow
             args.Cancel = true;
             Dispatcher.UIThread.Post(async () => await RequestStopAsync());
         };
-        var body = BuildConversionProgressBody(review, name, control, fullVerification, () => !finished && !cancel.IsCancellationRequested, out var showProgress);
-        showProgress(new("Processing", 0, 0, "") { ScanInProgress = !review.Plan.IsCompleted });
+        var body = BuildConversionProgressBody(name, control, fullVerification, () => !finished && !cancel.IsCancellationRequested, out var showProgress);
+        showProgress(new(review.Plan.IsCompleted ? "Processing" : "Checking files…", 0, 0, "") { ScanInProgress = !review.Plan.IsCompleted });
         SetWorkflowContent(window, title, settings, body, WorkflowFooter("shield",
             Hint(T("Completed outputs are kept if the run is aborted.")), stop, pause),
             minimize: () => WindowState = WindowState.Minimized);
@@ -707,7 +711,7 @@ internal sealed partial class MainWindow
         return Stack(10, Across(stage, count), bar);
     }
 
-    private Control BuildConversionProgressBody(BatchReview review, TextBlock stage, BatchRunControl control,
+    private Control BuildConversionProgressBody(TextBlock stage, BatchRunControl control,
         bool fullVerification, Func<bool> isActive, out Action<BatchProgress> render)
     {
         var count = BandText("0", 44, FontWeight.SemiBold);
@@ -731,22 +735,26 @@ internal sealed partial class MainWindow
             (T("Average relative output size"), relative, T("Average of the output-to-input ratios for completed images.")));
 
         const string activityColumns = "2.5*,1.5*,2*,82";
-        var recent = new ObservableCollection<string>();
-        var recentPaths = new HashSet<string>(PathComparer);
+        var recent = new ObservableCollection<BatchFileActivity>();
         var sourceFiles = new Dictionary<string, SourceFile>(PathComparer);
         foreach (var file in _inventory)
             if (file.Included) sourceFiles.TryAdd(file.Path, file);
-        Dictionary<string, PlanRow>? planned = null;
-        var activity = VirtualRows(recent, path =>
+        var activity = VirtualRows(recent, file =>
         {
-            var source = sourceFiles.GetValueOrDefault(path);
-            var plan = planned?.GetValueOrDefault(path);
-            var bytes = plan?.Bytes ?? source?.Bytes;
+            var plan = file.Plan;
+            var source = sourceFiles.GetValueOrDefault(plan.Path);
+            var state = StatusBadge(OutcomeLabel(file.State), file.State switch
+            {
+                "Failed" or "RecoveryRequired" => _colors.DangerFill,
+                "Skipped" or "PublishedSourceRetained" => _colors.Warning,
+                "Published" => _colors.Success,
+                _ => _colors.Muted
+            });
+            if (file.Reason is { Length: > 0 } reason && state is Border { Child: Control label })
+                SetHelp(label, T(reason));
             return WorkflowColumns(activityColumns,
-                WorkflowFile(path, source?.Relative ?? DisplayName(path), source?.ExtensionKind is not null),
-                StatusBadge(T("Reported"), _colors.Success),
-                Text(plan is not null ? ActionLabel(plan.Action) : "—", 12),
-                WorkflowBytes(bytes is not null ? FormatBytes(bytes.Value) : "—"));
+                WorkflowFile(plan.Path, source?.Relative ?? plan.RelativePath, source?.ExtensionKind is not null),
+                state, Text(ActionLabel(plan.Action), 12), WorkflowBytes(FormatBytes(plan.Bytes)));
         });
         var activityNote = Hint(T(fullVerification ? "Full output verification on" : "Full output verification off"));
         activityNote.TextAlignment = TextAlignment.Right;
@@ -764,7 +772,7 @@ internal sealed partial class MainWindow
             var displayStage = update.Stage;
             if (control.IsPaused && update.Stage == "Processing") displayStage = "Pausing…";
             else if (!control.IsPaused && update.Stage == "Paused") displayStage = "Processing";
-            stage.Text = update.Path.Length > 0 && displayStage == "Processing"
+            stage.Text = update.Path.Length > 0 && displayStage == "Processing" && update.FileActivity?.State == "Processing"
                 ? F("Processing {0}", DisplayName(update.Path)) : T(displayStage);
             ToolTip.SetTip(stage, update.Path.Length > 0 ? update.Path : null);
 
@@ -779,32 +787,24 @@ internal sealed partial class MainWindow
             }
             else
             {
-                total.Text = T(update.ScanInProgress ? "processed · checking files…" : "files processed");
+                total.Text = T("files processed");
                 percentage.Text = "—";
             }
+            if (update.Skipped > 0) total.Text += F(" · {0:N0} skipped", update.Skipped);
             if (update.TotalInputBytes is { } bytes)
-                totalInput.Text = update.Total > 0 ? FormatBytes(bytes) : F("{0} inspected", FormatBytes(bytes));
+                totalInput.Text = FormatBytes(bytes);
             if (update.Sizes is { } sizes)
             {
                 processedInput.Text = FormatBytes(sizes.ProcessedInputBytes);
                 output.Text = FormatBytes(sizes.OutputBytes);
                 relative.Text = sizes.AverageRelativeOutputSize is { } ratio ? F("{0:P1}", ratio) : "—";
             }
-            if (planned is null && review.Plan.IsCompletedSuccessfully)
+            if (update.FileActivity is { } file && (recent.Count == 0 || recent[0] != file))
             {
-                planned = new Dictionary<string, PlanRow>(PathComparer);
-                foreach (var row in review.Plan.Result.Rows) planned.TryAdd(row.Path, row);
-                activity.ItemsSource = null;
-                activity.ItemsSource = recent;
-            }
-            if (update.Stage == "Processing" && update.Path.Length > 0 && recentPaths.Add(update.Path))
-            {
-                recent.Insert(0, update.Path);
-                if (recent.Count > 150)
-                {
-                    recentPaths.Remove(recent[^1]);
-                    recent.RemoveAt(recent.Count - 1);
-                }
+                var previous = recent.FirstOrDefault(entry => PathComparer.Equals(entry.Plan.Path, file.Plan.Path));
+                if (previous is not null) recent.Remove(previous);
+                recent.Insert(0, file);
+                if (recent.Count > 150) recent.RemoveAt(recent.Count - 1);
             }
         };
         return body;

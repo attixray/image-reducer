@@ -18,7 +18,7 @@ The HEIF/AVIF regression suite uses Pillow with AVIF support and pillow-heif wit
 python native/tests/heif_regression.py "$Worker" "$FreshScratch"
 ```
 
-The default suite needs Pillow. It exercises a Unicode path, a path above 260 characters on Windows, metadata and ICC preservation, thumbnail replacement and omission, JPEG bitstream reconstruction, exact JPEG trailer preservation, linear-light filtering, WebP transparency and animation, privacy filtering, corruption, bounded inspection, cancellation, and exclusive staging paths. Optional independent fixtures need FFmpeg with libjxl and a CMYK ICC profile supplied separately.
+The default suite needs Pillow. It exercises a Unicode path, a path above 260 characters on Windows, metadata and ICC preservation, thumbnail replacement and omission, JPEG bitstream reconstruction, exact JPEG trailer preservation, linear-light filtering, WebP transparency and animation, privacy filtering, corruption, bounded inspection, cancellation, and exclusive staging paths. Optional independent fixtures need FFmpeg with libjxl and a CMYK ICC profile supplied separately. Pass `--legacy-worker "$LegacyWorker"` with the worker from Image Reducer 1.0.22 to check that both builds restore each other's reversible grayscale JPEG archives byte for byte.
 
 ```powershell
 python native/tests/worker_regression.py "$Worker" "$Scratch" --ffmpeg ffmpeg --cmyk-icc "$CmykIcc"

@@ -14,12 +14,12 @@ internal sealed partial class MainWindow
     private Control ReviewFileActions(Window owner, string path)
     {
         var open = new MenuItem { Header = T("Open source file") };
-        open.Click += async (_, _) => await OpenReviewedFileAsync(owner, path, reveal: false);
+        open.Click += async (_, _) => await OpenSourceFileAsync(owner, path, reveal: false);
         var reveal = new MenuItem
         {
             Header = T(OperatingSystem.IsWindows() ? "Reveal in File Explorer" : "Open containing folder")
         };
-        reveal.Click += async (_, _) => await OpenReviewedFileAsync(owner, path, reveal: true);
+        reveal.Click += async (_, _) => await OpenSourceFileAsync(owner, path, reveal: true);
 
         var label = T("Source file actions");
         var menu = new ContextMenu { Items = { open, reveal } };
@@ -75,7 +75,7 @@ internal sealed partial class MainWindow
         };
     }
 
-    private async Task OpenReviewedFileAsync(Window owner, string path, bool reveal)
+    private async Task OpenSourceFileAsync(Window owner, string path, bool reveal)
     {
         try
         {

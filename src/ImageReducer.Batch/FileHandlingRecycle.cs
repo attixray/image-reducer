@@ -30,7 +30,9 @@ internal static class WindowsRecycle
     internal static string? UnavailableReason(string path) => UnavailableReason(Availability(path));
 
     internal static string? MoveUnavailableReason(string path) =>
-        Availability(path) == RecycleAvailability.Unsupported ? UnavailableReason(RecycleAvailability.Unsupported) : null;
+        Availability(path) == RecycleAvailability.Unsupported
+            ? "The source does not support recycling. Choose Permanently delete in Move mode, or use Copy to keep the original."
+            : null;
 
     internal static SourceDisposition DefaultDisposition(RecycleAvailability availability) =>
         availability == RecycleAvailability.Disabled ? SourceDisposition.DeletePermanently : SourceDisposition.Recycle;
@@ -143,7 +145,7 @@ internal static class WindowsRecycle
             try
             {
                 using var file = FilePaths.OpenRead(path, shareDelete: true);
-                var actual = FileSnapshot.CaptureAsync(file, path, true, CancellationToken.None)
+                var actual = approved.ReadComparableAsync(file, path)
                     .GetAwaiter().GetResult();
                 validated = approved.Matches(actual);
                 if (!validated) Failure = "The file changed before the Windows Shell could recycle it.";

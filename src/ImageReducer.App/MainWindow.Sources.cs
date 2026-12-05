@@ -273,11 +273,13 @@ internal sealed partial class MainWindow
             var dimensions = Text(null, 12, muted: true);
             dimensions.Bind(TextBlock.TextProperty, new Binding(nameof(SourceFile.Dimensions)) { Source = file });
             var columns = InventoryColumns(include, filename, format, dimensions, Text(FormatBytes(file.Bytes), 12));
-            return new Border
+            var row = new Border
             {
                 Child = columns, Height = SourceRowHeight, Padding = new Thickness(8, 0),
-                BorderBrush = _colors.Line, BorderThickness = new Thickness(0, 0, 0, 1)
+                Background = Brushes.Transparent, BorderBrush = _colors.Line, BorderThickness = new Thickness(0, 0, 0, 1)
             };
+            Put(columns, AttachSourceFileMenu(row, file), 5);
+            return row;
         });
         var applyingFilter = false;
         list.SelectionChanged += (_, _) =>
@@ -499,7 +501,7 @@ internal sealed partial class MainWindow
 
     private static Grid InventoryColumns(Control include, Control name, Control format, Control dimensions, TextBlock size)
     {
-        var grid = new Grid { ColumnDefinitions = new ColumnDefinitions("26,*,76,98,78"), ColumnSpacing = 6 };
+        var grid = new Grid { ColumnDefinitions = new ColumnDefinitions("26,*,76,98,78,28"), ColumnSpacing = 6 };
         size.TextAlignment = TextAlignment.Right;
         Put(grid, include, 0);
         Put(grid, name, 1);

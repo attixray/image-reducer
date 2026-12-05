@@ -142,8 +142,11 @@ public sealed record BatchProgress(string Stage, int Done, int Total, string Pat
     public string? OriginalPreview { get; init; }
     public long? TotalInputBytes { get; init; }
     public bool ScanInProgress { get; init; }
+    public int Skipped { get; init; }
+    public BatchFileActivity? FileActivity { get; init; }
 }
 public sealed record BatchSizeStatistics(long ProcessedInputBytes, long OutputBytes, double? AverageRelativeOutputSize);
+public sealed record BatchFileActivity(PlanRow Plan, string State, string? Reason = null);
 public sealed record PlanRiskGroup(string Title, IReadOnlyList<PlanRow> Rows);
 
 public sealed class BatchRunControl
