@@ -3,27 +3,19 @@
 Run from the repository root.
 
 ```powershell
-dotnet build tests/FileSafety/FileSafety.csproj --nologo
-dotnet run --project tests/FileSafety/FileSafety.csproj
-dotnet run --project tests/FileSafety/FileSafety.csproj -- --exercise-recycle-bin
+dotnet run -c Release --project tests/FileSafety
+dotnet run -c Release --project tests/FileSafety -- --exercise-recycle-bin
 ```
 
-The opt-in Shell test creates a disposable text file. It verifies a confirmed recycling result or an unchanged original after rejection. The output shows which path occurred. It uses the Windows temporary directory by default. Set `IMAGE_REDUCER_TEST_RECYCLE_DIRECTORY` to an existing writable scratch directory on another volume to test that volume. The test creates a uniquely named folder within it. A successful recycle can leave the small test file in that volume's Recycle Bin.
+The opt-in Shell test creates a disposable text file and checks for confirmed recycling or an unchanged original after rejection. It uses the Windows temporary directory by default. Set `IMAGE_REDUCER_TEST_RECYCLE_DIRECTORY` to an existing writable scratch directory to exercise another volume. A successful recycle can leave the disposable file in that volume’s Recycle Bin.
 
-## Verified on Windows 10 22H2 x64
+## What the tests cover
 
-Build 19045.6456 passed 45 filesystem assertions, or 47 with the NTFS Shell fixture. The managed build finished with zero warnings and zero errors.
+- Unchanged copies, relative paths and selected timestamps, including an independently updated folder timestamp.
+- Changed or locked sources, destination collisions, unrelated destination preservation and source-name protection.
+- Confirmed and ambiguous companion groups, late sidecars and pruning of affected empty source directories.
+- In-place renames, same-path replacement, verified NTFS recovery hard links and journal recovery. Direct destination staging is covered by the managed worker integration suite.
+- Intentional omission of `Zone.Identifier` and other named data streams in new outputs, including recovery from a legacy journal record.
+- Unicode and long paths. The optional Shell test separately checks the recycle adapter’s confirmation or source-retention behavior.
 
-- Copy preserved file bytes, relative names and selected timestamps. An external source folder modification after Review kept its current last-modified time. The Unicode path fixture exceeded 260 characters.
-- Changed sources were retained. Collision handling preserved an existing unrelated destination and selected the expected alternate names.
-- Confirmed JPEG and XMP groups moved together. Newly added sidecars and competing images invalidated source removal. A locked companion kept both originals accessible even after the first original had been detached. Pruning removed only the affected empty source subfolder.
-- An unchanged NTFS move preserved and verified a named data stream. The source stayed accessible when its named stream changed after Review or when an encoded move could not preserve that stream.
-- See the same-path permanent replacement, verified NTFS recovery hard link, and interrupted journal fixtures for the individual filesystem states checked. Normal finalization and successful startup recovery retired their journals.
-- On the tested C: volume, the current user had recycling disabled. The Shell rejected recycling and the original fixture stayed accessible with identical contents. The fixture used the existing Windows Shell configuration.
-
-## Implementation and qualification limits
-
-- Source removal rechecks the approved file and verifies primary data as required for publication and recovery. New outputs and verification use only the primary data stream. The tests cover files with both `Zone.Identifier` and a custom stream in Copy, Move, and In place, plus startup recovery with a legacy named-stream record. File-size results use primary data stream sizes.
-- Permanent same-path replacement records the pending disposition durably, detaches the verified original by Windows file handle, and installs the staged replacement with a no-overwrite rename. The original path can briefly be absent between the two renames. The journal restores a verified original when that name is free and preserves recovery material when another file has claimed it. `ReplaceFileW` remains unqualified.
-- Recycling uses a verified NTFS hard link while a read handle excludes writers through publication. When linking is unavailable, a verified `CopyFileExW` recovery copy preserves Windows file streams. The Shell operation also requires a per-item Recycle Bin item and a successful final abort check. A successful recycle and restore, the non-NTFS copy fallback, UNC paths, and Windows 11 still require direct qualification. The test process could not create its scratch directory on the separately configured FAT32 volume.
-- Companion detection confirms unique named XMP and AAE associations and compares supported Live Photo identifiers when it can find them. The bounded identifier search treats unknown or ambiguous pairs as protected.
+The same-path permanent replacement records disposition in the journal and detaches the verified original by handle before publishing the replacement with a no-overwrite rename. With recycling, the original is protected by a verified NTFS hard link under a read guard when possible, or by a verified recovery copy otherwise. File identity and primary content govern recovery and verification. The local Windows 10 Shell test exercised rejection with recycling disabled. A successful recycle and restore and the non-NTFS recovery fallback require separate qualification. See [publication and recovery](../../docs/Architecture.md#publication-and-recovery).

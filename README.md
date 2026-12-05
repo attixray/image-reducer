@@ -51,7 +51,7 @@ You can edit both savings thresholds, choose a bounding box or megapixel limit, 
 
 Resolution and output format are independent. With **Force output format** off, an eligible original can keep its existing format. With it on, the app skips files for which it cannot produce an eligible output in the chosen format.
 
-Image Reducer reads **JPEG** (`.jpg`, `.jpeg`), **JPEG XL** (`.jxl`), **WebP** (`.webp`), **PNG** (`.png`, `.apng`), **HEIC / HEIF** (`.heic`, `.heif`, `.hif`), and **AVIF** (`.avif`). Select **Source format** to keep WebP when resizing a WebP. A reversible JPEG XL can restore the original JPEG byte for byte. Recognized formats such as camera RAW can be transferred unchanged.
+Image Reducer reads **JPEG** (`.jpg`, `.jpeg`, `.jpe`, `.jfif`), **JPEG XL** (`.jxl`), **WebP** (`.webp`), **PNG** (`.png`, `.apng`), **HEIC / HEIF** (`.heic`, `.heif`, `.hif`), and **AVIF** (`.avif`). Select **Source format** to keep WebP when resizing a WebP. A reversible JPEG XL can restore the original JPEG byte for byte. Recognized formats such as camera RAW can be transferred unchanged.
 
 Select **JPEG XL** to convert static PNGs. **Photo Library Optimization** compares a lossy full-resolution encode with the verified lossless JXL and requires it to be strictly smaller than 30% of that file, as well as meeting the profile's savings goals. Indexed, transparent and 16-bit PNGs qualify only for full-resolution lossless output. APNG remains eligible for unchanged transfer, subject to mandatory constraints.
 
@@ -138,8 +138,8 @@ python native/tests/worker_regression.py "$env:IMAGEREDUCER_WORKER"
 ## Project guide
 
 - [Application specification](docs/Specification.md)
-- [Architecture and implementation milestones](docs/Architecture.md)
-- [Build verification and qualification limits](docs/Verification.md)
+- [Architecture](docs/Architecture.md)
+- [Build verification and operating limits](docs/Verification.md)
 - [Third-party components](docs/ThirdParty.md)
 
 ## License
