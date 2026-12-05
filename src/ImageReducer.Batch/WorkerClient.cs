@@ -16,6 +16,8 @@ internal sealed class WorkerClient(bool background, IEnumerable<string>? previou
     private readonly Queue<string> _diagnostics = new();
     private readonly HashSet<string> _retried = new(previousRetries ?? [], StringComparer.Ordinal);
     internal string[] RetriedSources => _retried.ToArray();
+    internal bool Retried(string source) => _retried.Contains(source);
+    internal void RememberRetries(IEnumerable<string> sources) => _retried.UnionWith(sources);
     private int _startupFailures;
 
     private static string Executable()

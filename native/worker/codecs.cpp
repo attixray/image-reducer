@@ -170,6 +170,22 @@ Byte collapse(std::uint16_t sample) { return static_cast<Byte>((unsigned(sample)
 Image makeImage(const Info& info) {
     return {info.size,info.bits,info.colorChannels,std::vector<std::uint16_t>(pixelCount(info.size)*4),info.metadata.icc};
 }
+template<unsigned channels,class Sample,class Scale>
+void unpackJpeg(const std::vector<Sample>& packed,Image& image,Scale scale,const Stop& stop) {
+    const auto count = packed.size()/channels;
+    for (std::size_t start = 0; start < count; start += 8192) {
+        stop.check();
+        const auto end = std::min(start + 8192,count);
+        for (std::size_t i = start; i < end; ++i) {
+            const auto* src = packed.data() + channels*i;
+            auto* dst = image.samples.data() + 4*i;
+            dst[0] = scale(src[0]);
+            dst[1] = channels == 1 ? dst[0] : scale(src[1]);
+            dst[2] = channels == 1 ? dst[0] : scale(src[2]);
+            dst[3] = channels == 4 ? scale(src[3]) : 65535;
+        }
+    }
+}
 Image decodeJpeg(ByteView data,const Info& info,const Stop& stop) {
     Bytes clean;
     if (info.jpegDqtPadding) {
@@ -182,25 +198,25 @@ Image decodeJpeg(ByteView data,const Info& info,const Stop& stop) {
     const auto channels = info.cmyk ? 4 : info.colorChannels;
     const auto format = info.cmyk ? TJPF_CMYK : info.colorChannels == 1 ? TJPF_GRAY : TJPF_RGB;
     const auto count = pixelCount(info.size);
-    const auto unpack = [&](const auto& buffer) {
-        for (std::size_t i = 0; i < count; ++i) {
-            if ((i & 8191) == 0) stop.check();
-            for (unsigned c = 0; c < 3; ++c) result.samples[i*4+c] = expand(buffer[i*channels+c%channels],info.bits);
-            result.samples[i*4+3] = info.cmyk ? expand(buffer[i*channels+3],info.bits) : 65535;
-        }
+    const auto unpack = [&](const auto& buffer,auto scale) {
+        if (channels == 1) unpackJpeg<1>(buffer,result,scale,stop);
+        else if (channels == 3) unpackJpeg<3>(buffer,result,scale,stop);
+        else unpackJpeg<4>(buffer,result,scale,stop);
     };
+    const auto scale = [&](unsigned sample) { return expand(sample,info.bits); };
     if (info.bits <= 8) {
         Bytes decoded(count*channels);
         tjCheck(handle.get(),tj3Decompress8(handle.get(),data.data(),data.size(),decoded.data(),0,format));
-        unpack(decoded);
+        if (info.bits == 8) unpack(decoded,[](Byte v) { return std::uint16_t(v * 257u); });
+        else unpack(decoded,scale);
     } else if (info.bits <= 12) {
         std::vector<short> decoded(count*channels);
         tjCheck(handle.get(),tj3Decompress12(handle.get(),data.data(),data.size(),decoded.data(),0,format));
-        unpack(decoded);
+        unpack(decoded,scale);
     } else {
         std::vector<unsigned short> decoded(count*channels);
         tjCheck(handle.get(),tj3Decompress16(handle.get(),data.data(),data.size(),decoded.data(),0,format));
-        unpack(decoded);
+        unpack(decoded,scale);
     }
     return result;
 }

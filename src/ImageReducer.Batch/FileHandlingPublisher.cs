@@ -13,7 +13,7 @@ public sealed class SafeFilePublisher : IAsyncDisposable
     private readonly bool preserveFolderTimes;
     private readonly DestinationRecycler destinationRecycler;
     private readonly Dictionary<string, InventoryItem> approvedItems;
-    private readonly HashSet<FileIdentity> sourceIdentities;
+    private readonly ConcurrentDictionary<FileIdentity, byte> sourceIdentities = new();
     private readonly Dictionary<string, InventoryItem[]> groups;
     private readonly Dictionary<string, DirectorySnapshot> sourceFolders;
     private readonly Dictionary<string, DirectorySnapshot> sourceRelativeFolders;
@@ -37,13 +37,38 @@ public sealed class SafeFilePublisher : IAsyncDisposable
         this.preserveFolderTimes = preserveFolderTimes;
         this.destinationRecycler = destinationRecycler;
         approvedItems = inventory.Items.ToDictionary(x => x.FilePath, StringComparer.Ordinal);
-        sourceIdentities = inventory.Items.Select(i => i.Snapshot?.Identity).OfType<FileIdentity>().ToHashSet();
+        foreach (var identity in inventory.Items.Select(i => i.Snapshot?.Identity).OfType<FileIdentity>())
+            sourceIdentities.TryAdd(identity, 0);
         groups = inventory.Items.Where(x => x.GroupId is not null).GroupBy(x => x.GroupId!, StringComparer.Ordinal)
             .ToDictionary(x => x.Key, x => x.ToArray(), StringComparer.Ordinal);
         sourceFolders = inventory.Directories.DistinctBy(x => x.Path).ToDictionary(x => x.Path, StringComparer.Ordinal);
         sourceRelativeFolders = inventory.Directories.GroupBy(x => x.RelativePath, StringComparer.Ordinal).Where(x => x.Count() == 1)
             .ToDictionary(x => x.Key, x => x.First(), StringComparer.Ordinal);
     }
+
+    internal async Task RegisterAsync(InventorySnapshot part, CancellationToken ct)
+    {
+        await gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            foreach (var item in part.Items)
+            {
+                approvedItems.Add(item.FilePath, item);
+                if (item.Snapshot?.Identity is { } identity) sourceIdentities.TryAdd(identity, 0);
+            }
+            foreach (var group in part.Items.Where(x => x.GroupId is not null).GroupBy(x => x.GroupId!, StringComparer.Ordinal))
+                groups.Add(group.Key, group.ToArray());
+            foreach (var directory in part.Directories) sourceFolders.TryAdd(directory.Path, directory);
+            foreach (var group in part.Directories.GroupBy(x => x.RelativePath, StringComparer.Ordinal).Where(x => x.Count() == 1))
+                sourceRelativeFolders.Add(group.Key, group.First());
+        }
+        finally { gate.Release(); }
+    }
+
+    internal DestinationCollision ProtectApprovedSource(DestinationCollision collision) =>
+        collision.Existing?.Identity is { } identity && sourceIdentities.ContainsKey(identity)
+            ? collision with { OverwriteUnavailable = "The destination shares a file identity with an approved source." }
+            : collision;
 
     public static Task<IReadOnlyList<InventoryIssue>> RecoverAsync(string journalDirectory, CancellationToken ct = default) =>
         FileJournal.RecoverAsync(FilePaths.Normalize(journalDirectory), ct);
@@ -542,7 +567,7 @@ public sealed class SafeFilePublisher : IAsyncDisposable
         try
         {
             existing = await FileSnapshot.CaptureAsync(target, ct).ConfigureAwait(false);
-            if (existing.Identity is { } identity && sourceIdentities.Contains(identity))
+            if (existing.Identity is { } identity && sourceIdentities.ContainsKey(identity))
                 reason = "The destination shares a file identity with an approved source.";
             else
             {

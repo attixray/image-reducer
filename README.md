@@ -17,10 +17,10 @@ Both distributions include the .NET runtime. Public downloads and in-app updates
 
 ## Resize your first batch
 
-1. Under **Sources**, add files or folders. Use **Filter files** and **Formats** to narrow the list by name and extension. **Include only shown files** sets the conversion selection to the visible matches. **Include all** applies to the whole source list. Use **Include subfolders** to control scanning.
+1. Under **Sources**, add files or folders. Use **Filter files** and **Formats** to narrow the list by name and extension. **Include only shown files** sets the conversion selection to the visible matches. **Include all** applies to the current filtered list. Use **Include subfolders** to control scanning.
 2. Pick a profile under **Processing rules**. Select **Copy** and a destination folder to keep the originals while you try the app.
 3. Select a photo and choose **Compare output quality**. The preview uses the current profile and shows the measured sizes and dimensions for both files. Choose **Fit** for the full images, use **1:1** for pixel inspection, or scroll to zoom and drag to pan. Hold the comparison button beneath the output to see a full-resolution encode when one is available.
-4. Choose **Start conversion…** to open **Review changes**. Check the planned operations and their possible effects, then choose **Accept and start conversion**.
+4. Choose **Start conversion…** to open **Review changes** while the selected files are scanned. Review the possible effects and choose **Accept and start conversion** at any time. Approval covers the full checked selection. Already checked files enter conversion first. The remaining files are checked just before conversion in batches of up to 64, keeping related files together.
 5. During the run, you can pause and resume. At the end, open the output folder with **Reveal results in File Explorer** or export a CSV of per-file outcomes, sizes, and reasons.
 
 ### Compare the output
@@ -69,6 +69,10 @@ Enable **File handling → Fix mismatched file extensions** to use the detected 
 
 In **Preferences**, set the input and output folders independently. For example, remember the last input folder so you can work through different albums, and select a fixed output folder for your converted copies. You can override the destination for the current session under **File handling**.
 
+Click the **Sources** or **File handling** header to collapse or expand that panel. Both panels remember their last state by default. In **Preferences**, turn off either panel's setting to have it start expanded.
+
+![Preferences showing separate controls for remembering the Sources and File handling panel states](docs/images/preferences.png)
+
 Select **Limit max usable CPU cores** and type the maximum number of logical processors to share across image workers during scanning, output previews, and conversion. The cap is off by default. During foreground conversion, several photos can run at once when memory allows. JPEG XL can also use multiple threads on one photo. **Background mode** processes one file at a time on a single codec thread at below-normal priority. **Prevent idle sleep during conversion** is also available.
 
 ## Build from source
@@ -102,7 +106,7 @@ $version = ([xml](Get-Content Directory.Build.props -Raw)).Project.PropertyGroup
 ./scripts/Build-Installer.ps1 -Version $version -SkipNativeBuild
 ```
 
-The output is in `artifacts/velopack/<version>/`. Tag the source commit as `v<version>` and attach the installer, portable ZIP, `releases.win-x64.json` and its referenced full `.nupkg` to the GitHub release. Once the new release is available, remove superseded `Setup.exe` downloads from older releases. Keep their portable archives, update packages, feeds and source tags. Keep the package ID and channel stable and increment the version for each update. The notice in a published distribution points recipients to that tag. For a local build without a published tag, add `-LocalBuild` to keep the source link at the repository home page.
+The output is in `artifacts/velopack/<version>/`. Tag the source commit as `v<version>` and attach the installer, portable ZIP, `releases.win-x64.json` and its referenced full `.nupkg` to the GitHub release. Verify the newest release and full update package before removing superseded releases. Keep their source tags so license notices still point to the matching source. Keep the package ID and channel stable and increment the version for each update. The notice in a published distribution points recipients to that tag. For a local build without a published tag, add `-LocalBuild` to keep the source link at the repository home page.
 
 ## Verify the build
 

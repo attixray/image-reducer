@@ -19,7 +19,9 @@ namespace ImageReducer.App;
 internal sealed partial class MainWindow
 {
     private const int SourceRowHeight = 32;
+    private const double SourceMinimumHeightScale = 1.2;
     private ListBox? _sourceList;
+    private Control? _sourceViewport;
     private int _shownSourceCount;
     private string _sourceFilter = "";
     private HashSet<ImageKind>? _sourceFormats;
@@ -37,7 +39,13 @@ internal sealed partial class MainWindow
         var addFiles = ActionButton(T("Add files"), BrowseFilesAsync, icon: "plus");
         addFiles.HotKey = new KeyGesture(Key.O, KeyModifiers.Control);
         _sourceBody = Stack(10);
-        var panel = Surface(Stack(13, Across(SectionTitle(T("Sources"), "image"), Row(6, addFolder, addFiles)), _sourceBody));
+        var panel = WorkspacePanel(T("Sources"), "image", _sourceBody, _sourcesExpanded, expanded =>
+        {
+            _sourcesExpanded = expanded;
+            if (!_state.RememberSourcesPanelState) return Task.CompletedTask;
+            _state.SourcesPanelExpanded = expanded;
+            return PersistAsync();
+        }, Row(6, addFolder, addFiles));
         DragDrop.SetAllowDrop(panel, true);
         panel.AddHandler(DragDrop.DragOverEvent, (_, args) =>
         {
@@ -59,6 +67,7 @@ internal sealed partial class MainWindow
         if (_sourceBody is null) return;
         _previewButton = null;
         _sourceList = null;
+        _sourceViewport = null;
         _sourceBody.Children.Clear();
         if (_sources.Count == 0)
         {
@@ -74,8 +83,8 @@ internal sealed partial class MainWindow
             var empty = Row(12, icon, Stack(3, heading, note));
             empty.HorizontalAlignment = HorizontalAlignment.Center;
             empty.VerticalAlignment = VerticalAlignment.Center;
-            var well = new Border { Background = _colors.Subtle, CornerRadius = new CornerRadius(7), Child = empty, MinHeight = 100 };
-            _sourceBody.Children.Add(well);
+            var well = new Border { Background = _colors.Subtle, CornerRadius = new CornerRadius(7), Child = empty };
+            _sourceBody.Children.Add(SourceViewport(well, 100));
             _sourceBody.Children.Add(Hint(T("JPEG, WebP, PNG, JPEG XL, HEIC / HEIF and AVIF can be processed. Other files follow File handling.")));
             return;
         }
@@ -101,14 +110,16 @@ internal sealed partial class MainWindow
         _sourceBody.Children.Add(chips);
         if (_inventoryLoading)
         {
-            _sourceBody.Children.Add(new ProgressBar { IsIndeterminate = true, Height = 3 });
-            _sourceBody.Children.Add(Hint(T("Listing source files…")));
+            _sourceBody.Children.Add(SourceViewport(Stack(10, new ProgressBar { IsIndeterminate = true, Height = 3 },
+                Hint(T("Listing source files…")))));
             return;
         }
         if (!string.IsNullOrEmpty(_inventoryIssue)) _sourceBody.Children.Add(Hint(_inventoryIssue));
         if (_inventory.Count == 0)
         {
-            _sourceBody.Children.Add(Hint(T("No files are currently visible in these sources.")));
+            var note = Hint(T("No files are currently visible in these sources."));
+            note.VerticalAlignment = VerticalAlignment.Top;
+            _sourceBody.Children.Add(SourceViewport(new Border { Child = note }));
             return;
         }
 
@@ -120,7 +131,7 @@ internal sealed partial class MainWindow
         var list = new ListBox
         {
             AutoScrollToSelectedItem = false, Background = Brushes.Transparent, BorderThickness = new Thickness(0),
-            Padding = new Thickness(0), Height = 2 * SourceRowHeight,
+            Padding = new Thickness(0),
             ItemsPanel = new FuncTemplate<Panel?>(() => new VirtualizingStackPanel())
         };
         _sourceList = list;
@@ -160,7 +171,8 @@ internal sealed partial class MainWindow
         };
         var empty = Hint(T("No files match the filter."));
         empty.Margin = new Thickness(8, 7);
-        body.Children.Add(Stack(0, header, list, empty));
+        empty.VerticalAlignment = VerticalAlignment.Top;
+        body.Children.Add(Stack(0, header, SourceViewport(new Grid { Children = { list, empty } })));
         var totals = Text(null, 12, FontWeight.SemiBold, muted: true, wrap: true);
         IReadOnlyList<SourceFile> shown = [];
         var includeShown = ActionButton(T("Include only shown files"), () =>
@@ -348,18 +360,25 @@ internal sealed partial class MainWindow
         });
     }
 
-    private void FitSourceRows(Control card, double availableHeight)
+    private Control SourceViewport(Control content, double minimumHeight = 2 * SourceRowHeight)
     {
-        if (_sourceList is not { IsVisible: true, IsArrangeValid: true } list || list.Bounds.Height <= 0) return;
-        var rowSpace = availableHeight - (card.Bounds.Height - list.Bounds.Height);
-        var count = _shownSourceCount;
-        var rows = Math.Clamp(Math.Floor(rowSpace / SourceRowHeight), Math.Min(2, count), count);
-        var height = rows * SourceRowHeight;
-        if (list.Height == height) return;
+        content.MinHeight = minimumHeight;
+        content.Height = minimumHeight;
+        _sourceViewport = content;
+        return content;
+    }
+
+    private void FitSourceHeight(Control card, double availableHeight)
+    {
+        if (_sourceViewport is not { IsArrangeValid: true } viewport || viewport.Bounds.Height <= 0) return;
+        var chrome = card.Bounds.Height - viewport.Bounds.Height;
+        var minimum = (chrome + viewport.MinHeight) * SourceMinimumHeightScale;
+        var height = Math.Max(availableHeight, minimum) - chrome;
+        if (Math.Abs(viewport.Height - height) < 0.5) return;
         Dispatcher.UIThread.Post(() =>
         {
-            if (ReferenceEquals(list, _sourceList) && list.IsVisible && _shownSourceCount == count && list.Height != height)
-                list.Height = height;
+            if (_sourcesExpanded && ReferenceEquals(viewport, _sourceViewport) && Math.Abs(viewport.Height - height) >= 0.5)
+                viewport.Height = height;
         }, DispatcherPriority.Loaded);
     }
 

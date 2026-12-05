@@ -170,6 +170,24 @@ def run(binary, root, ffmpeg=None, cmyk_icc=None):
         for name in (out["sourcePreview"],reversible["preview"]):
             with Image.open(stage / name) as preview:
                 assert preview.size == (360, 640) and ("srgb" in preview.info or "icc_profile" in preview.info), preview.info
+        original_only = worker.request("validateOriginal", source=jpeg, profile={"outputFormat": "jxl"})
+        assert original_only["ok"] and original_only["sourceInfo"] == out["sourceInfo"] and original_only["candidates"] == [], original_only
+        preview_dir = root / "unchanged-preview"
+        preview_dir.mkdir()
+        original_preview = worker.request("validateOriginal", source=jpeg, stage=preview_dir, renderPreview=True,
+                                          profile={"outputFormat": "jxl"})
+        assert original_preview["ok"] and original_preview["candidates"] == [], original_preview
+        assert list(preview_dir.iterdir()) == [preview_dir / original_preview["sourcePreview"]]
+        assert (preview_dir / original_preview["sourcePreview"]).read_bytes() == (stage / out["sourcePreview"]).read_bytes()
+        truncated = root / "incomplete-scan.jpg"
+        truncated.write_bytes(first[:-16])
+        assert worker.request("inspect", source=truncated)["ok"]
+        assert not worker.request("validateOriginal", source=truncated)["ok"]
+        gray_jpeg = root / "gray.jpg"
+        image.convert("L").save(gray_jpeg, quality=91)
+        gray_result, gray_stage = worker.encode(gray_jpeg, preview=True, outputFormat="original")
+        with Image.open(gray_jpeg) as gray_source, Image.open(gray_stage / gray_result["sourcePreview"]) as gray_preview:
+            assert gray_preview.convert("RGB").tobytes() == gray_source.convert("RGB").tobytes()
         restore, _ = worker.encode(reversible["file"], codec_threads=3, outputFormat="jpeg", forceFormat=True)
         restored = candidate(restore, "restored")
         assert restored and restored["file"].read_bytes() == first, restore

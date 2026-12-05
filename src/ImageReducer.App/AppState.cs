@@ -51,6 +51,10 @@ internal sealed class AppState
     public string Theme { get; set; } = "system";
     public bool RememberInputFolder { get; set; } = true;
     public bool RememberOutputFolder { get; set; } = true;
+    public bool RememberSourcesPanelState { get; set; } = true;
+    public bool RememberFileHandlingPanelState { get; set; } = true;
+    public bool SourcesPanelExpanded { get; set; } = true;
+    public bool FileHandlingPanelExpanded { get; set; } = true;
     public string? FixedInputFolder { get; set; }
     public string? FixedOutputFolder { get; set; }
     public string LastMode { get; set; } = "copy";

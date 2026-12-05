@@ -130,6 +130,8 @@ public sealed record BatchProgress(string Stage, int Done, int Total, string Pat
 {
     public BatchSizeStatistics? Sizes { get; init; }
     public string? OriginalPreview { get; init; }
+    public long? TotalInputBytes { get; init; }
+    public bool ScanInProgress { get; init; }
 }
 public sealed record BatchSizeStatistics(long ProcessedInputBytes, long OutputBytes, double? AverageRelativeOutputSize);
 public sealed record PlanRiskGroup(string Title, IReadOnlyList<PlanRow> Rows);
@@ -158,14 +160,20 @@ public sealed class BatchPlan
     internal IReadOnlyDictionary<string, ImageInspection> Images { get; }
     internal int Consumed;
     internal bool SampleOnly { get; set; }
+    internal bool OwnedByReview { get; init; }
     internal string[] RetriedSources { get; init; } = [];
 
     internal BatchPlan(BatchSettings settings, ProcessingProfile profile, InventorySnapshot inventory,
-        IReadOnlyDictionary<string, ImageInspection> images, List<PlanRow> rows, List<string> risks)
+        IReadOnlyDictionary<string, ImageInspection> images, List<PlanRow> rows, List<string> risks, bool buildRiskGroups = true)
     {
         Settings = settings; Profile = profile; Inventory = inventory; Images = images;
         Rows = rows.AsReadOnly(); Risks = risks.AsReadOnly();
         TotalInputBytes = rows.Where(row => row.Action is "Process" or "Transfer" or "Keep" or "Rename").Sum(row => row.Bytes);
+        if (!buildRiskGroups)
+        {
+            RiskGroups = [];
+            return;
+        }
         var groups = new List<PlanRiskGroup>();
         void Add(string title, Func<PlanRow, bool> applies)
         {

@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Threading.Channels;
 using ImageReducer.Batch.Files;
 
 namespace ImageReducer.Batch;
@@ -9,7 +10,8 @@ public sealed partial class BatchEngine
         FileSnapshot VerifiedSource);
     private sealed record Prepared(PublicationRequest? Request, ResultRow? Result, string Explanation);
     private sealed record EarlyConflict(string Target, DestinationApproval? Approval, string? SkipReason);
-    private sealed record ScheduledGroup(int Index, InventoryItem[] Members, long Memory, bool UsesCodec, bool UsesJxl);
+    private sealed record ScheduledGroup(int Index, InventoryItem[] Members, BatchPlan Plan,
+        Dictionary<string, PlanRow> Rows, long Memory, bool UsesCodec, bool UsesJxl);
     private sealed record CheckedGroup(ScheduledGroup Work, Task<EarlyConflict?> Check);
     private sealed record ActiveGroup(ScheduledGroup Work, WorkerClient Worker, long Memory, int CodecThreads,
         Task WaitingForCollision, Task<List<ResultRow>> Completion);
@@ -24,33 +26,62 @@ public sealed partial class BatchEngine
         Func<CancellationToken, Task<bool>>? confirmPermanentOverwrite = null)
     {
         if (!approved || plan.SampleOnly) throw new InvalidOperationException("Review and approve the batch before running it.");
+        if (plan.OwnedByReview) throw new InvalidOperationException("Run the review that owns this plan.");
         if (Interlocked.Exchange(ref plan.Consumed, 1) != 0) throw new InvalidOperationException("This approval has already been used. Review a new plan.");
-        return Task.Run(() => RunCoreAsync(plan, progress, ct, control, resolveCollision, confirmPermanentOverwrite));
+        var ready = Channel.CreateUnbounded<BatchPlan?>();
+        ready.Writer.TryWrite(plan);
+        ready.Writer.Complete();
+        return Task.Run(() => RunCoreAsync(plan.Settings, plan.Profile, ready.Reader, null, progress, ct, control, resolveCollision, confirmPermanentOverwrite));
     }
 
-    private async Task<BatchReport> RunCoreAsync(BatchPlan plan, IProgress<BatchProgress>? progress, CancellationToken cancellationToken,
+    public Task<BatchReport> RunAsync(BatchReview review, bool approved, IProgress<BatchProgress>? progress, CancellationToken ct,
+        BatchRunControl? control = null, Func<DestinationCollision, CancellationToken, Task<DestinationCollisionChoice>>? resolveCollision = null,
+        Func<CancellationToken, Task<bool>>? confirmPermanentOverwrite = null)
+    {
+        if (!approved) throw new InvalidOperationException("Review and approve the batch before running it.");
+        if (Interlocked.Exchange(ref review.Consumed, 1) != 0) throw new InvalidOperationException("This approval has already been used. Review a new plan.");
+        return Task.Run(async () =>
+        {
+            try
+            {
+                return await RunCoreAsync(review.Settings, review.Profile, review.Ready, review, progress, ct, control,
+                    resolveCollision, confirmPermanentOverwrite);
+            }
+            finally
+            {
+                review.CancelInspection();
+                await ((Task)review.Plan).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            }
+        });
+    }
+
+    private async Task<BatchReport> RunCoreAsync(BatchSettings settings, ProcessingProfile profile,
+        ChannelReader<BatchPlan?> plans, BatchReview? review, IProgress<BatchProgress>? progress, CancellationToken cancellationToken,
         BatchRunControl? control, Func<DestinationCollision, CancellationToken, Task<DestinationCollisionChoice>>? resolveCollision,
         Func<CancellationToken, Task<bool>>? confirmPermanentOverwrite)
     {
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var ct = stop.Token;
+        using var onStopInspection = review is null ? default : ct.Register(review.CancelInspection);
         DestinationCollisionChoice? remainingCollisions = null;
         bool? permanentOverwriteApproved = null;
         using var collisionGate = new SemaphoreSlim(1);
-        using var cpuLimit = WorkerCpuLimit.Create(plan.Settings.MaxCpuCores);
+        using var cpuLimit = WorkerCpuLimit.Create(settings.MaxCpuCores);
         var results = new List<ResultRow>();
-        using var sleep = new SleepRequest(plan.Settings.PreventSleep);
+        using var sleep = new SleepRequest(settings.PreventSleep);
         Directory.CreateDirectory(_journalFolder);
-        await using var publisher = new SafeFilePublisher(plan.Inventory, Path.Combine(_journalFolder, Guid.NewGuid().ToString("N") + ".jsonl"),
-            plan.Profile.PreserveFileTimes, plan.Profile.PreserveFolderTimes, _destinationRecycler);
-        var selected = plan.Rows.Take(plan.Inventory.Items.Count).ToDictionary(x => x.Path);
-        long memoryBudget = WorkerMemoryBudget.Get(plan.Settings.Background);
-        int cpuBudget = WorkerCpuBudget(plan.Settings, cpuLimit);
+        var scope = new InventorySnapshot(settings.Sources, settings.OutputFolder, [], [], []) { MetadataOnlyReview = true };
+        await using var publisher = new SafeFilePublisher(scope, Path.Combine(_journalFolder, Guid.NewGuid().ToString("N") + ".jsonl"),
+            profile.PreserveFileTimes, profile.PreserveFolderTimes, _destinationRecycler);
+        long memoryBudget = WorkerMemoryBudget.Get(settings.Background);
+        int cpuBudget = WorkerCpuBudget(settings, cpuLimit);
         // Reserve room for reused worker processes as the mix of image sizes changes during the run.
         int concurrency = Math.Min(cpuBudget, Math.Max(1, (int)(memoryBudget / (256L << 20))));
-        var groups = plan.Inventory.Items.GroupBy(x => (x.GroupId != null, x.GroupId ?? x.FilePath))
-            .Select((group, index) => EstimateGroup(index, group.ToArray(), plan, selected, memoryBudget)).ToArray();
-        var completedGroups = new List<ResultRow>?[groups.Length];
+        var groups = new List<ScheduledGroup>();
+        var completedGroups = new List<List<ResultRow>?>();
+        var issues = new List<InventoryIssue>();
+        var allInputsRegistered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<bool>? morePlans = plans.WaitToReadAsync(ct).AsTask();
         var workers = new List<WorkerClient>(concurrency);
         var idleWorkers = new Stack<WorkerClient>(concurrency);
         var active = new List<ActiveGroup>(concurrency);
@@ -68,13 +99,19 @@ public sealed partial class BatchEngine
         var progressLock = new object();
         string currentPath = "";
         int finished = 0;
-        long processedInputBytes = 0, outputBytes = 0;
+        int totalRows = 0;
+        long processedInputBytes = 0, outputBytes = 0, totalInputBytes = 0;
         double relativeSizeSum = 0;
         int imageCount = 0;
         bool canceled = false;
-        void Report(string stage, int done, string path) => progress?.Report(new(stage, done, plan.Rows.Count, path)
+        bool inspecting = review is not null;
+        bool inspectionDeferred = false;
+        bool inputCountKnown = false;
+        void Report(string stage, int done, string path) => progress?.Report(new(stage, done, inputCountKnown ? totalRows : 0, path)
         {
-            Sizes = new(processedInputBytes, outputBytes, imageCount > 0 ? relativeSizeSum / imageCount : null)
+            Sizes = new(processedInputBytes, outputBytes, imageCount > 0 ? relativeSizeSum / imageCount : null),
+            TotalInputBytes = totalInputBytes,
+            ScanInProgress = !canceled && inspecting
         });
 
         // A prompt can come from the encoding preflight or the publisher. Both use the same run-local policy.
@@ -103,25 +140,30 @@ public sealed partial class BatchEngine
         async Task<DestinationReplacement?> ApproveReplacementAsync(DestinationCollision collision, CancellationToken token)
         {
             await collisionGate.WaitAsync(token);
-            try { return await ChooseReplacementAsync(collision, token); }
+            try
+            {
+                // A destination can alias a source that is still being inspected.
+                await allInputsRegistered.Task.WaitAsync(token);
+                return await ChooseReplacementAsync(publisher.ProtectApprovedSource(collision), token);
+            }
             finally { collisionGate.Release(); }
         }
 
         Task<EarlyConflict?> CheckBeforeProcessingAsync(ScheduledGroup group)
         {
-            if (plan.Settings.Mode == "move" && !plan.Settings.PermanentDelete)
+            if (settings.Mode == "move" && !settings.PermanentDelete)
             {
                 foreach (var file in group.Members)
-                    if (selected[file.FilePath].Action is "Process" or "Transfer" &&
+                    if (group.Rows[file.FilePath].Action is "Process" or "Transfer" &&
                         WindowsRecycle.MoveUnavailableReason(file.FilePath) is { } reason)
                         return Task.FromResult<EarlyConflict?>(new(file.FilePath, null, reason + " Nothing was written."));
             }
             return group.Members.Length == 1
-                ? CheckBeforeEncodingAsync(group.Members[0], selected[group.Members[0].FilePath])
+                ? CheckBeforeEncodingAsync(group.Plan, group.Members[0], group.Rows[group.Members[0].FilePath])
                 : Task.FromResult<EarlyConflict?>(null);
         }
 
-        async Task<EarlyConflict?> CheckBeforeEncodingAsync(InventoryItem item, PlanRow row)
+        async Task<EarlyConflict?> CheckBeforeEncodingAsync(BatchPlan plan, InventoryItem item, PlanRow row)
         {
             if (row.Action != "Process" || item.Snapshot is not { } source || !plan.Images.TryGetValue(row.Path, out var image))
                 return null;
@@ -143,6 +185,7 @@ public sealed partial class BatchEngine
             await collisionGate.WaitAsync(ct);
             try
             {
+                await allInputsRegistered.Task.WaitAsync(ct);
                 if (FilePaths.Attributes(first) is null || twoNames && FilePaths.Attributes(original!) is null) return null;
                 const string skipped = "Destination conflict skipped before encoding. Existing file and source retained.";
                 if (remainingCollisions == DestinationCollisionChoice.SkipAll || resolveCollision is null) return new(first, null, skipped);
@@ -165,6 +208,66 @@ public sealed partial class BatchEngine
         {
             while (!ct.IsCancellationRequested)
             {
+                if (morePlans is { IsCompleted: true })
+                {
+                    if (await morePlans)
+                    {
+                        for (int count = 0; count < 8 && plans.TryRead(out var part); count++)
+                        {
+                            if (part is null)
+                            {
+                                morePlans = null;
+                                inspectionDeferred = true;
+                                lock (progressLock)
+                                {
+                                    inspecting = false;
+                                    Report("Processing", finished, currentPath);
+                                }
+                                break;
+                            }
+                            await publisher.RegisterAsync(part.Inventory, ct);
+                            var rows = part.Rows.Take(part.Inventory.Items.Count).ToDictionary(x => x.Path);
+                            foreach (var group in part.Inventory.Items.GroupBy(x => (x.GroupId != null, x.GroupId ?? x.FilePath)))
+                            {
+                                groups.Add(EstimateGroup(groups.Count, group.ToArray(), part, rows, memoryBudget));
+                                completedGroups.Add(null);
+                            }
+                            issues.AddRange(part.Inventory.Issues);
+                            lock (progressLock)
+                            {
+                                totalRows += part.Rows.Count;
+                                totalInputBytes += part.TotalInputBytes;
+                            }
+                        }
+                        if (!inspectionDeferred) morePlans = plans.WaitToReadAsync(ct).AsTask();
+                    }
+                    else
+                    {
+                        if (review is not null)
+                        {
+                            try { await review.Plan; }
+                            catch (OperationCanceledException) when (review.Plan.IsCanceled)
+                            {
+                                stop.Cancel();
+                                break;
+                            }
+                            catch (Exception ex) when (review.Plan.IsFaulted)
+                            {
+                                issues.Add(new InventoryIssue("", "The remaining files could not be scanned. " + ex.Message));
+                                stop.Cancel();
+                                break;
+                            }
+                        }
+                        lock (progressLock)
+                        {
+                            morePlans = null;
+                            inspecting = false;
+                            inputCountKnown = true;
+                            Report("Processing", finished, currentPath);
+                        }
+                        allInputsRegistered.SetResult();
+                    }
+                }
                 for (int i = active.Count - 1; i >= 0; i--)
                 {
                     var done = active[i];
@@ -182,7 +285,7 @@ public sealed partial class BatchEngine
                     completedGroups[publication.Index] = await publication.Completion;
                 }
 
-                if (control?.IsPaused != true)
+                if (!inspecting && control?.IsPaused != true)
                 {
                     long minimumMemory = 0;
                     int codecGroups = 0;
@@ -197,7 +300,7 @@ public sealed partial class BatchEngine
                                 nextChecked = checkingConflicts.Dequeue();
                             else
                             {
-                                if (next == groups.Length) break;
+                                if (next == groups.Count) break;
                                 var group = groups[next++];
                                 var check = CheckBeforeProcessingAsync(group);
                                 if (!check.IsCompleted)
@@ -237,9 +340,10 @@ public sealed partial class BatchEngine
                         long memory = work.Memory + Math.Max(0, codecThreads - 1) * ExtraCodecThreadMemory;
                         if (!idleWorkers.TryPop(out var worker))
                         {
-                            worker = new WorkerClient(plan.Settings.Background, plan.RetriedSources, cpuLimit);
+                            worker = new WorkerClient(settings.Background, cpuLimit: cpuLimit);
                             workers.Add(worker);
                         }
+                        worker.RememberRetries(work.Plan.RetriedSources);
                         var parked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                         active.Add(new(work, worker, memory, codecThreads, parked.Task, ProcessGroupAsync(checkedGroup, worker, codecThreads, parked)));
                         freeMemory -= memory;
@@ -248,9 +352,24 @@ public sealed partial class BatchEngine
                     ready.Clear();
                 }
 
-                bool moreWork = next < groups.Length || nextChecked is not null || interruptedDispatch.Count > 0 || checkingConflicts.Count > 0;
+                bool undispatched = next < groups.Count || nextChecked is not null || interruptedDispatch.Count > 0;
+                // Parked collision prompts are not converting files. Keep the unblocked queue moving.
+                if (inspectionDeferred && !undispatched && active.Count == 0 && control?.IsPaused != true && !ct.IsCancellationRequested)
+                {
+                    inspectionDeferred = false;
+                    morePlans = plans.WaitToReadAsync(ct).AsTask();
+                    lock (progressLock)
+                    {
+                        inspecting = true;
+                        Report("Processing", finished, "");
+                    }
+                    review!.InspectNextBatch();
+                }
+
+                bool moreWork = undispatched || checkingConflicts.Count > 0 || morePlans is not null || inspectionDeferred;
                 if (!moreWork && active.Count == 0 && waitingToPublish.Count == 0) break;
                 var pending = new List<Task> { canceledSignal.Task };
+                if (morePlans is not null) pending.Add(morePlans);
                 foreach (var running in active)
                 {
                     pending.Add(running.Completion);
@@ -259,17 +378,18 @@ public sealed partial class BatchEngine
                 if (waitingToPublish.TryPeek(out var parkedPublication)) pending.Add(parkedPublication.Completion);
                 if (control?.ResumeSignal is { } resume)
                 {
-                    if (active.Count == 0 && waitingToPublish.Count == 0) Report("Paused", finished, "");
+                    if (!inspecting && active.Count == 0 && waitingToPublish.Count == 0) Report("Paused", finished, "");
                     pending.Add(resume);
                 }
-                else if (active.Count == 0 && (next < groups.Length || nextChecked is not null || interruptedDispatch.Count > 0))
+                else if (!inspecting && active.Count == 0 && undispatched)
                     continue;
-                else if (nextChecked is null && active.Count < concurrency && checkingConflicts.TryPeek(out var preflight))
+                else if (!inspecting && nextChecked is null && active.Count < concurrency && checkingConflicts.TryPeek(out var preflight))
                     pending.Add(preflight.Check);
                 await Task.WhenAny(pending);
             }
             canceled = ct.IsCancellationRequested;
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { canceled = true; }
         finally
         {
             // Cancel pending prompts on failure and let in-flight publications reconcile before finalizing the journal.
@@ -290,8 +410,8 @@ public sealed partial class BatchEngine
                     foreach (var worker in workers) await worker.DisposeAsync();
                     foreach (var group in completedGroups)
                         if (group is not null) results.AddRange(group);
-                    var final = await publisher.FinalizeAsync(plan.Settings.RemoveEmptyFolders && plan.Settings.Mode != "copy",
-                        plan.Profile.PreserveFolderTimes, CancellationToken.None);
+                    var final = await publisher.FinalizeAsync(settings.RemoveEmptyFolders && settings.Mode != "copy",
+                        profile.PreserveFolderTimes, CancellationToken.None);
                     results.AddRange(final.Issues.Select(i => new ResultRow(i.Path, null, "Warning", i.Reason, 0, 0, 0)));
                 }
             }
@@ -299,16 +419,18 @@ public sealed partial class BatchEngine
         if (canceled)
         {
             var done = results.Select(r => r.Path).ToHashSet(StringComparer.Ordinal);
-            results.AddRange(plan.Inventory.Items.Where(i => !done.Contains(i.FilePath)).Select(i =>
+            results.AddRange(groups.SelectMany(g => g.Members).Where(i => !done.Contains(i.FilePath)).Select(i =>
                 new ResultRow(i.FilePath, null, "Canceled", "Canceled before publication.", i.Bytes, 0, 0)));
         }
-        results.AddRange(plan.Inventory.Issues.Select(i => new ResultRow(i.Path, null, "Skipped", i.Reason, 0, 0, 0)));
-        Report(canceled ? "Canceled" : "Complete", canceled ? finished : plan.Rows.Count, "");
+        results.AddRange(issues.Select(i => new ResultRow(i.Path, null, "Skipped", i.Reason, 0, 0, 0)));
+        Report(canceled ? "Canceled" : "Complete", canceled ? finished : totalRows, "");
         return new(results.AsReadOnly(), canceled);
 
         async Task<List<ResultRow>> ProcessGroupAsync(CheckedGroup group, WorkerClient worker, int codecThreads, TaskCompletionSource parked)
         {
             var members = group.Work.Members;
+            var plan = group.Work.Plan;
+            var selected = group.Work.Rows;
             var completed = new List<ResultRow>(members.Length);
             using var directory = new TemporaryDirectory();
             var prepared = new List<Prepared>(members.Length);
@@ -411,7 +533,9 @@ public sealed partial class BatchEngine
     private static int WorkerCpuBudget(BatchSettings settings, WorkerCpuLimit? cpuLimit) =>
         settings.Background ? 1 : cpuLimit?.CpuCount ?? Environment.ProcessorCount;
 
-    private static bool UsesJxl(PlanRow row, ProcessingProfile profile) => row.Kind == "jxl" || profile.OutputFormat == "jxl";
+    private static bool CanEncode(PlanRow row) => row.Action == "Process" && row.ConvertedName is not null;
+
+    private static bool UsesJxl(PlanRow row, ProcessingProfile profile) => row.Kind == "jxl" || CanEncode(row) && profile.OutputFormat == "jxl";
 
     private static long EstimateCodecMemory(PlanRow row, ImageInspection image, ProcessingProfile profile, long budget)
     {
@@ -448,7 +572,7 @@ public sealed partial class BatchEngine
             usesCodec = true;
             usesJxl |= UsesJxl(row, plan.Profile);
         }
-        return new(index, members, estimate, usesCodec, usesJxl);
+        return new(index, members, plan, rows, estimate, usesCodec, usesJxl);
     }
 
     private static async Task<Prepared> PrepareAsync(BatchPlan plan, PlanRow row, InventoryItem item, WorkerClient worker,
@@ -468,7 +592,7 @@ public sealed partial class BatchEngine
         FileSnapshot? verifiedSource = null;
         if (row.Action == "Process" || (row.Action == "Transfer" && plan.Images.ContainsKey(row.Path)))
         {
-            if (!directory.IsCreated) await publisher.CreateCodecWorkspaceAsync(item, directory, ct);
+            if (CanEncode(row) && !directory.IsCreated) await publisher.CreateCodecWorkspaceAsync(item, directory, ct);
             var evaluated = await EvaluateAsync(plan, row, item, worker, directory, false, codecThreads, ct);
             verifiedSource = evaluated.VerifiedSource;
             var winner = evaluated.Decision.Winner;
@@ -526,7 +650,9 @@ public sealed partial class BatchEngine
             await FileSnapshot.CaptureAsync(input, row.Path, true, ct, fingerprint: false);
         if (!snapshot.Matches(current)) throw new IOException("Source changed after review. Scan again.");
         var reviewed = plan.Images[row.Path];
-        var evaluated = await worker.RequestAsync("process", row.Path, plan.Profile, temp, preview, (root, directory) =>
+        bool encode = CanEncode(row);
+        var evaluated = await worker.RequestAsync(encode ? "process" : "validateOriginal", row.Path, plan.Profile,
+            encode || preview ? temp : null, preview, (root, directory) =>
         {
             var inspected = root.TryGetProperty("sourceInfo", out var complete)
                 ? complete.Deserialize<ImageInspection>(WorkerClient.Json) ?? throw new InvalidDataException("Invalid final source inspection.")
@@ -545,11 +671,11 @@ public sealed partial class BatchEngine
             foreach (var entry in list.EnumerateArray())
             {
                 var c = entry.Deserialize<Candidate>(WorkerClient.Json) ?? throw new InvalidDataException("Invalid worker candidate.");
-                if (!c.Verified || c.Kind == "original" || row.ConvertedName == null) continue;
+                if (!encode || !c.Verified || c.Kind == "original") continue;
                 string path = TemporaryDirectory.ResolveFile(directory!, c.Path);
                 c = c with { Path = path, Bytes = new FileInfo(path).Length, Preview = ResolveOptional(entry, "preview", directory!) };
-                // Group membership authorizes transfer of the reviewed group only.
-                if (row.Action == "Process") { all.Add(c); encoded.Add(c); }
+                all.Add(c);
+                encoded.Add(c);
             }
             var decision = Decisions.Select(inspected, row.Bytes, plan.Profile, plan.Settings.Mode, all);
             return (Inspected: inspected, Decision: decision, Encoded: encoded, SourcePreview: sourcePreview, Warnings: warnings);

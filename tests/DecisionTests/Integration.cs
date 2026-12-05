@@ -22,7 +22,10 @@ internal static class Integration
             PreventSleep = false, MaxCpuCores = maxCpuCores };
         var archive = Presets.All.Single(x => x.Name == "Lossless JXL Archive") with { ForceFormat = true, JxlEffort = 3 };
         await VerifyUnavailableMoveReviewAsync(fixture.Path, engine, archive);
+        await VerifyUnchangedGroupAsync(fixture.Path, engine, archive with { ForceFormat = false });
         await VerifyCheckedSourcesAsync(fixture.Path, engine, archive);
+        await VerifyStreamingReviewAsync(fixture.Path, engine, archive);
+        if (OperatingSystem.IsWindows()) await VerifyStreamingReviewAsync(fixture.Path, engine, archive, move: true);
         var plan = await engine.ScanAsync(copy, archive, null, default);
         var row = plan.Rows.Single();
         Check(row.Action == "Process" && row.Width == 64 && row.Height == 48, "Unicode input inspection: " + row.Reason);
@@ -248,6 +251,38 @@ internal static class Integration
         Console.WriteLine("Worker integration passed: publication, previews, restore, pause, resume, abort and live size statistics.");
     }
 
+    private static async Task VerifyUnchangedGroupAsync(string root, BatchEngine engine, ProcessingProfile profile)
+    {
+        var source = Directory.CreateDirectory(Path.Combine(root, "unchanged-group")).FullName;
+        var photo = Path.Combine(source, "paired.jpg");
+        var sidecar = photo + ".xmp";
+        await File.WriteAllBytesAsync(photo, Jpeg);
+        await File.WriteAllTextAsync(sidecar, "companion data");
+        var settings = new BatchSettings { Sources = [source], OutputFolder = Path.Combine(root, "unchanged-copy"), PreventSleep = false };
+        var plan = await engine.ScanAsync(settings, profile, null, default);
+        Check(plan.Rows.Count == 2 && plan.Rows.All(r => r.Action == "Transfer"), "Expected an unchanged photo and companion.");
+        using (var sample = await engine.SampleAsync(plan, [photo], null, default))
+        {
+            var item = sample.Items.Single();
+            Check(File.Exists(item.SourcePreview) && item.OutputPreview == item.SourcePreview && item.AlternativePreview is null,
+                "Unchanged transfer preview must show the original on both sides.");
+        }
+        var copied = await engine.RunAsync(plan, true, null, default);
+        Check(copied.Rows.Count == 2 && copied.Rows.All(r => r.Outcome == "Published") &&
+            File.ReadAllBytes(copied.Rows.Single(r => r.Path == photo).Destination!).SequenceEqual(Jpeg) &&
+            File.ReadAllText(copied.Rows.Single(r => r.Path == sidecar).Destination!) == "companion data", "Unchanged group failed to copy intact.");
+
+        // Keep the end marker so the header and container pass review despite a truncated entropy scan.
+        byte[] truncated = [.. Jpeg[..^16], 0xff, 0xd9];
+        await File.WriteAllBytesAsync(photo, truncated);
+        var move = await engine.ScanAsync(settings with { Mode = "move", PermanentDelete = true,
+            OutputFolder = Path.Combine(root, "damaged-move") }, profile, null, default);
+        Check(move.Rows.All(r => r.Action == "Transfer"), "The valid header should pass review before the full decode.");
+        var rejected = await engine.RunAsync(move, true, null, default);
+        Check(rejected.Rows.Count == 2 && rejected.Rows.All(r => r.Outcome == "Failed" && r.Destination is null) &&
+            File.ReadAllBytes(photo).SequenceEqual(truncated) && File.Exists(sidecar), "A damaged primary allowed its group to move.");
+    }
+
     private static async Task VerifyCheckedSourcesAsync(string root, BatchEngine engine, ProcessingProfile profile)
     {
         var source = Path.Combine(root, "checked-source");
@@ -290,6 +325,111 @@ internal static class Integration
         var noSelection = await engine.ScanAsync(settings with { IncludedPaths = [] }, profile, null, default);
         Check(noSelection.Rows.Count == 0 && noSelection.Inventory.Directories.Count == 0,
             "An empty explicit selection scanned the source folders.");
+    }
+
+    private static async Task VerifyStreamingReviewAsync(string root, BatchEngine engine, ProcessingProfile profile, bool move = false)
+    {
+        var source = Directory.CreateDirectory(Path.Combine(root, move ? "stream-move-source" : "stream-copy-source")).FullName;
+        var output = Directory.CreateDirectory(Path.Combine(root, move ? "stream-move-output" : "stream-copy-output")).FullName;
+        string[] photos = ["collection.ready.jpg", "collection.conflict.jpg", "collection.twin.jpg", "collection.protected.jpg",
+            "collection.twin.jpeg", "collection.later.jpg"];
+        var inputs = photos.Take(5).Concat(Enumerable.Range(0, 61).Select(i => $"note-{i:D2}.txt")).Append(photos[^1])
+            .Select(name => Path.Combine(source, name)).ToArray();
+        foreach (var input in inputs)
+        {
+            if (Path.GetExtension(input) == ".jpg" || Path.GetExtension(input) == ".jpeg") await File.WriteAllBytesAsync(input, Jpeg);
+            else await File.WriteAllTextAsync(input, "Unchecked by the file-handling policy.");
+        }
+        await File.WriteAllTextAsync(inputs[3] + ".xmp", "<xmp/>");
+        var alias = Path.Combine(output, "collection.conflict.jxl");
+        var readyOutput = Path.Combine(output, "collection.ready.jxl");
+        bool hardLinked = !move && FilePaths.TryLinkRecoveryFile(inputs[^1], alias);
+
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(35));
+        using var unblockFirst = new ManualResetEventSlim();
+        using var unblockLast = new ManualResetEventSlim();
+        var firstFound = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var checkingSecond = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var lastFound = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var paused = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var control = new BatchRunControl();
+        bool firstPhasePublished = false;
+        var scanProgress = new ProgressRecorder(update =>
+        {
+            if (update.Stage != "Discovering") return;
+            if (update.Done == 1)
+            {
+                firstFound.TrySetResult();
+                unblockFirst.Wait(timeout.Token);
+            }
+            if (update.Done == 2) checkingSecond.TrySetResult();
+            if (update.Done == 66)
+            {
+                lastFound.TrySetResult();
+                unblockLast.Wait(timeout.Token);
+            }
+        });
+        var settings = new BatchSettings { Sources = [source], IncludedPaths = inputs, OutputFolder = output,
+            Mode = move ? "move" : "copy", PermanentDelete = move, Background = true, PreventSleep = false };
+        var review = engine.BeginReview(settings, profile with { TransferOtherFiles = false }, scanProgress, timeout.Token);
+        var runProgress = new ProgressRecorder(update =>
+        {
+            if (!firstPhasePublished && !update.ScanInProgress && update.Done == 1 && File.Exists(readyOutput))
+            {
+                firstPhasePublished = true;
+                control.Pause();
+            }
+            if (update.Stage == "Paused") paused.TrySetResult();
+        });
+        async Task WaitForDiscoveryAsync(Task gate)
+        {
+            if (await Task.WhenAny(gate, review.Plan).WaitAsync(timeout.Token) != review.Plan) return;
+            await review.Plan;
+            throw new InvalidOperationException("The scan completed before the test could hold it.");
+        }
+        int protectedCollisions = 0;
+        Task<BatchReport>? running = null;
+        try
+        {
+            await WaitForDiscoveryAsync(firstFound.Task);
+            Check(!File.Exists(readyOutput) && File.Exists(inputs[0]), "Background review changed a file before approval.");
+            running = engine.RunAsync(review, true, runProgress, timeout.Token, control, resolveCollision: (collision, _) =>
+            {
+                Check(!collision.CanOverwrite && collision.OverwriteUnavailable?.Contains("approved source") == true,
+                    "An existing destination sharing a later source identity was offered for replacement.");
+                protectedCollisions++;
+                return Task.FromResult(DestinationCollisionChoice.SkipThis);
+            });
+            unblockFirst.Set();
+            await paused.Task.WaitAsync(timeout.Token);
+            Check(File.Exists(readyOutput) && (!move || !File.Exists(inputs[0])) && !checkingSecond.Task.IsCompleted,
+                "Inspection continued before the pre-reviewed output was published or while conversion was paused.");
+            control.Resume();
+            await WaitForDiscoveryAsync(lastFound.Task);
+            Check(File.Exists(Path.Combine(output, "collection.twin.jpg.jxl")) && File.Exists(Path.Combine(output, "collection.twin.jpeg.jxl")) &&
+                !File.Exists(Path.Combine(output, "collection.later.jxl")) && !review.Plan.IsCompleted && protectedCollisions == 0,
+                "Conversion must finish the compact batch before checking its 65th file, with late source aliases still protected.");
+        }
+        finally
+        {
+            unblockFirst.Set();
+            unblockLast.Set();
+            control.Resume();
+        }
+        var report = await running!.WaitAsync(timeout.Token);
+        var plan = await review.Plan;
+        Check(plan.Rows.Count == inputs.Length && plan.Rows.Single(row => row.Path == inputs[3]).Action == "Skip",
+            "The streamed plan lost a checked input or failed to protect an unchecked companion.");
+        Check(!report.Canceled && report.Rows.Count(row => row.Outcome == "Published") == photos.Length - (hardLinked ? 2 : 1) &&
+            File.Exists(Path.Combine(output, "collection.twin.jpg.jxl")) && File.Exists(Path.Combine(output, "collection.twin.jpeg.jxl")) &&
+            File.Exists(Path.Combine(output, "collection.later.jxl")) &&
+            !File.Exists(Path.Combine(output, "collection.twin.jxl")), "The streamed batch lost outputs or assigned overlapping names.");
+        Check(!runProgress.Updates.Any(update => update.Stage is "Discovering" or "Inspecting") &&
+            runProgress.Updates.Last() is { ScanInProgress: false } final && final.TotalInputBytes == plan.TotalInputBytes,
+            "Running conversion showed discovery or lost the final input size.");
+        Check(protectedCollisions == (hardLinked ? 1 : 0) && (!hardLinked || File.ReadAllBytes(alias).SequenceEqual(Jpeg)),
+            "The protected destination changed during streamed conversion.");
+        Console.WriteLine($"Early {settings.Mode} approval alternated inspection and conversion in bounded batches.");
     }
 
     private static async Task VerifyCollisionsAsync(string root, BatchEngine engine, ProcessingProfile profile)

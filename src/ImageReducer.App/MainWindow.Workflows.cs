@@ -19,6 +19,7 @@ internal sealed partial class MainWindow
 {
     private bool _recovering;
     private bool _converting;
+    private bool _reviewing;
 
     private async void RecoverOnStartup(object? sender, EventArgs args)
     {
@@ -62,11 +63,11 @@ internal sealed partial class MainWindow
 
     private async Task ReviewAsync()
     {
-        if (_recovering || _inventoryLoading || _sources.Count == 0) return;
+        if (_reviewing || _recovering || _inventoryLoading || _sources.Count == 0) return;
         if (_mode != "inplace" && !_outputSelected && _output is { } inheritedOutput && !IsExistingFolder(inheritedOutput))
         {
             await ApplyPreferredOutputAsync();
-            if (_recovering || _inventoryLoading || _sources.Count == 0) return;
+            if (_reviewing || _recovering || _inventoryLoading || _sources.Count == 0) return;
         }
         var settings = CaptureSettings();
         var profile = CaptureProfile();
@@ -77,23 +78,36 @@ internal sealed partial class MainWindow
         }
         if (!await ValidateRulesAsync(profile)) return;
 
-        var plan = await WithProgressAsync(T("Scanning sources"), T("Discovering and inspecting files for review."),
-            (_, progress, token) => _engine.ScanAsync(settings, profile, progress, token));
-        if (plan is null || !await ShowReviewAsync(plan)) return;
-        var conversion = new ConversionProgress(plan.TotalInputBytes, new BatchRunControl());
-        BatchReport? report;
-        _converting = true;
+        _reviewing = true;
+        UpdateWorkspaceActions();
         try
         {
-            report = await WithProgressAsync(T("Running conversion"), null,
-                (owner, progress, token) => _engine.RunAsync(plan, true, progress, token, conversion.Control,
-                    (collision, cancel) => Dispatcher.UIThread.InvokeAsync(() => ShowDestinationCollisionAsync(owner, collision, cancel)),
-                    cancel => Dispatcher.UIThread.InvokeAsync(() => ConfirmPermanentOverwriteAsync(owner, cancel))), conversion);
+            using var scanCancel = new CancellationTokenSource();
+            var scanProgress = new ReviewScanProgress();
+            var review = _engine.BeginReview(settings, profile, scanProgress.Progress, scanCancel.Token);
+            try
+            {
+                if (!await ShowReviewAsync(settings, profile, review.Plan, scanProgress)) return;
+                _converting = true;
+                BatchReport? report;
+                try { report = await RunWithProgressAsync(review); }
+                finally { _converting = false; }
+                if (report is null) return;
+                await ShowReportAsync(report, settings);
+                await UpdateInventoryAsync();
+            }
+            finally
+            {
+                scanCancel.Cancel();
+                // The review or conversion window owns errors. Drain the scan before releasing its token.
+                await ((Task)review.Plan).ConfigureAwait(ConfigureAwaitOptions.ContinueOnCapturedContext | ConfigureAwaitOptions.SuppressThrowing);
+            }
         }
-        finally { _converting = false; }
-        if (report is null) return;
-        await ShowReportAsync(report, plan.Settings);
-        await UpdateInventoryAsync();
+        finally
+        {
+            _reviewing = false;
+            UpdateWorkspaceActions();
+        }
     }
 
     private static bool HasRequiredResizeLimit(ProcessingProfile profile) =>
@@ -108,24 +122,22 @@ internal sealed partial class MainWindow
         return false;
     }
 
-    private async Task<bool> ShowReviewAsync(BatchPlan plan)
+    private async Task<bool> ShowReviewAsync(BatchSettings settings, ProcessingProfile profile, Task<BatchPlan> scan, ReviewScanProgress scanProgress)
     {
         var title = T("Review changes");
         var window = NewDialog(title, 942, 745);
-        var settings = plan.Settings;
-        var active = plan.Rows.Count(row => row.Action is "Process" or "Transfer" or "Recycle" or "Rename");
-        var destructive = active > 0 && settings.Mode != "copy";
-        var profile = AllProfiles.FirstOrDefault(entry => entry.Rules.Name == plan.Profile.Name);
+        var changesSources = settings.Mode != "copy";
+        var profileEntry = AllProfiles.FirstOrDefault(entry => entry.Rules.Name == profile.Name);
         var destination = settings.Mode == "inplace" ? T("Alongside the originals") : settings.OutputFolder;
-        var originals = settings.Mode switch
+        var originalDisposition = Text(settings.Mode switch
         {
             "copy" => T("Keep at their source"),
-            "inplace" when active > 0 && plan.Rows.Count(r => r.Action == "Rename") == active => T("Rename verified originals in place"),
             _ when settings.PermanentDelete => T("Permanently delete eligible originals after verified publication"),
             _ => T("Recycle eligible originals after verified publication")
-        };
+        }, 12, muted: true, wrap: true);
         var context = Stack(5, ReviewFact(T("Processing mode"), ModeLabel(settings.Mode)), ReviewFact(T("Destination"), destination),
-            ReviewFact(T("Original files"), originals), ReviewFact(T("Profile"), profile is null ? plan.Profile.Name : ProfileName(profile)));
+            Across(Text(T("Original files"), 12, FontWeight.SemiBold), originalDisposition, "126,*"),
+            ReviewFact(T("Profile"), profileEntry is null ? profile.Name : ProfileName(profileEntry)));
         var sourceItems = new ListBox
         {
             ItemsSource = settings.Sources, SelectionMode = SelectionMode.Single,
@@ -133,12 +145,122 @@ internal sealed partial class MainWindow
         };
         context.Children.Add(Advanced("review-sources", F("Sources ({0:N0})", settings.Sources.Count), sourceItems));
         var risks = Stack(4);
-        foreach (var risk in plan.Risks) risks.Children.Add(Across(LineIcon("shield", _colors.Warning, 13), Hint(risk), "20,*"));
-        var consequenceDetail = Advanced("review-risks", T("Consequences and conditions"), risks);
-        ((Expander)consequenceDetail).IsExpanded = true;
+        void SetRisks(IEnumerable<string> items)
+        {
+            risks.Children.Clear();
+            foreach (var risk in items) risks.Children.Add(Across(LineIcon("shield", _colors.Warning, 13), Hint(risk), "20,*"));
+        }
+        SetRisks(PendingReviewRisks(settings, profile));
+        var consequenceDetail = (Expander)Advanced("review-risks", T("Consequences and conditions"), risks);
+        consequenceDetail.IsExpanded = true;
         var summary = Scroll(Stack(8, context, consequenceDetail));
         summary.MaxHeight = 289;
 
+        var scanStatus = Text(T("Scanning checked files…"), 15, FontWeight.SemiBold);
+        var scanPath = Text(null, 12, muted: true);
+        scanPath.TextTrimming = TextTrimming.CharacterEllipsis;
+        var loading = StageProgress(scanStatus, scanPath, out var showScan);
+        var scanNote = Hint(T("You can approve the full selection now. Already checked files are processed first. Remaining files are checked and processed in batches."));
+        loading.Children.Add(scanPath);
+        loading.Children.Add(scanNote);
+        var planned = new ContentControl { Content = loading, HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            VerticalContentAlignment = VerticalAlignment.Stretch };
+        var body = new Grid { RowDefinitions = new RowDefinitions("Auto,*,Auto"), RowSpacing = 10 };
+        Put(body, summary);
+        Put(body, planned, 0, 1);
+
+        bool canRun = settings.IncludedPaths is { Count: > 0 };
+        bool sourceChangesApproved = !changesSources;
+        var run = ActionButton(T("Accept and start conversion"), () =>
+        {
+            if (canRun && sourceChangesApproved && !scan.IsFaulted && !scan.IsCanceled) window.Close(true);
+            return Task.CompletedTask;
+        }, primary: !changesSources, danger: changesSources, icon: "checklist");
+        run.IsEnabled = canRun && sourceChangesApproved;
+        var approval = Check(T("I approve the listed changes to my source files."), false, allow =>
+        {
+            sourceChangesApproved = allow;
+            run.IsEnabled = canRun && sourceChangesApproved;
+        });
+        approval.IsVisible = changesSources && canRun;
+        Put(body, approval, 0, 2);
+        SetHelp(run, T("Approve the full selection and start processing ready files."), showOnDisabled: true);
+        window.Content = DialogLayout(title, null, body, ActionButton(T("Cancel"), () => CloseAsync(window)), run);
+
+        var displayed = window.ShowDialog<bool>(this);
+        scanProgress.Connect(showScan);
+        try
+        {
+            await Task.WhenAny(displayed, scan);
+            if (!displayed.IsCompleted)
+            {
+                scanProgress.Connect(null);
+                if (scan.IsCompletedSuccessfully)
+                {
+                    var plan = await scan;
+                    var active = plan.Rows.Count(row => row.Action is "Process" or "Transfer" or "Recycle" or "Rename");
+                    canRun = active > 0;
+                    approval.IsVisible = changesSources && canRun;
+                    run.IsEnabled = canRun && sourceChangesApproved;
+                    SetHelp(run, canRun ? T("Start processing the reviewed files.") : T("There are no planned changes to start."),
+                        showOnDisabled: true);
+                    if (settings.Mode == "inplace" && canRun && plan.Rows.Count(row => row.Action == "Rename") == active)
+                        originalDisposition.Text = T("Rename verified originals in place");
+                    SetRisks(plan.Risks);
+                    planned.Content = BuildPlannedOperations(window, plan);
+                }
+                else
+                {
+                    canRun = false;
+                    approval.IsVisible = false;
+                    run.IsEnabled = false;
+                    SetHelp(run, T("The scan could not be completed."), showOnDisabled: true);
+                    planned.Content = Stack(6, Text(T("The scan could not be completed."), 15, FontWeight.SemiBold),
+                        Hint(scan.Exception?.GetBaseException().Message ?? T("The scan was canceled.")));
+                }
+            }
+            return await displayed;
+        }
+        finally { scanProgress.Connect(null); }
+    }
+
+    private static IEnumerable<string> PendingReviewRisks(BatchSettings settings, ProcessingProfile profile)
+    {
+        if (profile.Resolution == "resize")
+            yield return T(profile.RequireLimits ? "Eligible images may be downscaled to the mandatory limits. Images that cannot meet them are skipped." :
+                "Eligible images may be downscaled when the savings goals are met.");
+        bool lossyPng = profile.AllowLossyPngJxl && profile.OutputFormat == "jxl" && profile.JxlQuality < 100;
+        if ((profile.Resolution == "resize" && (profile.OutputFormat != "jxl" || profile.JxlQuality < 100)) ||
+            (profile.ForceFormat && profile.OutputFormat == "jpeg") ||
+            (profile.AllowLossyFullJxl && profile.CanEncodeLossyFullResolutionJxl("jxl")) || lossyPng)
+            yield return F("Pixel encoding may be lossy. JPEG quality {0}, WebP quality {1}, JPEG XL quality {2}.",
+                profile.JpegQuality, profile.WebpQuality, profile.JxlQuality);
+        if (lossyPng)
+            yield return F("Eligible PNGs may use full-resolution lossy JPEG XL below {0}% of the lossless JPEG XL size.", profile.PngLossyJxlPercent);
+        if (profile.OutputFormat == "jxl")
+            yield return T("A pixel-lossless JPEG XL may grow in size and may not reconstruct the original JPEG bitstream.");
+        if (profile.ArchiveMotion)
+            yield return T("Archiving a Motion Photo as JXL can require restoring its JPEG for video playback.");
+        yield return profile.PreserveMetadata
+            ? F("Metadata coverage: {0}; response to unverified or lost fields: {1}.", T(profile.Coverage), T(profile.MetadataLoss))
+            : T("Re-encoding may discard original metadata.");
+        if (!profile.PreserveThumbnail) yield return T("Embedded thumbnails can be omitted on re-encode.");
+        if (profile.Privacy != "none")
+            yield return F("Required metadata removal: {0}. Unverified outputs and unsanitized companions will be skipped.", T(profile.Privacy));
+        if (!profile.PreserveFileTimes || !profile.PreserveFolderTimes)
+            yield return T("The profile disables preservation of some file or folder dates.");
+        if (settings.FixMismatchedExtensions)
+            yield return T("Image filenames may receive a corrected extension when the original format is kept.");
+        if (settings.RecycleOtherFiles) yield return T("Unrelated files may be sent to the Recycle Bin.");
+        if ((settings.Mode != "copy" && !settings.PermanentDelete) || settings.RecycleOtherFiles)
+            yield return T("Recycled files occupy space until you empty the Recycle Bin. You can empty it during conversion.");
+        if (settings.RemoveEmptyFolders && settings.Mode != "copy")
+            yield return T("Source subfolders left empty by this run may be removed.");
+        yield return T("If a destination exists, you can skip it, approve sending it to the Recycle Bin before replacement, or abort the conversion.");
+    }
+
+    private Control BuildPlannedOperations(Window window, BatchPlan plan)
+    {
         var planRows = plan.Rows;
         var indexed = planRows.GroupBy(row => row.Action).ToDictionary(group => group.Key, group => group.ToArray(), StringComparer.Ordinal);
         var filters = new List<(string Key, string Caption)> { ("all", F("All files ({0:N0})", planRows.Count)) };
@@ -155,18 +277,12 @@ internal sealed partial class MainWindow
         var files = VirtualRows(planRows, row => PlanItem(window, row));
         var filter = Select(T("Filter planned operations"), "all", value => files.ItemsSource = value == "all" ? planRows : indexed[value], filters.ToArray());
         filter.MinWidth = 210;
-        var fileHeading = Across(Text(T("Planned operations"), 15, FontWeight.SemiBold), filter);
-        var body = new Grid { RowDefinitions = new RowDefinitions("Auto,Auto,*,Auto"), RowSpacing = 10 };
-        Put(body, summary, 0);
-        Put(body, fileHeading, 0, 1);
-        Put(body, files, 0, 2);
-        var run = ActionButton(T("Accept and start conversion"), () => { window.Close(true); return Task.CompletedTask; }, primary: !destructive, danger: destructive, icon: "checklist");
-        run.IsEnabled = active > 0 && !destructive;
-        if (destructive)
-            Put(body, Check(T("I approve the reviewed changes to my source files."), false, allow => run.IsEnabled = allow), 0, 3);
-        window.Content = DialogLayout(title, F("{0:N0} files reviewed. Final choices can depend on verified encoded sizes.", planRows.Count), body,
-            ActionButton(T("Cancel"), () => CloseAsync(window)), run);
-        return await window.ShowDialog<bool>(this);
+        var heading = Stack(3, Text(T("Planned operations"), 15, FontWeight.SemiBold),
+            Hint(F("{0:N0} files reviewed. Final choices can depend on verified encoded sizes.", planRows.Count)));
+        var body = new Grid { RowDefinitions = new RowDefinitions("Auto,*"), RowSpacing = 10 };
+        Put(body, Across(heading, filter));
+        Put(body, files, 0, 1);
+        return body;
     }
 
     private Control ReviewFact(string label, string? value) => Across(Text(label, 12, FontWeight.SemiBold), Text(value, 12, muted: true, wrap: true), "126,*");
@@ -334,8 +450,6 @@ internal sealed partial class MainWindow
         }
     }
 
-    private sealed record ConversionProgress(long TotalInputBytes, BatchRunControl Control);
-
     private async Task<DestinationCollisionChoice> ShowDestinationCollisionAsync(Window owner, DestinationCollision collision, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
@@ -387,12 +501,13 @@ internal sealed partial class MainWindow
             T("Allow for this run"), danger: true, owner: owner, dismiss: T("Skip permanent overwrites"), ct: ct);
     }
 
-    private async Task<TItem?> WithProgressAsync<TItem>(string title, string? note,
-        Func<Window, IProgress<BatchProgress>, CancellationToken, Task<TItem>> operation, ConversionProgress? conversion = null) where TItem : class
+    private async Task<BatchReport?> RunWithProgressAsync(BatchReview review)
     {
         using var cancel = new CancellationTokenSource();
-        var window = NewDialog(title, 610, conversion is null ? 270 : 355);
-        var name = Text(title, 15, FontWeight.SemiBold);
+        var control = new BatchRunControl();
+        var title = T("Running conversion");
+        var window = NewDialog(title, 610, 355);
+        var name = Text(T("Processing"), 15, FontWeight.SemiBold);
         var finished = false;
         var confirming = false;
         Button? stop = null;
@@ -403,48 +518,46 @@ internal sealed partial class MainWindow
             confirming = true;
             try
             {
-                if (conversion is not null && !await ConfirmAsync(T("Abort conversion?"),
+                if (!await ConfirmAsync(T("Abort conversion?"),
                     T("Completed files will remain. Active work will stop at a safe point."), T("Abort"),
-                    danger: true, owner: window, dismiss: T("Go back"))) return;
+                    danger: true, owner: window, dismiss: T("Go back"), ct: cancel.Token)) return;
                 if (finished) return;
                 stop!.IsEnabled = false;
-                if (pause is not null) pause.IsEnabled = false;
-                name.Text = T(conversion is null ? "Canceling…" : "Aborting…");
+                pause!.IsEnabled = false;
+                name.Text = T("Aborting…");
                 cancel.Cancel();
             }
             finally { confirming = false; }
         }
-        stop = ActionButton(T(conversion is null ? "Cancel" : "Abort"), RequestStopAsync);
-        if (conversion is not null)
+        stop = ActionButton(T("Abort"), RequestStopAsync);
+        pause = ActionButton(T("Pause"), () =>
         {
-            pause = ActionButton(T("Pause"), () =>
+            if (control.IsPaused)
             {
-                if (conversion.Control.IsPaused)
-                {
-                    conversion.Control.Resume();
-                    name.Text = T("Processing");
-                }
-                else
-                {
-                    conversion.Control.Pause();
-                    name.Text = T("Pausing…");
-                }
-                var label = T(conversion.Control.IsPaused ? "Resume" : "Pause");
-                ((TextBlock)pause!.Content!).Text = label;
-                AutomationProperties.SetName(pause, label);
-                return Task.CompletedTask;
-            });
-            ToolTip.SetTip(pause, T("Active files finish before the run pauses."));
-        }
+                control.Resume();
+                name.Text = T("Processing");
+            }
+            else
+            {
+                control.Pause();
+                name.Text = T("Pausing…");
+            }
+            var label = T(control.IsPaused ? "Resume" : "Pause");
+            ((TextBlock)pause!.Content!).Text = label;
+            AutomationProperties.SetName(pause, label);
+            return Task.CompletedTask;
+        });
+        ToolTip.SetTip(pause, T("Active files finish before the run pauses."));
         window.Closing += (_, args) =>
         {
             if (finished) return;
             args.Cancel = true;
             Dispatcher.UIThread.Post(async () => await RequestStopAsync());
         };
-        var body = BuildProgressBody(name, () => !finished && !cancel.IsCancellationRequested, out var progress, conversion);
-        var layout = conversion is null ? DialogLayout(title, note, body, stop) : DialogLayout(title, note, Scroll(body), pause!, stop);
-        SetFixedDialogContent(window, layout, minimize: () => WindowState = WindowState.Minimized);
+        var body = BuildConversionProgressBody(name, control, () => !finished && !cancel.IsCancellationRequested, out var showProgress);
+        showProgress(new("Processing", 0, 0, "") { ScanInProgress = !review.Plan.IsCompleted });
+        SetFixedDialogContent(window, DialogLayout(title, null, Scroll(body), pause, stop),
+            minimize: () => WindowState = WindowState.Minimized);
         var displayed = window.ShowDialog(this);
         void ProgressStateChanged(object? sender, AvaloniaPropertyChangedEventArgs args)
         {
@@ -463,10 +576,12 @@ internal sealed partial class MainWindow
         }
         window.PropertyChanged += ProgressStateChanged;
         PropertyChanged += OwnerStateChanged;
-        TItem result;
+        BatchReport result;
         try
         {
-            result = await operation(window, progress, cancel.Token);
+            result = await _engine.RunAsync(review, true, new UiProgress(showProgress), cancel.Token, control,
+                (collision, token) => Dispatcher.UIThread.InvokeAsync(() => ShowDestinationCollisionAsync(window, collision, token)),
+                token => Dispatcher.UIThread.InvokeAsync(() => ConfirmPermanentOverwriteAsync(window, token)));
         }
         catch (OperationCanceledException) when (cancel.IsCancellationRequested) { return null; }
         finally
@@ -477,9 +592,7 @@ internal sealed partial class MainWindow
             window.Close();
             await displayed;
         }
-        if ((!cancel.IsCancellationRequested || conversion is not null) && await WaitForRestoredOwnerAsync()) return result;
-        (result as IDisposable)?.Dispose();
-        return null;
+        return await WaitForRestoredOwnerAsync() ? result : null;
     }
 
     private void SyncProgressDialogs(Window progress)
@@ -505,44 +618,13 @@ internal sealed partial class MainWindow
         dialogs[^1].Activate();
     }
 
-    private Control BuildProgressBody(TextBlock stage, Func<bool> isActive, out IProgress<BatchProgress> progress, ConversionProgress? conversion = null)
+    private StackPanel StageProgress(TextBlock stage, TextBlock path, out Action<BatchProgress> render, bool conversion = false)
     {
         var count = Text(null, 12, muted: true);
-        var path = Hint("");
         var bar = new ProgressBar { Height = 7, IsIndeterminate = true, Foreground = _colors.Accent };
-        var body = Stack(10, Across(stage, count), bar);
-        Action<BatchSizeStatistics>? showSizes = null;
-        if (conversion is not null)
+        render = update =>
         {
-            var totalInput = Text(FormatBytes(conversion.TotalInputBytes), 14, FontWeight.SemiBold);
-            var processedInput = Text(FormatBytes(0), 14, FontWeight.SemiBold);
-            var output = Text(FormatBytes(0), 14, FontWeight.SemiBold);
-            var relative = Text("—", 14, FontWeight.SemiBold);
-            var grid = new Grid
-            {
-                ColumnDefinitions = new ColumnDefinitions("*,*"), RowDefinitions = new RowDefinitions("Auto,Auto"),
-                ColumnSpacing = 12, RowSpacing = 8
-            };
-            Put(grid, SizeMetric(T("Total input size"), totalInput, T("Original size of the planned files to process, transfer or keep in place.")));
-            Put(grid, SizeMetric(T("Processed input size"), processedInput, T("Original size of the files counted in the current output.")), 1);
-            Put(grid, SizeMetric(T("Current total output size"), output, T("Size of published outputs and files kept in place so far.")), 0, 1);
-            Put(grid, SizeMetric(T("Avg relative output size"), relative, T("Average of the output-to-input ratios for completed images.")), 1, 1);
-            body.Children.Add(grid);
-            showSizes = sizes =>
-            {
-                processedInput.Text = FormatBytes(sizes.ProcessedInputBytes);
-                output.Text = FormatBytes(sizes.OutputBytes);
-                relative.Text = sizes.AverageRelativeOutputSize is { } ratio ? F("{0:P1}", ratio) : "—";
-            };
-        }
-        body.Children.Add(path);
-        progress = new UiProgress(update =>
-        {
-            if (!isActive()) return;
-            var displayStage = update.Stage;
-            if (conversion?.Control.IsPaused == true && update.Stage == "Processing") displayStage = "Pausing…";
-            else if (conversion?.Control.IsPaused == false && update.Stage == "Paused") displayStage = "Processing";
-            stage.Text = T(displayStage);
+            stage.Text = T(update.Stage);
             bar.IsIndeterminate = update.Total <= 0;
             if (update.Total > 0)
             {
@@ -550,10 +632,48 @@ internal sealed partial class MainWindow
                 bar.Value = Math.Clamp(update.Done, 0, update.Total);
                 count.Text = F("{0:N0} / {1:N0}  ·  {2:P0}", update.Done, update.Total, (double)update.Done / update.Total);
             }
-            else count.Text = F("{0:N0} found", update.Done);
+            else if (update.ScanInProgress) count.Text = F("{0:N0} processed · checking files…", update.Done);
+            else count.Text = F(conversion ? "{0:N0} processed" : "{0:N0} found", update.Done);
             path.Text = update.Path;
-            if (update.Sizes is { } sizes) showSizes?.Invoke(sizes);
-        });
+        };
+        return Stack(10, Across(stage, count), bar);
+    }
+
+    private Control BuildConversionProgressBody(TextBlock stage, BatchRunControl control, Func<bool> isActive,
+        out Action<BatchProgress> render)
+    {
+        var path = Hint("");
+        var body = StageProgress(stage, path, out var showStage, conversion: true);
+        var totalInput = Text("—", 14, FontWeight.SemiBold);
+        var processedInput = Text(FormatBytes(0), 14, FontWeight.SemiBold);
+        var output = Text(FormatBytes(0), 14, FontWeight.SemiBold);
+        var relative = Text("—", 14, FontWeight.SemiBold);
+        var grid = new Grid
+        {
+            ColumnDefinitions = new ColumnDefinitions("*,*"), RowDefinitions = new RowDefinitions("Auto,Auto"),
+            ColumnSpacing = 12, RowSpacing = 8
+        };
+        Put(grid, SizeMetric(T("Total input size"), totalInput, T("Original size of the planned files to process, transfer or keep in place.")));
+        Put(grid, SizeMetric(T("Processed input size"), processedInput, T("Original size of the files counted in the current output.")), 1);
+        Put(grid, SizeMetric(T("Current total output size"), output, T("Size of published outputs and files kept in place so far.")), 0, 1);
+        Put(grid, SizeMetric(T("Avg relative output size"), relative, T("Average of the output-to-input ratios for completed images.")), 1, 1);
+        body.Children.Add(grid);
+        body.Children.Add(path);
+        render = update =>
+        {
+            if (!isActive()) return;
+            var displayStage = update.Stage;
+            if (control.IsPaused && update.Stage == "Processing") displayStage = "Pausing…";
+            else if (!control.IsPaused && update.Stage == "Paused") displayStage = "Processing";
+            showStage(displayStage == update.Stage ? update : update with { Stage = displayStage });
+            if (update.TotalInputBytes is { } bytes) totalInput.Text = FormatBytes(bytes);
+            if (update.Sizes is { } sizes)
+            {
+                processedInput.Text = FormatBytes(sizes.ProcessedInputBytes);
+                output.Text = FormatBytes(sizes.OutputBytes);
+                relative.Text = sizes.AverageRelativeOutputSize is { } ratio ? F("{0:P1}", ratio) : "—";
+            }
+        };
         return body;
     }
 
@@ -583,9 +703,31 @@ internal sealed partial class MainWindow
         }
     }
 
+    // Keep the most recent scan update until the Review window can display it.
+    private sealed class ReviewScanProgress
+    {
+        private BatchProgress? _latest;
+        private Action<BatchProgress>? _render;
+
+        public ReviewScanProgress() => Progress = new UiProgress(update =>
+        {
+            _latest = update;
+            _render?.Invoke(update);
+        });
+
+        public IProgress<BatchProgress> Progress { get; }
+
+        public void Connect(Action<BatchProgress>? render)
+        {
+            _render = render;
+            if (_latest is { } latest) render?.Invoke(latest);
+        }
+    }
+
     private sealed class UiProgress(Action<BatchProgress> render) : IProgress<BatchProgress>
     {
         private string? _stage;
+        private bool _checkingFiles;
         private long _last;
 
         public void Report(BatchProgress value)
@@ -593,9 +735,11 @@ internal sealed partial class MainWindow
             lock (this)
             {
                 var now = Stopwatch.GetTimestamp();
-                if (_stage == value.Stage && value.Done != value.Total && Stopwatch.GetElapsedTime(_last, now).TotalMilliseconds < 55) return;
+                if (_stage == value.Stage && _checkingFiles == value.ScanInProgress && value.Done != value.Total &&
+                    Stopwatch.GetElapsedTime(_last, now).TotalMilliseconds < 55) return;
                 _last = now;
                 _stage = value.Stage;
+                _checkingFiles = value.ScanInProgress;
             }
             Dispatcher.UIThread.Post(() => render(value), DispatcherPriority.Background);
         }

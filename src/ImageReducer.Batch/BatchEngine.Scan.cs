@@ -36,25 +36,37 @@ public sealed partial class BatchEngine
     public Task<BatchPlan> ScanAsync(BatchSettings settings, ProcessingProfile profile, IProgress<BatchProgress>? progress, CancellationToken ct) =>
         CreatePlanAsync(settings, profile, progress, ct, forSample: false);
 
+    public BatchReview BeginReview(BatchSettings settings, ProcessingProfile profile, IProgress<BatchProgress>? progress, CancellationToken ct)
+    {
+        var snapshot = SnapshotSettings(settings, profile);
+        if (snapshot.IncludedPaths is null) throw new ArgumentException("Review needs a captured file selection.", nameof(settings));
+        return new(snapshot, profile, (review, token) => ScanCoreAsync(snapshot, profile, progress, token, false, review), ct);
+    }
+
     private static Task<BatchPlan> CreatePlanAsync(BatchSettings settings, ProcessingProfile profile, IProgress<BatchProgress>? progress,
         CancellationToken ct, bool forSample)
+    {
+        var snapshot = SnapshotSettings(settings, profile);
+        return Task.Run(() => ScanCoreAsync(snapshot, profile, progress, ct, forSample), ct);
+    }
+
+    private static BatchSettings SnapshotSettings(BatchSettings settings, ProcessingProfile profile)
     {
         profile.Validate();
         if (settings.Mode is not ("copy" or "move" or "inplace")) throw new ArgumentException("Choose a valid processing mode.");
         if (settings.Sources.Count == 0) throw new ArgumentException("Add at least one file or folder.");
         if (settings.Mode != "inplace" && string.IsNullOrWhiteSpace(settings.OutputFolder))
             throw new ArgumentException("Choose an output folder.");
-        var snapshot = settings with {
+        return settings with {
             Sources = Array.AsReadOnly(settings.Sources.Select(Path.GetFullPath).ToArray()),
             ExcludedPaths = Array.AsReadOnly(settings.ExcludedPaths.Select(Path.GetFullPath).ToArray()),
             IncludedPaths = settings.IncludedPaths is { } included ? Array.AsReadOnly(included.Select(FilePaths.Normalize).ToArray()) : null,
             OutputFolder = settings.Mode == "inplace" ? null : Path.GetFullPath(settings.OutputFolder!)
         };
-        return Task.Run(() => ScanCoreAsync(snapshot, profile, progress, ct, forSample), ct);
     }
 
     private static async Task<BatchPlan> ScanCoreAsync(BatchSettings settings, ProcessingProfile profile, IProgress<BatchProgress>? progress,
-        CancellationToken ct, bool forSample)
+        CancellationToken ct, bool forSample, BatchReview? review = null)
     {
         using var cpuLimit = WorkerCpuLimit.Create(settings.MaxCpuCores);
         string folder = "";
@@ -79,39 +91,79 @@ public sealed partial class BatchEngine
                 if (excluded.Contains(path)) return true;
             return false;
         }
-        var inventory = await FileInventory.ScanForReviewAsync(settings.Sources, settings.OutputFolder, settings.Recursive,
-            new InlineProgress<int>(n => { discovered = n; progress?.Report(new("Discovering", n, 0, folder)); }), ct,
-            new InlineProgress<string>(path => { folder = path; progress?.Report(new("Discovering", discovered, 0, folder)); }),
-            mayRemoveSource: path => !forSample && settings.Mode != "copy" && MoveRecycleBlock(path) is null, skipVideos: skipVideos,
-            includedPaths: approvedPaths, excludePath: excluded.Count == 0 ? null : PathExcluded);
+        var discoveredProgress = new InlineProgress<int>(n => { discovered = n; progress?.Report(new("Discovering", n, 0, folder)); });
+        var folderProgress = new InlineProgress<string>(path => { folder = path; progress?.Report(new("Discovering", discovered, 0, folder)); });
+        bool MayRemoveSource(string path) => !forSample && settings.Mode != "copy" && MoveRecycleBlock(path) is null;
+        Func<string, bool>? excludePath = excluded.Count == 0 ? null : PathExcluded;
         bool Excluded(InventoryItem item) => (approvedPaths is not null && !approvedPaths.Contains(item.FilePath)) || PathExcluded(item.FilePath);
+        await using var worker = new WorkerClient(settings.Background, cpuLimit: cpuLimit);
+        var destinationPaths = new FileInventory.DestinationPaths(settings.OutputFolder);
+        if (review is null)
+        {
+            var inventory = await FileInventory.ScanForReviewAsync(settings.Sources, settings.OutputFolder, settings.Recursive,
+                discoveredProgress, ct, folderProgress, MayRemoveSource, skipVideos, approvedPaths, excludePath);
+            var (complete, _) = await PlanInventoryAsync(settings, profile, inventory, worker, destinationPaths, Excluded, MoveRecycleBlock,
+                progress, 0, inventory.Items.Count, ct);
+            progress?.Report(new("Review ready", complete.Rows.Count, complete.Rows.Count, ""));
+            return complete;
+        }
+
+        var items = new List<InventoryItem>();
+        var rows = new List<PlanRow>();
+        var images = new Dictionary<string, ImageInspection>(StringComparer.Ordinal);
+        var issues = new List<InventoryIssue>();
+        InventorySnapshot? first = null;
+        int moveBlocked = 0;
+        await FileInventory.ScanCheckedBatchesAsync(settings.Sources, settings.OutputFolder, settings.Recursive, discoveredProgress,
+            folderProgress, MayRemoveSource, skipVideos, approvedPaths!, excludePath, review.BeforeInspectionAsync, async inventory =>
+            {
+                var (part, blocked) = await PlanInventoryAsync(settings, profile, inventory, worker, destinationPaths, Excluded, MoveRecycleBlock,
+                    progress, items.Count, Math.Max(approvedPaths!.Count, items.Count + inventory.Items.Count), ct, buildReviewDetails: false);
+                first ??= part.Inventory;
+                items.AddRange(part.Inventory.Items);
+                rows.AddRange(part.Rows.Take(part.Inventory.Items.Count));
+                foreach (var image in part.Images) images.Add(image.Key, image.Value);
+                issues.AddRange(part.Inventory.Issues);
+                moveBlocked += blocked;
+                review.Deliver(part);
+            }, ct);
+        rows.AddRange(issues.Select(i => new PlanRow(i.Path, i.Path, "uncertain", "Skip", i.Reason, 0)));
+        progress?.Report(new("Review ready", rows.Count, rows.Count, ""));
+        var merged = first! with { Items = items.AsReadOnly(), Issues = issues.AsReadOnly(), UninspectedNameOwners = [] };
+        return new(settings, profile, merged, images, rows, Risks(settings, profile, rows, images, moveBlocked)) { OwnedByReview = true };
+    }
+
+    private static async Task<(BatchPlan Plan, int MoveBlocked)> PlanInventoryAsync(BatchSettings settings, ProcessingProfile profile,
+        InventorySnapshot inventory, WorkerClient worker, FileInventory.DestinationPaths paths, Func<InventoryItem, bool> excluded,
+        Func<string, string?> moveRecycleBlock,
+        IProgress<BatchProgress>? progress, int inspected, int total, CancellationToken ct, bool buildReviewDetails = true)
+    {
         var scanned = inventory.Items;
-        var included = scanned.Where(i => i.IsSelected && !Excluded(i)).Select(i => i.FilePath).ToHashSet(StringComparer.Ordinal);
+        var included = scanned.Where(i => i.IsSelected && !excluded(i)).Select(i => i.FilePath).ToHashSet(StringComparer.Ordinal);
         var includedGroups = scanned.Where(i => i.GroupId is not null && included.Contains(i.FilePath)).Select(i => i.GroupId!).ToHashSet(StringComparer.Ordinal);
-        var excludedGroups = scanned.Where(i => i.GroupId is not null && Excluded(i)).Select(i => i.GroupId!).ToHashSet(StringComparer.Ordinal);
+        var excludedGroups = scanned.Where(i => i.GroupId is not null && excluded(i)).Select(i => i.GroupId!).ToHashSet(StringComparer.Ordinal);
         inventory = inventory with { Items = scanned.Where(i => included.Contains(i.FilePath) ||
-            !i.IsSelected && i.GroupId is not null && includedGroups.Contains(i.GroupId) && !Excluded(i)).ToArray() };
+            !i.IsSelected && i.GroupId is not null && includedGroups.Contains(i.GroupId) && !excluded(i)).ToArray() };
         var nameOwners = settings.Mode == "inplace" ? [.. scanned, .. inventory.UninspectedNameOwners] : inventory.Items;
         var destinationCandidates = inventory.Items.Where(item => item.UninspectedVideoBytes is null).ToArray();
         var originalReservations = FileInventory.ReserveDestinations(inventory, destinationCandidates.Select(item => {
             var corrected = settings.FixMismatchedExtensions ? item.CorrectExtensionName : null;
             return new DestinationRequest(item.FilePath, corrected ?? item.RelativePath, corrected is null);
-        }).ToArray(), nameOwners);
+        }).ToArray(), nameOwners, paths: paths);
         var originalNames = originalReservations.ToDictionary(x => x.FilePath);
         var convertedNames = FileInventory.ReserveDestinations(inventory, destinationCandidates
             .Select(item => (Item: item, Format: TargetFormat(item.Kind, profile)))
             .Where(x => x.Format is not null && (x.Item.Kind != ImageKind.Png || x.Format == "jxl"))
             .Select(x => new DestinationRequest(x.Item.FilePath,
                 Path.ChangeExtension(x.Item.RelativePath, x.Format == "jpeg" ? ".jpg" : "." + x.Format), false))
-            .ToArray(), nameOwners, settings.FixMismatchedExtensions ? originalReservations : null).ToDictionary(x => x.FilePath);
-        await using var worker = new WorkerClient(settings.Background, cpuLimit: cpuLimit);
+            .ToArray(), nameOwners, settings.FixMismatchedExtensions ? originalReservations : null, paths).ToDictionary(x => x.FilePath);
         var images = new Dictionary<string, ImageInspection>(StringComparer.Ordinal);
         var rows = new List<PlanRow>(inventory.Items.Count);
         int index = 0, moveBlocked = 0;
         foreach (var item in inventory.Items)
         {
             ct.ThrowIfCancellationRequested();
-            if (index % 32 == 0 || FileInventory.IsConvertible(item.Kind)) progress?.Report(new("Inspecting", index, inventory.Items.Count, item.FilePath));
+            if (index % 32 == 0 || FileInventory.IsConvertible(item.Kind)) progress?.Report(new("Inspecting", inspected + index, total, item.FilePath));
             index++;
             var original = originalNames.GetValueOrDefault(item.FilePath)?.RelativePath;
             var converted = convertedNames.GetValueOrDefault(item.FilePath)?.RelativePath;
@@ -129,7 +181,7 @@ public sealed partial class BatchEngine
             else if (item.CompanionStatus == CompanionStatus.Ambiguous)
                 reason = "The companion association is ambiguous. Retain the group.";
             else if ((transferUnchanged || FileInventory.IsConvertible(item.Kind) && (original != null || converted != null)) &&
-                MoveRecycleBlock(item.FilePath) is { } blocked)
+                moveRecycleBlock(item.FilePath) is { } blocked)
             {
                 reason = blocked;
                 moveBlocked++;
@@ -231,8 +283,9 @@ public sealed partial class BatchEngine
                 }
         }
         rows.AddRange(inventory.Issues.Select(i => new PlanRow(i.Path, i.Path, "uncertain", "Skip", i.Reason, 0)));
-        progress?.Report(new("Review ready", index, index, ""));
-        return new(settings, profile, inventory, images, rows, Risks(settings, profile, rows, images, moveBlocked)) { RetriedSources = worker.RetriedSources };
+        var risks = buildReviewDetails ? Risks(settings, profile, rows, images, moveBlocked) : [];
+        return (new BatchPlan(settings, profile, inventory, images, rows, risks, buildRiskGroups: buildReviewDetails)
+            { RetriedSources = images.Keys.Where(worker.Retried).ToArray() }, moveBlocked);
     }
 
     private static List<string> Risks(BatchSettings s, ProcessingProfile p, List<PlanRow> rows,

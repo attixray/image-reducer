@@ -247,18 +247,19 @@ bool privacyClear(const Info& info,const std::string& privacy) {
     return m.exif.empty() && (m.icc.empty() || m.icc == srgbProfile());
 }
 Json inspection(const Info& info,const Settings& settings) {
-    auto m = info.metadata;
-    if (info.headerLimited) m.warnings.emplace_back("Review reads a bounded header and checks remaining content during processing.");
-    if (info.cmyk) m.warnings.emplace_back(info.invertedInk && !m.icc.empty() ?
+    const auto& m = info.metadata;
+    auto warnings = m.warnings;
+    if (info.headerLimited) warnings.emplace_back("Review reads a bounded header and checks remaining content during processing.");
+    if (info.cmyk) warnings.emplace_back(info.invertedInk && !m.icc.empty() ?
         "RGB re-encoding converts Adobe CMYK/YCCK through its source ICC profile to tagged sRGB." :
         "CMYK/YCCK without a usable ICC profile and known channel interpretation requires the original or a reversible route.");
-    if (info.hdr || info.floating) m.warnings.emplace_back("The source's HDR or floating-point representation requires an unchanged or reversible output.");
-    if (info.bits > 8 && !info.floating) m.warnings.emplace_back("Pixel-based output requires JPEG XL to retain the source precision.");
-    if (info.jpegDqtPadding) m.warnings.emplace_back("The JPEG header has one extra byte. Conversion requires byte-for-byte JPEG reconstruction.");
-    if (info.pngLosslessOnly()) m.warnings.emplace_back("Indexed-color, transparent and 16-bit PNGs require full-resolution lossless encoding.");
-    if (m.thumbnail && !settings.thumbnail) m.warnings.emplace_back("A pixel re-encode can omit the source thumbnail under this profile.");
+    if (info.hdr || info.floating) warnings.emplace_back("The source's HDR or floating-point representation requires an unchanged or reversible output.");
+    if (info.bits > 8 && !info.floating) warnings.emplace_back("Pixel-based output requires JPEG XL to retain the source precision.");
+    if (info.jpegDqtPadding) warnings.emplace_back("The JPEG header has one extra byte. Conversion requires byte-for-byte JPEG reconstruction.");
+    if (info.pngLosslessOnly()) warnings.emplace_back("Indexed-color, transparent and 16-bit PNGs require full-resolution lossless encoding.");
+    if (m.thumbnail && !settings.thumbnail) warnings.emplace_back("A pixel re-encode can omit the source thumbnail under this profile.");
     if (settings.privacy == "gps" && !privacyClear(info,settings.privacy))
-        m.warnings.emplace_back("GPS-safe re-encoding can omit embedded descriptive metadata that cannot be sanitized independently.");
+        warnings.emplace_back("GPS-safe re-encoding can omit embedded descriptive metadata that cannot be sanitized independently.");
     const auto display = info.display();
     const auto [w,h] = display;
     return Json{{"format",info.format},{"width",w},{"height",h},{"orientation",info.orientation},{"bits",info.bits},
@@ -271,7 +272,7 @@ Json inspection(const Info& info,const Settings& settings) {
         // Only fresh, allow-listed encoder output is eligible when the profile requires removal.
         {"privacyClear",settings.privacy == "none"},{"sourceEligible",true},{"reconstructable",m.reconstructable},
         {"headerLimited",info.headerLimited},
-        {"warnings",std::move(m.warnings)}};
+        {"warnings",std::move(warnings)}};
 }
 
 struct PreparedMetadata { Metadata metadata; bool loss = false; };
@@ -307,17 +308,19 @@ bool metadataSame(const Metadata& expected,const Metadata& actual) {
 }
 std::string extension(const std::string& format) { return format == "jpeg" ? "jpg" : format; }
 
+enum class ProcessMode { Candidates, OriginalOnly, Thumbnail };
+
 class Pipeline {
 public:
-    Pipeline(Path dir,const Settings& settings,const Stop& stop,bool preview,const ReportProgress& reportProgress,bool thumbnail = false)
-        : dir_(std::move(dir)), settings_(settings), stop_(stop), preview_(preview), thumbnail_(thumbnail), reportProgress_(reportProgress) {
-        ensureStage(dir_);
-    }
-    Json run(const Path& path) {
+    Pipeline(Path dir,const Settings& settings,const Stop& stop,bool preview,const ReportProgress& reportProgress)
+        : dir_(std::move(dir)), settings_(settings), stop_(stop), preview_(preview), reportProgress_(reportProgress) {}
+    Json run(const Path& path,ProcessMode mode) {
+        const bool thumbnail = mode == ProcessMode::Thumbnail;
+        if (mode != ProcessMode::OriginalOnly || preview_) ensureStage(dir_);
         phase("readSource");
-        const auto original = readFile(path,stop_,thumbnail_ ? thumbnailFileLimit : fileLimit);
+        const auto original = readFile(path,stop_,thumbnail ? thumbnailFileLimit : fileLimit);
         auto info = inspect(original);
-        if (thumbnail_ && (info.animated || info.hdr || info.floating || info.sourceOnly || pixelCount(info.size) > thumbnailPixelLimit))
+        if (thumbnail && (info.animated || info.hdr || info.floating || info.sourceOnly || pixelCount(info.size) > thumbnailPixelLimit))
             return finish();
         const bool protectedContainer = info.isHeif() && (info.animated || info.hdr || info.sourceOnly ||
             (info.metadata.secondary && !preview_));
@@ -325,7 +328,7 @@ public:
         if (!protectedContainer)
             image = info.isHeif() ? decodeHeif(original,info,stop_) : decode(original,info,stop_);
         std::optional<Bytes> embeddedJpeg;
-        if (!thumbnail_ && info.format == "jxl" && info.metadata.reconstructable && !info.animated) {
+        if (!thumbnail && info.format == "jxl" && info.metadata.reconstructable && !info.animated) {
             embeddedJpeg = reconstructJpeg(original,stop_);
             const auto embedded = inspect(*embeddedJpeg);
             info.metadata.motion |= embedded.metadata.motion;
@@ -350,7 +353,7 @@ public:
             }
             return *normalized;
         };
-        if (thumbnail_) {
+        if (thumbnail) {
             const auto& input = pixels();
             const auto size = limitedDimensions(input.size,320,240,0);
             if (size == input.size) addPreview(result_,"sourcePreview","thumbnail",input);
@@ -365,7 +368,7 @@ public:
             if (reportProgress_ && result_.contains("sourcePreview"))
                 reportProgress_(Json{{"progress","sourcePreviewReady"},{"sourcePreview",result_["sourcePreview"]}});
         }
-        if (info.animated) return finish();
+        if (mode == ProcessMode::OriginalOnly || info.animated) return finish();
         const auto format = settings_.format == "original" ? info.format : settings_.format;
         if (info.format == "png" && format != "jxl") return finish();
         if (info.isHeif() && (format == info.format || (format == "jpeg" && (info.alpha || info.bits > 8)))) return finish();
@@ -523,7 +526,7 @@ private:
     Path dir_;
     const Settings& settings_;
     const Stop& stop_;
-    bool preview_, thumbnail_;
+    bool preview_;
     const ReportProgress& reportProgress_;
     Json result_ = Json::object(), candidates_ = Json::array();
     std::vector<std::string> warnings_;
@@ -565,10 +568,13 @@ Json dispatch(const Json& request,const Stop& stop,const ReportProgress& reportP
     Settings settings(request.value("profile",Json::object()));
     auto src = pathFromUtf8(request.at("source").get<std::string>());
     if (op == "inspect") return inspection(inspectFile(src,stop),settings);
-    if (op == "thumbnail") return Pipeline(pathFromUtf8(request.at("stage").get<std::string>()),settings,stop,
-        true,reportProgress,true).run(src);
-    if (op == "process") return Pipeline(pathFromUtf8(request.at("stage").get<std::string>()),settings,stop,
-        request.value("renderPreview",false),reportProgress).run(src);
+    if (op == "thumbnail" || op == "process" || op == "validateOriginal") {
+        const auto mode = op == "thumbnail" ? ProcessMode::Thumbnail :
+            op == "validateOriginal" ? ProcessMode::OriginalOnly : ProcessMode::Candidates;
+        const bool preview = mode == ProcessMode::Thumbnail || request.value("renderPreview",false);
+        const auto dir = mode == ProcessMode::OriginalOnly && !preview ? Path{} : pathFromUtf8(request.at("stage").get<std::string>());
+        return Pipeline(dir,settings,stop,preview,reportProgress).run(src,mode);
+    }
     throw std::runtime_error("Unsupported worker operation");
 }
 }
@@ -614,9 +620,10 @@ int main() {
             busy.store(true,std::memory_order_release);
             operation = std::jthread([&,id,op,request=std::move(request)] {
                 try {
-                    ir::Stop stop{canceled,op == "process" ? ir::codecThreadCount(request) : 1u};
+                    const bool processesImage = op == "process" || op == "validateOriginal";
+                    ir::Stop stop{canceled,processesImage ? ir::codecThreadCount(request) : 1u};
                     ir::ReportProgress reportProgress;
-                    if (op == "process" && request.value("reportProgress",false))
+                    if (processesImage && request.value("reportProgress",false))
                         reportProgress = [&](Json progress) { send(std::move(progress),id); };
                     auto result = ir::dispatch(request,stop,reportProgress);
                     stop.check();

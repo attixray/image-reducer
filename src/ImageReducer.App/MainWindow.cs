@@ -31,6 +31,8 @@ internal sealed partial class MainWindow : Window
     private bool _permanent;
     private bool _removeFolders;
     private bool _fixMismatchedExtensions;
+    private bool _sourcesExpanded;
+    private bool _fileHandlingExpanded;
     private bool _inventoryLoading;
     private string? _inventoryIssue;
     private string? _notice;
@@ -60,6 +62,8 @@ internal sealed partial class MainWindow : Window
         FontFamily = new FontFamily("Segoe UI, Arial");
         FontSize = 13;
         _state = AppState.Load(out _notice);
+        _sourcesExpanded = !_state.RememberSourcesPanelState || _state.SourcesPanelExpanded;
+        _fileHandlingExpanded = !_state.RememberFileHandlingPanelState || _state.FileHandlingPanelExpanded;
         _mode = _state.LastMode is "move" or "inplace" ? _state.LastMode : "copy";
         _output = DefaultOutputFolder;
         _saved = AllProfiles.FirstOrDefault(item => SameName(item.Rules.Name, _state.ActiveProfile)) ?? AllProfiles.First();
@@ -156,8 +160,10 @@ internal sealed partial class MainWindow : Window
         layout.SizeChanged += (_, args) => ArrangeCards(args.NewSize.Width);
         layout.LayoutUpdated += (_, _) =>
         {
-            if (_mainScroll is not { } scroll || !ReferenceEquals(scroll.Content, layout) || scroll.Viewport.Height <= 0) return;
-            FitSourceRows(sources, scroll.Viewport.Height - layout.Margin.Top - layout.Margin.Bottom - files.Spacing - handling.Bounds.Height);
+            if (!_sourcesExpanded || _mainScroll is not { } scroll || !ReferenceEquals(scroll.Content, layout) || scroll.Viewport.Height <= 0) return;
+            var available = scroll.Viewport.Height - layout.Margin.Top - layout.Margin.Bottom - files.Spacing - handling.Bounds.Height;
+            if (Grid.GetRow(rules) == 1) available -= rules.Bounds.Height + layout.RowSpacing;
+            FitSourceHeight(sources, available);
         };
         return layout;
     }
@@ -168,9 +174,9 @@ internal sealed partial class MainWindow : Window
             _inventoryLoading ? T("Listing source files…") : null;
         if (_reviewButton is not null)
         {
-            _reviewButton.IsEnabled = busy is null && _sources.Count > 0;
+            _reviewButton.IsEnabled = busy is null && !_reviewing && _sources.Count > 0;
             SetHelp(_reviewButton, busy ?? (_sources.Count == 0 ? T("Add a source folder or file first.") :
-                T("Scan the selected files and review the plan. Conversion starts after you approve it.")), showOnDisabled: true);
+                T("Open Review changes and approve the conversion while the selected files are scanned.")), showOnDisabled: true);
         }
         if (_previewButton is not null)
         {
@@ -250,6 +256,38 @@ internal sealed partial class MainWindow : Window
     private Border Divider() => new() { Height = 1, Background = _colors.Line };
 
     private Control SectionTitle(string label, string icon) => Row(8, LineIcon(icon), Text(label, 16, FontWeight.SemiBold));
+
+    private Border WorkspacePanel(string label, string icon, Control body, bool expanded, Func<bool, Task> expansionChanged,
+        Control? headerActions = null)
+    {
+        var chevron = LineIcon("right", size: 14, inheritForeground: true);
+        var rotation = new RotateTransform();
+        chevron.RenderTransform = rotation;
+        var toggle = ActionButton(label, subtle: true);
+        toggle.Content = Row(6, chevron, SectionTitle(label, icon));
+        toggle.HorizontalAlignment = HorizontalAlignment.Stretch;
+        toggle.HorizontalContentAlignment = HorizontalAlignment.Left;
+        toggle.Padding = new Thickness(3, 4);
+
+        void SetExpansion(bool open)
+        {
+            body.IsVisible = open;
+            rotation.Angle = open ? 90 : 0;
+            var action = open ? F("Collapse {0}", label) : F("Expand {0}", label);
+            AutomationProperties.SetName(toggle, action);
+            SetHelp(toggle, action);
+        }
+
+        SetExpansion(expanded);
+        toggle.Click += async (_, _) =>
+        {
+            var open = !body.IsVisible;
+            SetExpansion(open);
+            await expansionChanged(open);
+        };
+        var header = headerActions is null ? (Control)toggle : Across(toggle, headerActions);
+        return Surface(Stack(13, header, body));
+    }
 
     private Control LineIcon(string key, IBrush? stroke = null, int size = 17, bool inheritForeground = false)
     {

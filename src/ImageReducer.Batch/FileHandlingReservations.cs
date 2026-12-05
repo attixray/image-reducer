@@ -9,11 +9,11 @@ public static partial class FileInventory
 
     internal static IReadOnlyList<DestinationReservation> ReserveDestinations(InventorySnapshot inventory,
         IReadOnlyList<DestinationRequest> requests, IReadOnlyList<InventoryItem> nameOwners,
-        IEnumerable<DestinationReservation>? reservedCorrections = null)
+        IEnumerable<DestinationReservation>? reservedCorrections = null, DestinationPaths? paths = null)
     {
         if (requests.Count == 0) return [];
         var items = inventory.Items.ToDictionary(x => x.FilePath, StringComparer.Ordinal);
-        var cache = new DestinationPaths(inventory.OutputRoot);
+        var cache = paths ?? new DestinationPaths(inventory.OutputRoot);
         var originals = new Dictionary<string, List<string>>(StringComparer.Ordinal);
         foreach (var item in nameOwners)
             ClaimOriginal(item, item.RelativePath);
@@ -95,7 +95,7 @@ public static partial class FileInventory
         return FilePaths.Combine(Path.GetDirectoryName(item.FilePath)!, Path.GetFileName(relative));
     }
 
-    private sealed class DestinationPaths(string? outputRoot)
+    internal sealed class DestinationPaths(string? outputRoot)
     {
         private readonly Dictionary<string, string> parentKeys = new(StringComparer.Ordinal);
         private readonly Dictionary<string, StringComparer> comparers = new(StringComparer.Ordinal);

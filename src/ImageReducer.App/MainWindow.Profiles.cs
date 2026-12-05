@@ -361,11 +361,15 @@ internal sealed partial class MainWindow
     private async Task ShowPreferencesAsync()
     {
         var title = T("Preferences");
-        var window = NewDialog(title, 520, 510);
+        var window = NewDialog(title, 520, 580);
         var theme = _state.Theme;
         var pictures = AppState.PicturesFolder;
         var input = BuildFolderPreference(window, pictures, isInput: true);
         var output = BuildFolderPreference(window, pictures, isInput: false);
+        var rememberSources = Check(T("Remember Sources panel state"), _state.RememberSourcesPanelState);
+        var rememberFileHandling = Check(T("Remember File handling panel state"), _state.RememberFileHandlingPanelState);
+        SetHelp(rememberSources, T("Restore the Sources panel when the app opens. If disabled, the panel starts expanded."));
+        SetHelp(rememberFileHandling, T("Restore the File handling panel when the app opens. If disabled, the panel starts expanded."));
         var preventSleep = _state.PreventSleep;
         var background = _state.Background;
         var backgroundOption = Check(T("Background mode"), background, value => background = value);
@@ -412,6 +416,8 @@ internal sealed partial class MainWindow
         bool OutputPreferenceModified() => (output.Remember.IsChecked == true) != _state.RememberOutputFolder ||
             DraftOutputFolder() != _state.FixedOutputFolder;
         bool PreferencesModified() => theme != _state.Theme || InputPreferenceModified() || OutputPreferenceModified() ||
+            (rememberSources.IsChecked == true) != _state.RememberSourcesPanelState ||
+            (rememberFileHandling.IsChecked == true) != _state.RememberFileHandlingPanelState ||
             preventSleep != _state.PreventSleep || background != _state.Background ||
             (limit.IsChecked == true) != _state.LimitCpuCores || DraftMaxCpuCores() != _state.MaxCpuCores;
 
@@ -419,6 +425,7 @@ internal sealed partial class MainWindow
         coreLimit.ColumnSpacing = 8;
         var content = Stack(9, Field(T("Color theme"), Select(T("Color theme"), theme, value => theme = value,
                 ("system", T("System")), ("light", T("Light")), ("dark", T("Dark")))), Divider(),
+            rememberSources, rememberFileHandling, Divider(),
             input.Content, output.Content, Divider(),
             Check(T("Prevent idle sleep during conversion"), preventSleep, value => preventSleep = value),
             backgroundOption, coreLimit);
@@ -433,6 +440,10 @@ internal sealed partial class MainWindow
             _state.Theme = theme;
             _state.RememberInputFolder = input.Remember.IsChecked == true;
             _state.RememberOutputFolder = output.Remember.IsChecked == true;
+            _state.RememberSourcesPanelState = rememberSources.IsChecked == true;
+            _state.RememberFileHandlingPanelState = rememberFileHandling.IsChecked == true;
+            _state.SourcesPanelExpanded = !_state.RememberSourcesPanelState || _sourcesExpanded;
+            _state.FileHandlingPanelExpanded = !_state.RememberFileHandlingPanelState || _fileHandlingExpanded;
             _state.FixedInputFolder = inputFolder;
             _state.FixedOutputFolder = outputFolder;
             if (!_state.RememberInputFolder) _state.LastSource = null;

@@ -55,6 +55,18 @@ The packaged 0.1.5 build passed 77 Windows UI checks. These included opening and
 
 ## Batch throughput
 
+The 1.0.19 Windows x64 worker was compared with 1.0.18 using the same generated 3000 × 2000, 8-bit RGB JPEG. The table gives median worker request times for five measured runs after warm-up, alternating the two versions. Both used full verification, a 1280 px width limit, Lanczos3 and two codec threads. JPEG used quality 92 and JPEG XL used quality 90 at effort 5.
+
+| Worker request | 1.0.18 | 1.0.19 |
+|---|---:|---:|
+| Validate a JPEG for unchanged transfer with a companion under a JXL profile | 798 ms | 47 ms |
+| Resize and verify JPEG output | 288 ms | 210 ms |
+| Resize and verify JPEG XL output | 494 ms | 431 ms |
+
+Both resized outputs matched their counterparts by SHA-256. For an unchanged transfer, 1.0.18 staged 1,476,339 bytes of candidates that the coordinator discarded. The 1.0.19 worker validated the source without creating candidate files.
+
+An end-to-end Copy run used four copies of that JPEG, each paired with an XMP, with a two-core limit and early approval. From starting Review through verified publication of all eight files, the median fell from 3.02 s to 0.99 s over four runs per version after warm-up. All eight delivered files matched their sources by SHA-256.
+
 Six 26 MP JPEGs were processed from local storage on Windows 10 22H2 with six logical processors. Both versions used the factory Web Sharing profile, Copy mode, full verification and an unrestricted foreground run. Elapsed time includes the scan, encoding, verification and publication. CPU time covers the coordinator and all its workers. All six published JPEGs matched byte for byte between releases.
 
 | Version | Elapsed | Images/min | CPU time | Average CPU usage |

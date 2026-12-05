@@ -17,7 +17,7 @@ internal sealed partial class MainWindow
 
     private Control BuildHandling()
     {
-        var content = Stack(11, SectionTitle(T("File handling"), "folder"),
+        var content = Stack(11,
             Segmented(T("Processing mode"), _mode, value =>
             {
                 var refresh = _output is not null && ((_mode == "inplace") != (value == "inplace"));
@@ -110,7 +110,13 @@ internal sealed partial class MainWindow
         content.Children.Add(Divider());
         content.Children.Add(Across(LineIcon("shield", size: 15),
             Hint(T("XMP sidecars and Live Photo companions are reviewed with their images.")), "23,*"));
-        return Surface(content);
+        return WorkspacePanel(T("File handling"), "folder", content, _fileHandlingExpanded, expanded =>
+        {
+            _fileHandlingExpanded = expanded;
+            if (!_state.RememberFileHandlingPanelState) return Task.CompletedTask;
+            _state.FileHandlingPanelExpanded = expanded;
+            return PersistAsync();
+        });
     }
 
     private Control TransferField(string title, bool transfer, bool moving, Action<bool> change) => Field(title,

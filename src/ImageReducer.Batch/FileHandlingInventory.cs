@@ -48,6 +48,13 @@ public static partial class FileInventory
         Task.Run(() => new Scan(sources, outputRoot, recursive, progress, folderProgress, Fingerprint.None,
             mayRemoveSource, skipVideos, includedPaths, excludePath).RunAsync(ct), ct);
 
+    internal static Task ScanCheckedBatchesAsync(IReadOnlyList<string> sources, string? outputRoot, bool recursive,
+        IProgress<int>? progress, IProgress<string>? folderProgress, Func<string, bool> mayRemoveSource, bool skipVideos,
+        IReadOnlySet<string> includedPaths, Func<string, bool>? excludePath, Func<int, CancellationToken, Task> beforeInspection,
+        Func<InventorySnapshot, Task> ready, CancellationToken ct) =>
+        new Scan(sources, outputRoot, recursive, progress, folderProgress, Fingerprint.None, mayRemoveSource, skipVideos,
+            includedPaths, excludePath).RunCheckedBatchesAsync(includedPaths, beforeInspection, ready, ct);
+
     /// <summary>Lists source names and lengths from filesystem metadata for display.</summary>
     public static Task<SourceListing> ListAsync(IReadOnlyList<string> sources, string? outputRoot, bool recursive,
         CancellationToken ct) => Task.Run(() => new Scan(sources, outputRoot, recursive, null, null, Fingerprint.None).List(ct), ct);
@@ -189,6 +196,143 @@ public static partial class FileInventory
         private static FileSystemEnumerable<DirectoryEntry> EnumerateDirectory(string path) => new(path,
             static (ref FileSystemEntry entry) => new DirectoryEntry(entry.ToFullPath(), entry.Attributes, entry.IsDirectory ? 0 : entry.Length), DirectoryOptions);
 
+        private sealed record CheckedFile(string Path, string Relative, string Parent, string ParentKey);
+
+        // A possible output uses either the full source name or its stem with a new extension.
+        // Group across directories too because independent sources can map to the same destination.
+        private static IEnumerable<List<CheckedFile>> GroupRelatedNames(List<CheckedFile> files, CancellationToken ct)
+        {
+            var byName = files.SelectMany(file => Keys(file).Select(key => (Key: key, File: file)))
+                .ToLookup(entry => entry.Key, entry => entry.File, StringComparer.OrdinalIgnoreCase);
+            var visitedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var visitedFiles = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var first in files)
+            {
+                if (!visitedFiles.Add(first.Path)) continue;
+                var related = new List<CheckedFile> { first };
+                for (int index = 0; index < related.Count; index++)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    foreach (var key in Keys(related[index]))
+                    {
+                        if (!visitedKeys.Add(key)) continue;
+                        foreach (var file in byName[key])
+                            if (visitedFiles.Add(file.Path)) related.Add(file);
+                    }
+                }
+                yield return related;
+            }
+
+            static string[] Keys(CheckedFile file)
+            {
+                var name = Path.GetFileName(file.Path);
+                var keys = AssociationKeys(name);
+                return IsCompanionExtension(Path.GetExtension(name)) ? [name, .. keys] : keys;
+            }
+        }
+
+        internal async Task RunCheckedBatchesAsync(IReadOnlySet<string> checkedPaths, Func<int, CancellationToken, Task> beforeInspection,
+            Func<InventorySnapshot, Task> ready, CancellationToken ct)
+        {
+            var (folders, files, roots, includeRoot) = SelectSources(ct);
+            var explicitFiles = files.ToHashSet(StringComparer.Ordinal);
+            var scopedSources = folders.Concat(files).ToArray();
+            var planned = new List<CheckedFile>(checkedPaths.Count);
+            var savedDirectories = new HashSet<string>(StringComparer.Ordinal);
+            var invalidParents = new HashSet<string>(StringComparer.Ordinal);
+            var mappedParents = new Dictionary<string, (string? Root, string Key)>(StringComparer.Ordinal);
+            foreach (var path in checkedPaths)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (OutsideSelection(path) || Excluded(path)) continue;
+                var parent = Path.GetDirectoryName(path)!;
+                if (!mappedParents.TryGetValue(parent, out var mapping))
+                    mappedParents.Add(parent, mapping = (FindSelectedRoot(path, roots), Key(parent)));
+                var (root, parentKey) = mapping;
+                if (!explicitFiles.Contains(path) && (root is null || !recursive && !roots.ContainsKey(parentKey))) continue;
+                if (!savedDirectories.Contains(parentKey) && !invalidParents.Contains(parentKey))
+                {
+                    try
+                    {
+                        using var guard = FilePaths.GuardDirectory(parent);
+                        for (var current = parent; current is not null && savedDirectories.Add(Key(current)); current = Path.GetDirectoryName(current))
+                        {
+                            var isRoot = root is null || roots.ContainsKey(Key(current));
+                            directories.Add(FilePaths.ReadDirectory(current, root is null ? "." : Relative(root, current, includeRoot), isRoot));
+                            if (root is null || FilePaths.SamePath(current, root)) break;
+                        }
+                    }
+                    catch (Exception ex) when (FilePaths.Recoverable(ex))
+                    {
+                        invalidParents.Add(parentKey);
+                        issues.Add(new InventoryIssue(parent, ex.Message));
+                    }
+                }
+                if (invalidParents.Contains(parentKey)) continue;
+                planned.Add(new(path, root is null ? Path.GetFileName(path) : Relative(root, path, includeRoot), parent, parentKey));
+            }
+
+            var siblingsByParent = new Dictionary<string, ILookup<string, string>>(StringComparer.Ordinal);
+            var originalSources = sources.ToHashSet(StringComparer.Ordinal);
+            var owners = new List<InventoryItem>();
+            bool emitted = false;
+            foreach (var family in GroupRelatedNames(planned, ct))
+            {
+                ct.ThrowIfCancellationRequested();
+                await beforeInspection(family.Count, ct).ConfigureAwait(false);
+                foreach (var parentFiles in family.GroupBy(file => file.ParentKey, StringComparer.Ordinal))
+                {
+                    var first = parentFiles.First();
+                    var stagedFrom = entries.Count;
+                    folderProgress?.Report(first.Parent);
+                    try
+                    {
+                        using var guard = FilePaths.GuardDirectory(first.Parent);
+                        if (!siblingsByParent.TryGetValue(first.ParentKey, out var siblings))
+                        {
+                            siblings = EnumerateDirectory(first.Parent).Where(entry => !entry.Attributes.HasFlag(FileAttributes.Directory))
+                                .SelectMany(entry => AssociationKeys(Path.GetFileName(entry.Path)).Select(key => (Key: key, entry.Path)))
+                                .ToLookup(entry => entry.Key, entry => entry.Path, StringComparer.OrdinalIgnoreCase);
+                            siblingsByParent.Add(first.ParentKey, siblings);
+                        }
+                        foreach (var file in parentFiles)
+                        {
+                            ct.ThrowIfCancellationRequested();
+                            await AddEntryAsync(file.Path, file.Relative, ct, parentGuarded: true).ConfigureAwait(false);
+                        }
+                        var staged = entries.Skip(stagedFrom).ToList();
+                        if (staged.Count == 0) continue;
+                        bool reserveUnchecked = output is null && (recursive || roots.ContainsKey(first.ParentKey)) &&
+                            FindSelectedRoot(first.Path, roots) is not null;
+                        var possibleSiblings = staged.SelectMany(entry => AssociationKeys(Path.GetFileName(entry.Item.FilePath)))
+                            .Distinct(StringComparer.OrdinalIgnoreCase).SelectMany(key => siblings[key]).Distinct(StringComparer.Ordinal).ToArray();
+                        await AssociateSiblingsAsync(staged, possibleSiblings, owners, output is null ? originalSources : null,
+                            reserveUnchecked, ct).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (FilePaths.Recoverable(ex))
+                    {
+                        entries.RemoveRange(stagedFrom, entries.Count - stagedFrom);
+                        issues.Add(new InventoryIssue(first.Parent, ex.Message));
+                    }
+                }
+                // This group's companion and destination-name checks are independent of later groups.
+                if (entries.Count > 0) await EmitAsync().ConfigureAwait(false);
+            }
+            if (!emitted || entries.Count != 0 || issues.Count != 0) await EmitAsync().ConfigureAwait(false);
+
+            async Task EmitAsync()
+            {
+                ct.ThrowIfCancellationRequested();
+                await ready(new InventorySnapshot(scopedSources, output, entries.Select(x => x.Item).ToArray(),
+                    emitted ? [] : directories.ToArray(), issues.ToArray())
+                { MetadataOnlyReview = true, UninspectedNameOwners = owners.ToArray() }).ConfigureAwait(false);
+                emitted = true;
+                entries.Clear();
+                issues.Clear();
+                owners.Clear();
+            }
+        }
+
         internal async Task<InventorySnapshot> RunAsync(CancellationToken ct)
         {
             var (selectedFolders, selectedFiles, rootsByFolder, includeRoot) = SelectSources(ct);
@@ -241,44 +385,51 @@ public static partial class FileInventory
                 ct.ThrowIfCancellationRequested();
                 var staged = group.ToList();
                 if (!selectedDirectoryEntries.TryGetValue(group.Key, out var siblings)) continue;
-                var comparer = ComparerFor(Path.GetDirectoryName(staged[0].Item.FilePath)!);
-                var selectedNames = staged.Select(x => Path.GetFileName(x.Item.FilePath)).ToHashSet(comparer);
-                var associationKeys = staged.Where(x => x.Item.UninspectedVideoBytes is null || x.Item.Kind == ImageKind.Companion)
-                    .SelectMany(x => AssociationKeys(Path.GetFileName(x.Item.FilePath))).ToHashSet(comparer);
-                if (associationKeys.Count == 0) continue;
-                var relativeParent = Path.GetDirectoryName(staged[0].Item.RelativePath) ?? "";
                 // Keep unchecked input names reserved in place using directory entries alone.
                 var reserveUncheckedNames = filterInPlaceNames && (recursive || rootsByFolder.ContainsKey(group.Key)) &&
                     FindSelectedRoot(staged[0].Item.FilePath, rootsByFolder) is not null;
-                foreach (var sibling in siblings)
-                {
-                    ct.ThrowIfCancellationRequested();
-                    var name = Path.GetFileName(sibling);
-                    if (selectedNames.Contains(name) || !AssociationKeys(name).Any(associationKeys.Contains) || Excluded(sibling)) continue;
-                    var relative = Path.Combine(relativeParent, name);
-                    var extension = Path.GetExtension(name);
-                    if (OutsideSelection(sibling))
-                    {
-                        if (reserveUncheckedNames || originalSources?.Contains(sibling) == true)
-                            uninspectedNameOwners.Add(new InventoryItem(relative, sibling, ImageKind.Uncertain, null, IsSelected: false));
-                        if (VideoExtensions.Contains(extension) && !IsMovie(name)) continue;
-                        var kind = IsCompanionExtension(extension) ? ImageKind.Companion : ImageKind.OtherImage;
-                        staged.Add(new Entry(new InventoryItem(relative, sibling, kind, null,
-                            "The related file is outside the selection.", IsSelected: false)));
-                        continue;
-                    }
-                    if (ListVideoWithoutInspection(name) && !IsMovie(name)) continue;
-                    var candidate = await InspectAsync(sibling, relative, false, ct).ConfigureAwait(false);
-                    if (candidate is not null) staged.Add(candidate);
-                }
-                await AssociateAsync(staged, comparer, ct).ConfigureAwait(false);
-                entries.AddRange(staged.Where(x => !x.Item.IsSelected && x.Item.GroupId is not null));
+                await AssociateSiblingsAsync(staged, siblings, uninspectedNameOwners, originalSources, reserveUncheckedNames, ct).ConfigureAwait(false);
             }
 
             ct.ThrowIfCancellationRequested();
             return new InventorySnapshot(selectedFolders.Concat(selectedFiles).ToArray(), output, entries.Select(x => x.Item).ToArray(),
                 directories.ToArray(), issues.ToArray())
             { MetadataOnlyReview = fingerprint == Fingerprint.None, UninspectedNameOwners = uninspectedNameOwners };
+        }
+
+        private async Task AssociateSiblingsAsync(List<Entry> staged, IEnumerable<string> siblings,
+            List<InventoryItem> uninspectedNameOwners, IReadOnlySet<string>? originalSources, bool reserveUncheckedNames, CancellationToken ct)
+        {
+            var comparer = ComparerFor(Path.GetDirectoryName(staged[0].Item.FilePath)!);
+            var selectedNames = staged.Select(x => Path.GetFileName(x.Item.FilePath)).ToHashSet(comparer);
+            var associationKeys = staged.Where(x => x.Item.UninspectedVideoBytes is null || x.Item.Kind == ImageKind.Companion)
+                .SelectMany(x => AssociationKeys(Path.GetFileName(x.Item.FilePath))).ToHashSet(comparer);
+            if (associationKeys.Count == 0) return;
+            var relativeParent = Path.GetDirectoryName(staged[0].Item.RelativePath) ?? "";
+            foreach (var sibling in siblings)
+            {
+                ct.ThrowIfCancellationRequested();
+                var name = Path.GetFileName(sibling);
+                if (selectedNames.Contains(name) || !AssociationKeys(name).Any(associationKeys.Contains) || Excluded(sibling)) continue;
+                var relative = Path.Combine(relativeParent, name);
+                bool outside = OutsideSelection(sibling);
+                if (outside && (reserveUncheckedNames || originalSources?.Contains(sibling) == true))
+                    uninspectedNameOwners.Add(new InventoryItem(relative, sibling, ImageKind.Uncertain, null, IsSelected: false));
+                var extension = Path.GetExtension(name);
+                if (outside)
+                {
+                    if (VideoExtensions.Contains(extension) && !IsMovie(name)) continue;
+                    var kind = IsCompanionExtension(extension) ? ImageKind.Companion : ImageKind.OtherImage;
+                    staged.Add(new Entry(new InventoryItem(relative, sibling, kind, null,
+                        "The related file is outside the selection.", IsSelected: false)));
+                    continue;
+                }
+                if (ListVideoWithoutInspection(name) && !IsMovie(name)) continue;
+                var candidate = await InspectAsync(sibling, relative, false, ct).ConfigureAwait(false);
+                if (candidate is not null) staged.Add(candidate);
+            }
+            await AssociateAsync(staged, comparer, ct).ConfigureAwait(false);
+            entries.AddRange(staged.Where(x => !x.Item.IsSelected && x.Item.GroupId is not null));
         }
 
         private async Task WalkAsync(string start, string root, bool includeRoot, IReadOnlyDictionary<string, string> rootsByFolder,

@@ -192,9 +192,6 @@
   <data name="Discovering" xml:space="preserve">
     <value>Discovering</value>
   </data>
-  <data name="Discovering and inspecting files for review." xml:space="preserve">
-    <value>Discovering and inspecting files for review.</value>
-  </data>
   <data name="Done" xml:space="preserve">
     <value>Done</value>
   </data>
@@ -296,9 +293,6 @@
   </data>
   <data name="Height:" xml:space="preserve">
     <value>Height:</value>
-  </data>
-  <data name="I approve the reviewed changes to my source files." xml:space="preserve">
-    <value>I approve the reviewed changes to my source files.</value>
   </data>
   <data name="If metadata would be lost" xml:space="preserve">
     <value>If metadata would be lost</value>
@@ -609,6 +603,24 @@
   <data name="Remember last output folder" xml:space="preserve">
     <value>Remember last output folder</value>
   </data>
+  <data name="Remember Sources panel state" xml:space="preserve">
+    <value>Remember Sources panel state</value>
+  </data>
+  <data name="Remember File handling panel state" xml:space="preserve">
+    <value>Remember File handling panel state</value>
+  </data>
+  <data name="Restore the Sources panel when the app opens. If disabled, the panel starts expanded." xml:space="preserve">
+    <value>Restore the Sources panel when the app opens. If disabled, the panel starts expanded.</value>
+  </data>
+  <data name="Restore the File handling panel when the app opens. If disabled, the panel starts expanded." xml:space="preserve">
+    <value>Restore the File handling panel when the app opens. If disabled, the panel starts expanded.</value>
+  </data>
+  <data name="Collapse {0}" xml:space="preserve">
+    <value>Collapse {0}</value>
+  </data>
+  <data name="Expand {0}" xml:space="preserve">
+    <value>Expand {0}</value>
+  </data>
   <data name="Remove" xml:space="preserve">
     <value>Remove</value>
   </data>
@@ -692,9 +704,6 @@
   </data>
   <data name="Savings against best full-resolution result (%)" xml:space="preserve">
     <value>Savings against best full-resolution result (%)</value>
-  </data>
-  <data name="Scanning sources" xml:space="preserve">
-    <value>Scanning sources</value>
   </data>
   <data name="Selected output" xml:space="preserve">
     <value>Selected output</value>
@@ -1222,9 +1231,6 @@
   <data name="Restore the saved rules for {0}?" xml:space="preserve">
     <value>Restore the saved rules for {0}?</value>
   </data>
-  <data name="Scan the selected files and review the plan. Conversion starts after you approve it." xml:space="preserve">
-    <value>Scan the selected files and review the plan. Conversion starts after you approve it.</value>
-  </data>
   <data name="Select a supported image in Sources." xml:space="preserve">
     <value>Select a supported image in Sources.</value>
   </data>
@@ -1389,5 +1395,86 @@
   </data>
   <data name="Loading preview…" xml:space="preserve">
     <value>Loading preview…</value>
+  </data>
+  <data name="Scanning checked files…" xml:space="preserve">
+    <value>Scanning checked files…</value>
+  </data>
+  <data name="You can approve the full selection now. Already checked files are processed first. Remaining files are checked and processed in batches." xml:space="preserve">
+    <value>You can approve the full selection now. Already checked files are processed first. Remaining files are checked and processed in batches.</value>
+  </data>
+  <data name="I approve the listed changes to my source files." xml:space="preserve">
+    <value>I approve the listed changes to my source files.</value>
+  </data>
+  <data name="Approve the full selection and start processing ready files." xml:space="preserve">
+    <value>Approve the full selection and start processing ready files.</value>
+  </data>
+  <data name="{0:N0} processed" xml:space="preserve">
+    <value>{0:N0} processed</value>
+  </data>
+  <data name="{0:N0} processed · checking files…" xml:space="preserve">
+    <value>{0:N0} processed · checking files…</value>
+  </data>
+  <data name="Start processing the reviewed files." xml:space="preserve">
+    <value>Start processing the reviewed files.</value>
+  </data>
+  <data name="There are no planned changes to start." xml:space="preserve">
+    <value>There are no planned changes to start.</value>
+  </data>
+  <data name="The scan could not be completed." xml:space="preserve">
+    <value>The scan could not be completed.</value>
+  </data>
+  <data name="The scan was canceled." xml:space="preserve">
+    <value>The scan was canceled.</value>
+  </data>
+  <data name="Eligible images may be downscaled to the mandatory limits. Images that cannot meet them are skipped." xml:space="preserve">
+    <value>Eligible images may be downscaled to the mandatory limits. Images that cannot meet them are skipped.</value>
+  </data>
+  <data name="Eligible images may be downscaled when the savings goals are met." xml:space="preserve">
+    <value>Eligible images may be downscaled when the savings goals are met.</value>
+  </data>
+  <data name="Pixel encoding may be lossy. JPEG quality {0}, WebP quality {1}, JPEG XL quality {2}." xml:space="preserve">
+    <value>Pixel encoding may be lossy. JPEG quality {0}, WebP quality {1}, JPEG XL quality {2}.</value>
+  </data>
+  <data name="A pixel-lossless JPEG XL may grow in size and may not reconstruct the original JPEG bitstream." xml:space="preserve">
+    <value>A pixel-lossless JPEG XL may grow in size and may not reconstruct the original JPEG bitstream.</value>
+  </data>
+  <data name="Archiving a Motion Photo as JXL can require restoring its JPEG for video playback." xml:space="preserve">
+    <value>Archiving a Motion Photo as JXL can require restoring its JPEG for video playback.</value>
+  </data>
+  <data name="Metadata coverage: {0}; response to unverified or lost fields: {1}." xml:space="preserve">
+    <value>Metadata coverage: {0}; response to unverified or lost fields: {1}.</value>
+  </data>
+  <data name="Re-encoding may discard original metadata." xml:space="preserve">
+    <value>Re-encoding may discard original metadata.</value>
+  </data>
+  <data name="Embedded thumbnails can be omitted on re-encode." xml:space="preserve">
+    <value>Embedded thumbnails can be omitted on re-encode.</value>
+  </data>
+  <data name="Required metadata removal: {0}. Unverified outputs and unsanitized companions will be skipped." xml:space="preserve">
+    <value>Required metadata removal: {0}. Unverified outputs and unsanitized companions will be skipped.</value>
+  </data>
+  <data name="The profile disables preservation of some file or folder dates." xml:space="preserve">
+    <value>The profile disables preservation of some file or folder dates.</value>
+  </data>
+  <data name="Image filenames may receive a corrected extension when the original format is kept." xml:space="preserve">
+    <value>Image filenames may receive a corrected extension when the original format is kept.</value>
+  </data>
+  <data name="Unrelated files may be sent to the Recycle Bin." xml:space="preserve">
+    <value>Unrelated files may be sent to the Recycle Bin.</value>
+  </data>
+  <data name="Source subfolders left empty by this run may be removed." xml:space="preserve">
+    <value>Source subfolders left empty by this run may be removed.</value>
+  </data>
+  <data name="If a destination exists, you can skip it, approve sending it to the Recycle Bin before replacement, or abort the conversion." xml:space="preserve">
+    <value>If a destination exists, you can skip it, approve sending it to the Recycle Bin before replacement, or abort the conversion.</value>
+  </data>
+  <data name="Open Review changes and approve the conversion while the selected files are scanned." xml:space="preserve">
+    <value>Open Review changes and approve the conversion while the selected files are scanned.</value>
+  </data>
+  <data name="Eligible PNGs may use full-resolution lossy JPEG XL below {0}% of the lossless JPEG XL size." xml:space="preserve">
+    <value>Eligible PNGs may use full-resolution lossy JPEG XL below {0}% of the lossless JPEG XL size.</value>
+  </data>
+  <data name="Recycled files occupy space until you empty the Recycle Bin. You can empty it during conversion." xml:space="preserve">
+    <value>Recycled files occupy space until you empty the Recycle Bin. You can empty it during conversion.</value>
   </data>
 </root>
