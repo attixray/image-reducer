@@ -11,7 +11,7 @@ namespace ImageReducer.App;
 
 internal static class ApplicationUpdates
 {
-    private const string Repository = "https://github.com/attixray/image-reducer";
+    internal const string Repository = "https://github.com/attixray/image-reducer";
     private const string TokenVariable = "IMAGEREDUCER_GITHUB_TOKEN";
     private const string TestFeedVariable = "IMAGEREDUCER_TEST_UPDATE_FEED";
     private const string SetupGate = @"Local\ImageReducer.SetupGuard";

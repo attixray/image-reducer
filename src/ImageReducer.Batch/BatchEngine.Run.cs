@@ -596,7 +596,7 @@ public sealed partial class BatchEngine
         if (row.Action == "Recycle") return new(new(item, null, PublicationMode.RecycleOnly, item.RelativePath, SourceDisposition.Recycle), null, row.Reason);
         var settings = plan.Settings;
         var removal = settings.Mode == "copy" ? SourceDisposition.Keep :
-            settings.PermanentDelete ? SourceDisposition.DeletePermanently : SourceDisposition.Recycle;
+            settings.PermanentDelete ? SourceDisposition.DeletePermanently : WindowsRecycle.DefaultDisposition(WindowsRecycle.Availability(item.FilePath));
         string? candidate = null;
         string? name = row.OriginalName;
         string reason = row.Reason;
@@ -634,7 +634,8 @@ public sealed partial class BatchEngine
         if (correctExtension && row.Action != "Rename") reason += $" Correct the file extension to {Path.GetExtension(name)}.";
         var request = new PublicationRequest(item, candidate, mode, name, removal, candidateSnapshot,
             AllowExplicitCompanionOmission: settings.Mode == "copy" && plan.Profile.Privacy != "none", VerifiedSource: verifiedSource)
-        { VerifyCopyContents = plan.Profile.FullVerification, CorrectExtension = correctExtension, DirectStage = candidate is not null };
+        { RequireDisabledSourceBin = !settings.PermanentDelete && removal == SourceDisposition.DeletePermanently,
+            VerifyCopyContents = plan.Profile.FullVerification, CorrectExtension = correctExtension, DirectStage = candidate is not null };
         return new(request, null, reason);
     }
 

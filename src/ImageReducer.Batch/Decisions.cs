@@ -104,8 +104,8 @@ internal static class Decisions
             var mandatory = p.Resolution == "resize" && p.RequireLimits && !Fits(source.Width, source.Height, p);
             if (mandatory) return new(reduction, "The resized output meets the mandatory resolution limits.");
             bool fullLossyTie = reduction.Kind == "fullLossy" && full != null && full.Bytes <= reduction.Bytes;
-            if (!fullLossyTie && Meets(reduction.Bytes, size, p.OriginalSavings)
-                && (full is null || !p.FullSavings.HasValue || Meets(reduction.Bytes, full.Bytes, p.FullSavings.Value)))
+            if (!fullLossyTie && Meets(reduction.Bytes, size, p.EffectiveOriginalSavings)
+                && (full is null || p.EffectiveFullSavings is not double fullGoal || Meets(reduction.Bytes, full.Bytes, fullGoal)))
                 return new(reduction, "The encoded output meets the active file-size savings thresholds.");
             reasons.Add("The encoded alternative falls short of the required savings.");
         }

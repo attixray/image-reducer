@@ -2,10 +2,12 @@ using Avalonia;
 using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
+using Avalonia.Controls.Templates;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Platform.Storage;
 using ImageReducer.Batch;
+using ImageReducer.Batch.Files;
 
 namespace ImageReducer.App;
 
@@ -13,115 +15,103 @@ internal sealed partial class MainWindow
 {
     private readonly HashSet<string> _expandedDetails = ["rules-resolution"];
     private string _sourceEncoder = "jxl";
+    private TextBlock? _sourceResizeWarning;
     private (TextBlock Resolution, TextBlock Encoding, TextBlock Savings, TextBlock Metadata)? _ruleSummaries;
 
     private Control BuildHandling()
     {
-        var content = Stack(11,
-            Segmented(T("Processing mode"), _mode, value =>
-            {
-                var refresh = _output is not null && ((_mode == "inplace") != (value == "inplace"));
-                _mode = value;
-                _state.LastMode = value;
-                _ = PersistAsync();
-                RenderWorkspace();
-                if (refresh) _ = UpdateInventoryAsync();
-            }, ("copy", T("Copy")), ("move", T("Move")), ("inplace", T("In place"))));
-
+        var mode = Segmented(T("Processing mode"), _mode, value =>
+        {
+            var refresh = _output is not null && ((_mode == "inplace") != (value == "inplace"));
+            _mode = value;
+            _state.LastMode = value;
+            _ = PersistAsync();
+            RenderWorkspace();
+            if (refresh) _ = UpdateInventoryAsync();
+        }, ("inplace", T("In place"), null), ("copy", T("Copy"), null), ("move", T("Move"), null));
+        mode.Width = 210;
+        var modeField = Row(7, Text(T("Mode"), 12, muted: true), mode);
+        Control? location = null;
+        var modeRow = Across(modeField, Hint(_mode switch
+        {
+            "move" => T("Windows recycles verified originals, or permanently deletes them if the Recycle Bin is disabled on their drive."),
+            "inplace" => T("Validated replacements are written next to their originals."),
+            _ => ""
+        }), "Auto,*");
+        modeRow.ColumnSpacing = 14;
+        var content = Stack(8, modeRow);
         if (_mode != "inplace")
         {
-            var path = Text(_output ?? T("Choose an output folder"), 12, muted: true);
-            var browse = ActionButton(T("Browse…"), BrowseOutputAsync, icon: "folder");
-            var pathLabel = Text(T("Destination"), 12, FontWeight.SemiBold);
-            var actions = Row(5, browse);
-            if (_output is not null)
-            {
-                var label = T(OperatingSystem.IsWindows() ? "Open destination in File Explorer" : "Open destination in file manager");
-                var open = ActionButton(label, OpenDestinationAsync);
-                open.Content = LineIcon("openFolder", size: 16, inheritForeground: true);
-                SetHelp(open, label);
-                actions.Children.Add(open);
-            }
-            var location = Across(path, actions);
-            ToolTip.SetTip(path, _output);
-            location.ColumnSpacing = 6;
-            content.Children.Add(Stack(4, pathLabel, new Border
-            {
-                Background = _colors.Subtle, CornerRadius = new CornerRadius(5), Padding = new Thickness(8, 3), Child = location
-            }));
+            var browse = ActionButton(T("Choose an output folder"), BrowseOutputAsync);
+            var path = Text(_output ?? T("Choose an output folder"));
+            var folderPath = Across(LineIcon("folder", size: 15), path, "16,*");
+            folderPath.ColumnSpacing = 6;
+            browse.Content = Across(folderPath, LineIcon("down", size: 13));
+            browse.HorizontalAlignment = HorizontalAlignment.Stretch;
+            browse.HorizontalContentAlignment = HorizontalAlignment.Stretch;
+            SetHelp(browse, _output ?? T("Browse…"));
+            var openLabel = T(OperatingSystem.IsWindows() ? "Open destination in File Explorer" : "Open destination in file manager");
+            var open = ActionButton(openLabel, OpenDestinationAsync);
+            open.Content = LineIcon("openFolder", size: 16, inheritForeground: true);
+            open.IsEnabled = _output is not null;
+            SetHelp(open, openLabel, showOnDisabled: true);
+            path.TextTrimming = TextTrimming.CharacterEllipsis;
+            var picker = Across(browse, open);
+            picker.ColumnSpacing = 6;
+            location = picker;
         }
-        else content.Children.Add(Hint(T("Validated replacements are written next to their originals.")));
 
-        content.Children.Add(Check(T("Include subfolders"), _recursive, value =>
-        {
-            _recursive = value;
-            _ = UpdateInventoryAsync();
-        }));
-        content.Children.Add(Divider());
-
-        var fixExtensions = Check(T("Fix mismatched file extensions"), _fixMismatchedExtensions, value => _fixMismatchedExtensions = value);
-        SetHelp(fixExtensions, T("Use the detected extension when keeping a JPEG, PNG, WebP or JPEG XL image in its original format."));
+        Control otherImages, otherFiles;
         if (_mode == "inplace")
         {
-            content.Children.Add(Field(T("Other image formats"), Text(T("Keep unchanged"), 12, muted: true)));
-            content.Children.Add(fixExtensions);
-            content.Children.Add(Field(T("Other files"), Select(T("Other files"), _recycleOther ? "recycle" : "keep", value =>
+            otherImages = Text(T("Keep unchanged"));
+            otherFiles = Select(T("Other files"), _recycleOther ? "recycle" : "keep", value =>
             {
                 _recycleOther = value == "recycle";
                 UpdateRuleStatus();
-            }, ("keep", T("Keep unchanged")), ("recycle", T("Move to Recycle Bin")))));
+            }, ("keep", T("Keep unchanged")), ("recycle", T("Move to Recycle Bin")));
         }
         else
         {
             var moving = _mode == "move";
-            content.Children.Add(TransferField(T("Other image formats"), moving ? _moveOtherImages : _profile.TransferOtherImages,
-                moving, value =>
+            var transfer = ("transfer", moving ? T("Move unchanged") : T("Copy unchanged"));
+            var skip = ("skip", T("Skip"));
+            otherImages = Select(T("Other image formats"), (moving ? _moveOtherImages : _profile.TransferOtherImages) ? "transfer" : "skip",
+                value =>
                 {
-                    if (moving) { _moveOtherImages = value; UpdateRuleStatus(); }
-                    else Change(_profile with { TransferOtherImages = value });
-                }));
-            content.Children.Add(fixExtensions);
-            content.Children.Add(TransferField(T("Other files"), moving ? _moveOtherFiles : _profile.TransferOtherFiles,
-                moving, value =>
+                    if (moving) { _moveOtherImages = value == "transfer"; UpdateRuleStatus(); }
+                    else Change(_profile with { TransferOtherImages = value == "transfer" });
+                }, transfer, skip);
+            otherFiles = Select(T("Other files"), (moving ? _moveOtherFiles : _profile.TransferOtherFiles) ? "transfer" : "skip",
+                value =>
                 {
-                    if (moving) { _moveOtherFiles = value; UpdateRuleStatus(); }
-                    else Change(_profile with { TransferOtherFiles = value });
-                }));
+                    if (moving) { _moveOtherFiles = value == "transfer"; UpdateRuleStatus(); }
+                    else Change(_profile with { TransferOtherFiles = value == "transfer" });
+                }, transfer, skip);
         }
-
-        if (_mode == "copy") content.Children.Add(Field(T("Original files"), Text(T("Keep in source"), 12, muted: true)));
-        else
+        var policies = new WrapPanel
         {
-            if (_mode == "move")
-                content.Children.Add(Hint(T("Move removes each original after its output is verified. Recycled originals occupy space until you empty the Recycle Bin. You can empty it during conversion.")));
-            var warning = Hint(T("Eligible originals can be permanently deleted after verified publication."));
-            warning.Foreground = _colors.Warning;
-            var warningRow = Across(LineIcon("shield", _colors.Warning, 15), warning, "23,*");
-            warningRow.IsVisible = _permanent;
-            content.Children.Add(Field(T("Processed originals"), Select(T("Processed originals"), _permanent ? "delete" : "recycle", value =>
-            {
-                _permanent = value == "delete";
-                warningRow.IsVisible = _permanent;
-            }, ("recycle", T("Move to Recycle Bin")), ("delete", T("Permanently delete")))));
-            content.Children.Add(warningRow);
-            content.Children.Add(Check(T("Remove folders emptied by the run"), _removeFolders, value => _removeFolders = value));
-        }
+            ItemSpacing = 16, LineSpacing = 2,
+            Children = { CompactField(T("Other image formats"), otherImages), CompactField(T("Other files"), otherFiles) }
+        };
+        content.Children.Add(policies);
+        var fixExtensions = Check(T("Fix mismatched file extensions"), _fixMismatchedExtensions, value => _fixMismatchedExtensions = value);
+        SetHelp(fixExtensions, T("Use the detected extension when keeping a JPEG, PNG, WebP or JPEG XL image in its original format."));
+        var options = new WrapPanel { ItemSpacing = 20, LineSpacing = 4, Children = { fixExtensions } };
+        content.Children.Add(options);
 
-        content.Children.Add(Divider());
-        content.Children.Add(Across(LineIcon("shield", size: 15),
-            Hint(T("XMP sidecars and Live Photo companions are reviewed with their images.")), "23,*"));
-        return WorkspacePanel(T("File handling"), "folder", content, _fileHandlingExpanded, expanded =>
+        if (_mode != "copy")
+            options.Children.Add(Check(T("Remove folders emptied by the run"), _removeFolders, value => _removeFolders = value));
+
+        var panel = WorkspacePanel(T("Destination"), "folder", content, _fileHandlingExpanded, expanded =>
         {
             _fileHandlingExpanded = expanded;
             if (!_state.RememberFileHandlingPanelState) return Task.CompletedTask;
             _state.FileHandlingPanelExpanded = expanded;
             return PersistAsync();
-        });
+        }, headerActions: location, headerActionsAlignment: HorizontalAlignment.Stretch);
+        return panel;
     }
-
-    private Control TransferField(string title, bool transfer, bool moving, Action<bool> change) => Field(title,
-        Select(title, transfer ? "transfer" : "skip", value => change(value == "transfer"),
-            ("transfer", moving ? T("Move unchanged") : T("Copy unchanged")), ("skip", T("Skip"))));
 
     private async Task BrowseOutputAsync()
     {
@@ -177,42 +167,60 @@ internal sealed partial class MainWindow
         };
         var title = Across(SectionTitle(T("Processing rules"), "sliders"), _rulesProfileModified);
         title.ColumnSpacing = 5;
-        var header = Stack(5, title, BuildRulesProfileControls());
+        var header = Stack(5, Text(T("Profile"), 12, muted: true), BuildRulesProfileControls());
         var force = Check(T("Force output format"), _profile.ForceFormat, value => Change(_profile with { ForceFormat = value }));
         force.IsVisible = _profile.OutputFormat != "original";
         SetHelp(force, T("Require the selected format. If no eligible output can be produced in that format, the file is skipped. With this off, the original can win."));
-        var output = Stack(2, Across(Text(T("Output format"), 13, FontWeight.SemiBold), force),
+        var sourceFormatHelp = T("JPEG, JPEG XL and WebP can be resized in their original format.") + "\n" +
+            T("HEIC/HEIF, AVIF, PNG and other image formats stay unchanged when kept or transferred.");
+        var output = Stack(4, Text(T("Output format"), 12, muted: true),
             Segmented(T("Output format"), _profile.OutputFormat, value => Change(_profile with { OutputFormat = value }, true),
-                ("original", T("Source format")), ("jpeg", T("JPEG")), ("jxl", T("JPEG XL"))));
+                ("original", T("Source format"), sourceFormatHelp), ("jpeg", T("JPEG"), null), ("jxl", T("JPEG XL"), null)), force);
 
-        return Surface(Stack(8, header, Divider(), output, BuildRulesSections()), new Thickness(12));
+        var verify = Check(T("Full output verification"), _profile.FullVerification, value => Change(_profile with { FullVerification = value }));
+        SetHelp(verify, T("Decode ordinary re-encodes and compare unchanged copies by content. Source removal and lossless routes also use their required safety checks."));
+        return Surface(Stack(9, title, Divider(), header, output, Divider(), BuildRulesSections(), Divider(), verify), new Thickness(15, 13));
     }
 
     private Control BuildRulesSections()
     {
         TextBlock Summary() => new()
         {
-            Foreground = _colors.Muted, FontSize = 11.5, TextAlignment = TextAlignment.Right,
+            Foreground = _colors.Muted, FontSize = 12,
             TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center
         };
         var summaries = (Resolution: Summary(), Encoding: Summary(), Savings: Summary(), Metadata: Summary());
         _ruleSummaries = summaries;
         var savings = RuleSection("savings", T("Size savings goals"), BuildSavingsOptions(), summaries.Savings);
         if (savings.Header is Control header) SetHelp(header, FullResolutionSavingsHelp());
-        var sections = Stack(4,
+        var sections = Stack(2,
             RuleSection("resolution", T("Resolution"), BuildResolutionOptions(), summaries.Resolution),
+            Divider(),
             RuleSection("encoding", T("Encoding"), BuildEncodingOptions(), summaries.Encoding),
-            savings,
+            Divider(), savings, Divider(),
             RuleSection("metadata", T("Metadata"), BuildMetadataOptions(), summaries.Metadata));
-        sections.Resources["ExpanderHeaderBackground"] = _colors.Subtle;
+        sections.Resources["ExpanderHeaderBackground"] = _colors.Active;
+        sections.Resources["ExpanderHeaderBackgroundPointerOver"] = _colors.ButtonHover;
+        sections.Resources["ExpanderHeaderBackgroundPressed"] = _colors.ButtonPressed;
         sections.Resources["ExpanderHeaderBorderBrush"] = _colors.Line;
+        sections.Resources["ExpanderHeaderBorderBrushPointerOver"] = _colors.Accent;
+        sections.Resources["ExpanderHeaderBorderBrushPressed"] = _colors.Accent;
+        foreach (var state in new[] { "", "PointerOver", "Pressed" })
+        {
+            sections.Resources["ExpanderHeaderForeground" + state] = _colors.Text;
+            sections.Resources["ExpanderChevronForeground" + state] = _colors.Text;
+            sections.Resources["ExpanderChevronBackground" + state] = Brushes.Transparent;
+        }
         UpdateRuleSummaries();
         return sections;
     }
 
     private Expander RuleSection(string key, string label, Control content, TextBlock summary)
     {
-        var section = CreateExpander(label, content, summary);
+        var section = CreateExpander(label, content, summary, key switch
+        {
+            "resolution" => "resize", "encoding" => "sliders", "metadata" => "tag", _ => key
+        });
         section.MinHeight = 32;
         TrackExpansion("rules-" + key, section);
         return section;
@@ -221,17 +229,41 @@ internal sealed partial class MainWindow
     private Control BuildResolutionOptions()
     {
         var options = Stack(5, Segmented(T("Resolution"), _profile.Resolution, value => Change(_profile with { Resolution = value }, true),
-            ("keep", T("Keep original")), ("resize", T("Resize to limits"))));
+            ("keep", T("Keep original"), null), ("resize", T("Limit size"), null)));
+        _sourceResizeWarning = null;
         if (_profile.Resolution == "resize")
         {
             options.Children.Add(BuildLimits());
-            var require = Check(T("Require these resolution limits"), _profile.RequireLimits, value => Change(_profile with { RequireLimits = value }));
-            SetHelp(require, T("An eligible output must fit the limits even if it misses the size savings goals. If none fits, the file is skipped."));
-            options.Children.Add(require);
-            options.Children.Add(Field(T("Resampling filter"), Select(T("Resampling filter"), _profile.Filter,
+            options.Children.Add(CompactField(T("Resampling filter"), Select(T("Resampling filter"), _profile.Filter,
                 value => Change(_profile with { Filter = value }), ("lanczos3", T("Lanczos3")), ("bilinear", T("Bilinear")), ("box", T("Box")))));
+            var warning = Text(null, 12, FontWeight.SemiBold, wrap: true);
+            warning.Foreground = _colors.ModifiedInk;
+            warning.Margin = new Thickness(0, 2, 0, 0);
+            warning.IsVisible = false;
+            AutomationProperties.SetLiveSetting(warning, AutomationLiveSetting.Polite);
+            options.Children.Add(warning);
+            _sourceResizeWarning = warning;
         }
         return options;
+    }
+
+    private void UpdateSourceResizeWarning()
+    {
+        if (_sourceResizeWarning is not { } warning) return;
+        var formats = _profile.OutputFormat == "original" && !_inventoryLoading
+            ? _inventory.Where(file => file.Included).Select(file => file.Kind).Distinct().Select(kind => kind switch
+            {
+                ImageKind.Heif => T("HEIC/HEIF"),
+                ImageKind.Avif => T("AVIF"),
+                ImageKind.Png => T("PNG"),
+                ImageKind.OtherImage => T("Other image formats"),
+                _ => null
+            }).OfType<string>().Order().ToArray()
+            : [];
+        warning.Text = formats.Length > 0
+            ? F("Source format cannot resize these selected images: {0}.", string.Join(", ", formats))
+            : null;
+        warning.IsVisible = warning.Text is not null;
     }
 
     private Control BuildLimits()
@@ -261,13 +293,13 @@ internal sealed partial class MainWindow
             });
         });
 
-        width.Width = height.Width = pixels.Width = 74;
-        var dimensions = Row(4,
-            Text(T("Width:"), 12, muted: true), width, Text("px", 12, muted: true),
-            Text("×", 12, muted: true),
-            Text(T("Height:"), 12, muted: true), height, Text("px", 12, muted: true));
-        dimensions.Margin = new Thickness(24, 0, 0, 0);
-        return Stack(3, boundingBox, dimensions, Row(7, megapixelLimit, pixels, Text("MP", 12, muted: true)));
+        pixels.Width = 68;
+        var dimensions = Across(Stack(3, Text(T("Max. width (px)"), 12, muted: true), width),
+            Stack(3, Text(T("Max. height (px)"), 12, muted: true), height), "*,*");
+        dimensions.ColumnSpacing = 10;
+        var require = Check(T("Require these resolution limits"), _profile.RequireLimits, value => Change(_profile with { RequireLimits = value }));
+        SetHelp(require, T("An eligible output must fit the limits even if it misses the size savings goals. If none fits, the file is skipped."));
+        return Stack(2, boundingBox, dimensions, Row(7, megapixelLimit, pixels, Text("MP", 12, muted: true)), require);
     }
 
     private Control BuildJxlQuality(Action updateLossyAvailability)
@@ -364,39 +396,49 @@ internal sealed partial class MainWindow
 
     private Control BuildSavingsOptions()
     {
-        var original = Number(T("Minimum savings vs. original (%)"), (decimal)_profile.OriginalSavings, 0, 100,
-            value => Change(_profile with { OriginalSavings = (double)value }), format: "0.##");
-        var originalField = Field(T("Minimum savings vs. original (%)"), original);
-        var originalHelp = T("A 10% goal against an original of 1 MB requires a resize of 900 kB or smaller.");
-        SetHelp(original, originalHelp);
-        SetHelp(originalField, originalHelp);
-        var extra = Number(T("Savings against best full-resolution result (%)"), (decimal)(_profile.FullSavings ?? 10),
-            0, 100, value => Change(_profile with { FullSavings = (double)value }), format: "0.##");
-        extra.IsEnabled = _profile.FullSavings.HasValue;
-        var compare = Check(T("Compare against the full-resolution result"), extra.IsEnabled, enabled =>
+        var settings = new Grid
         {
-            extra.IsEnabled = enabled;
-            Change(_profile with { FullSavings = enabled ? (double)(extra.Value ?? 10) : null });
-        });
-        SetHelp(compare, T("Also require the resize to save space compared with the best eligible full-resolution result."));
-        var extraField = Field(T("Additional savings (%)"), extra);
-        var fullResolutionHelp = FullResolutionSavingsHelp();
-        SetHelp(extra, fullResolutionHelp, showOnDisabled: true);
-        SetHelp(extraField, fullResolutionHelp);
-        var margin = Number(T("Estimate margin (%)"), (decimal)_profile.SavingsEstimateMargin, 0, 100,
-            value => Change(_profile with { SavingsEstimateMargin = (double)value }), format: "0.##");
-        margin.IsEnabled = _profile.FastSavingsEstimate;
-        var estimate = Check(T("Fast savings estimate"), _profile.FastSavingsEstimate, enabled =>
+            ColumnDefinitions = new("*,66,Auto"), ColumnSpacing = 7, RowSpacing = 3
+        };
+
+        void AddRule(string label, double percent, bool enabled, Action<double> setPercent, Action<bool> setEnabled, string help)
         {
-            margin.IsEnabled = enabled;
-            Change(_profile with { FastSavingsEstimate = enabled });
-        });
-        SetHelp(estimate, T("For optional JPEG XL resizing at Effort 6–9, test the size at Effort 4 first. Estimates can miss smaller outputs. Mandatory limits always use the selected effort."));
-        SetHelp(margin, T("Run the selected effort when the estimate is within this percentage above the size limit. A larger margin tests more files at the selected effort."), showOnDisabled: true);
-        return Stack(7, originalField, compare, extraField, estimate, Field(T("Estimate margin (%)"), margin));
+            var field = Number(F("{0} (%)", label), (decimal)percent, 0, 100, value => setPercent((double)value), format: "0.##");
+            field.IsEnabled = enabled;
+            var check = Check(label, enabled, active =>
+            {
+                field.IsEnabled = active;
+                setEnabled(active);
+            });
+            check.HorizontalAlignment = HorizontalAlignment.Left;
+            check.VerticalAlignment = VerticalAlignment.Center;
+            AutomationProperties.SetLabeledBy(field, check);
+            SetHelp(check, help);
+            SetHelp(field, help, showOnDisabled: true);
+            var row = settings.RowDefinitions.Count;
+            settings.RowDefinitions.Add(new RowDefinition(GridLength.Auto));
+            Put(settings, check, row: row);
+            Put(settings, field, 1, row);
+            Put(settings, Text("%", 12, muted: true), 2, row);
+        }
+
+        AddRule(T("Savings vs. original"), _profile.OriginalSavings, _profile.OriginalSavingsEnabled,
+            value => Change(_profile with { OriginalSavings = value }),
+            enabled => Change(_profile with { OriginalSavingsEnabled = enabled }),
+            T("A 10% goal against a 1 MB original requires a resize of 900 kB or smaller. With this goal off, an optional resize can match the original file size."));
+        AddRule(T("Savings vs. full resolution"), _profile.FullSavings ?? 10,
+            _profile.FullSavingsEnabled && _profile.FullSavings.HasValue,
+            value => Change(_profile with { FullSavings = value }),
+            enabled => Change(_profile with { FullSavingsEnabled = enabled, FullSavings = _profile.FullSavings ?? 10 }),
+            FullResolutionSavingsHelp());
+        AddRule(T("Fast estimate margin"), _profile.SavingsEstimateMargin, _profile.FastSavingsEstimate,
+            value => Change(_profile with { SavingsEstimateMargin = value }),
+            enabled => Change(_profile with { FastSavingsEstimate = enabled }),
+            T("For optional JPEG XL resizing at Effort 6–9, test the size at Effort 4 first. A larger margin gives more candidates a chance at the selected effort."));
+        return settings;
     }
 
-    private static string FullResolutionSavingsHelp() => T("A 10% goal against the best full-resolution result of 820 kB requires a resize of 738 kB or smaller. It must also meet the goal against the original.");
+    private static string FullResolutionSavingsHelp() => T("A 10% goal against the best full-resolution result of 820 kB requires a resize of 738 kB or smaller. The original savings goal also applies when enabled.");
 
     private Control BuildMetadataOptions()
     {
@@ -407,8 +449,6 @@ internal sealed partial class MainWindow
         var motion = Select(T("Motion Photos"), _profile.ArchiveMotion ? "archive" : "playback",
             value => Change(_profile with { ArchiveMotion = value == "archive" }),
             ("playback", T("Keep direct playback")), ("archive", T("Allow reversible JPEG XL archive")));
-        var verify = Check(T("Full output verification"), _profile.FullVerification, value => Change(_profile with { FullVerification = value }));
-        SetHelp(verify, T("Decode ordinary re-encodes and compare unchanged copies by content. Source removal and lossless routes also use their required safety checks."));
         void UpdatePreservationOptions(bool enabled)
         {
             coverage.IsEnabled = loss.IsEnabled = enabled;
@@ -426,18 +466,38 @@ internal sealed partial class MainWindow
         });
         UpdatePreservationOptions(_profile.PreserveMetadata);
         SetHelp(motion, T("Keep the JPEG for direct video playback, or allow a smaller JPEG XL that can restore the entire original JPEG and video."));
-        SetHelp(verify, T("Decode the saved output to check it before publication. This takes extra processing time."));
         var fileTimes = Check(T("Files"), _profile.PreserveFileTimes, value => Change(_profile with { PreserveFileTimes = value }));
         var folderTimes = Check(T("Folders"), _profile.PreserveFolderTimes, value => Change(_profile with { PreserveFolderTimes = value }));
         AutomationProperties.SetName(fileTimes, T("Preserve file timestamps"));
         AutomationProperties.SetName(folderTimes, T("Preserve folder timestamps"));
-        return Stack(4, Across(preserve, coverage, "1.08*,1*"),
-            Field(T("If metadata would be lost"), loss),
-            Field(T("Privacy"), Select(T("Privacy"), _profile.Privacy, value => Change(_profile with { Privacy = value }),
-                ("none", T("No required removal")), ("gps", T("Remove GPS")), ("all", T("Remove GPS and EXIF")))),
-            Check(T("Preserve embedded thumbnails"), _profile.PreserveThumbnail, value => Change(_profile with { PreserveThumbnail = value })),
-            verify, Field(T("Motion Photos"), motion),
-            Field(T("Preserve timestamps"), Row(6, fileTimes, folderTimes)));
+        var settings = new Grid { ColumnDefinitions = new("2*,3*"), ColumnSpacing = 10, RowSpacing = 2 };
+        settings.ColumnDefinitions[1].MinWidth = 184;
+
+        void AddRow(Control label, Control value)
+        {
+            var row = settings.RowDefinitions.Count;
+            settings.RowDefinitions.Add(new RowDefinition(GridLength.Auto) { MinHeight = 30 });
+            label.VerticalAlignment = VerticalAlignment.Center;
+            value.VerticalAlignment = VerticalAlignment.Center;
+            if (value is ComboBox combo)
+            {
+                StyleCompactCombo(combo);
+                combo.HorizontalAlignment = HorizontalAlignment.Stretch;
+                if (label is TextBlock) AutomationProperties.SetLabeledBy(combo, label);
+            }
+            Put(settings, label, row: row);
+            Put(settings, value, 1, row);
+        }
+
+        AddRow(preserve, coverage);
+        AddRow(Hint(T("On metadata loss")), loss);
+        AddRow(Hint(T("Privacy")), Select(T("Privacy"), _profile.Privacy, value => Change(_profile with { Privacy = value }),
+            ("none", T("No required removal")), ("gps", T("Remove GPS")), ("all", T("Remove GPS and EXIF"))));
+        AddRow(Hint(T("Motion Photos")), motion);
+        AddRow(Hint(T("Preserve timestamps")), Row(6, fileTimes, folderTimes));
+        var thumbnails = Check(T("Preserve embedded thumbnails"), _profile.PreserveThumbnail,
+            value => Change(_profile with { PreserveThumbnail = value }));
+        return Stack(4, settings, thumbnails);
     }
 
     private Control Advanced(string key, string label, Control content)
@@ -458,21 +518,22 @@ internal sealed partial class MainWindow
         };
     }
 
-    private Expander CreateExpander(string label, Control content, TextBlock? summary = null)
+    private Expander CreateExpander(string label, Control content, TextBlock? summary = null, string? icon = null)
     {
-        var title = Text(label, 13, FontWeight.SemiBold);
+        var title = Text(label, summary is null ? 13 : 15, FontWeight.SemiBold);
         Control header = title;
-        if (summary is not null)
+        if (summary is not null && icon is not null)
         {
-            var columns = Across(title, summary, "Auto,*");
-            columns.ColumnSpacing = 9;
+            var columns = Across(LineIcon(icon, _colors.Accent, 16), Stack(2, title, summary), "18,*");
+            columns.ColumnSpacing = 8;
+            columns.Margin = new Thickness(0, 3);
             header = columns;
         }
         var expander = new Expander
         {
             Header = header, Content = content,
             HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch,
-            Padding = new Thickness(9, 5), BorderThickness = new Thickness(0), Background = _colors.Subtle,
+            Padding = new Thickness(8, 5), BorderThickness = new Thickness(0), Background = summary is null ? _colors.Subtle : _colors.Surface,
             CornerRadius = new CornerRadius(6)
         };
         AutomationProperties.SetName(expander, label);
@@ -490,6 +551,7 @@ internal sealed partial class MainWindow
     {
         UpdateRulesProfileControls();
         UpdateRuleSummaries();
+        UpdateSourceResizeWarning();
         UpdateWorkspaceActions();
     }
 
@@ -510,20 +572,20 @@ internal sealed partial class MainWindow
         }
         var policy = _profile.MetadataLoss switch
         {
-            "protect" => T("Protect"), "warn" => T("Warn"), _ => T("Log")
+            "protect" => T("Protect originals"), "warn" => T("Warn before replacement"), _ => T("Allow and log only")
         };
         summaries.Resolution.Text = string.Join("  ·  ", resolution);
         summaries.Encoding.Text = _profile.OutputFormat switch
         {
             "original" => F("JPEG Q{0}  ·  JXL Q{1}  ·  WebP Q{2}", _profile.JpegQuality, _profile.JxlQuality, _profile.WebpQuality),
             "jpeg" => F("JPEG Q{0}  ·  {1}", _profile.JpegQuality, _profile.Subsampling == "420" ? "4:2:0" : "4:4:4"),
-            _ => F("JXL Q{0}  ·  Effort {1}", _profile.JxlQuality, _profile.JxlEffort)
+            _ => F("JPEG XL  ·  {0}  ·  Effort {1}", JxlQualityLabel(_profile.JxlQuality), _profile.JxlEffort)
         };
-        summaries.Savings.Text = _profile.FullSavings is double full
-            ? F("{0:0.##}% vs original  ·  {1:0.##}% vs full", _profile.OriginalSavings, full)
-            : F("{0:0.##}% vs original", _profile.OriginalSavings);
-        if (_profile.CanEstimateResizeSavings("jxl"))
-            summaries.Savings.Text += "  ·  " + F("Estimate +{0:0.##}%", _profile.SavingsEstimateMargin);
+        var savings = new List<string>(3);
+        if (_profile.OriginalSavingsEnabled) savings.Add(F("{0:0.##}% vs original", _profile.OriginalSavings));
+        if (_profile.FullSavingsEnabled && _profile.FullSavings is double full) savings.Add(F("{0:0.##}% vs full", full));
+        if (_profile.CanEstimateResizeSavings("jxl")) savings.Add(F("Estimate +{0:0.##}%", _profile.SavingsEstimateMargin));
+        summaries.Savings.Text = savings.Count > 0 ? string.Join("  ·  ", savings) : T("No savings goals enabled");
         summaries.Metadata.Text = _profile.PreserveMetadata
             ? F("{0}  ·  {1}", _profile.Coverage == "strict" ? T("Strict") : T("Standard"), policy)
             : T("Preservation off");
@@ -538,29 +600,28 @@ internal sealed partial class MainWindow
         "jpeg" => T("JPEG"), "jxl" => T("JPEG XL"), "webp" => T("WebP"), _ => format
     };
 
-    private Control Segmented(string label, string selected, Action<string> change, params (string Key, string Caption)[] values)
+    private Control Segmented(string label, string selected, Action<string> change, params (string Key, string Caption, string? Help)[] values)
     {
         var grid = new Grid { ColumnDefinitions = new ColumnDefinitions(string.Join(",", values.Select(_ => "*"))) };
         for (var i = 0; i < values.Length; i++)
         {
-            var (key, caption) = values[i];
+            var (key, caption, help) = values[i];
             var button = ActionButton(caption, () =>
             {
                 if (selected != key) change(key);
                 return Task.CompletedTask;
-            }, subtle: selected != key, active: selected == key);
+            }, primary: selected == key, subtle: selected != key);
             button.HorizontalAlignment = HorizontalAlignment.Stretch;
             button.HorizontalContentAlignment = HorizontalAlignment.Center;
+            button.MinHeight = 31;
             button.Padding = new Thickness(3, 4);
             button.Margin = new Thickness(1, 0);
             if (selected == key)
             {
-                button.BorderBrush = _colors.ActiveInk;
-                button.Resources["ButtonBorderBrushPointerOver"] = _colors.ActiveInk;
-                button.Resources["ButtonBorderBrushPressed"] = _colors.ActiveInk;
                 AutomationProperties.SetItemStatus(button, T("Selected"));
             }
             AutomationProperties.SetName(button, F("{0} — {1}", label, caption));
+            if (help is not null) SetHelp(button, help);
             Put(grid, button, i);
         }
         return new Border { Child = grid, Background = _colors.Subtle, BorderBrush = _colors.Line, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(7), Padding = new Thickness(2) };
@@ -568,7 +629,7 @@ internal sealed partial class MainWindow
 
     private Control Field(string label, Control control)
     {
-        var title = Text(label, 12, muted: true, wrap: true);
+        var title = Text(label, muted: true, wrap: true);
         title.Margin = new Thickness(0, 0, 8, 0);
         control.HorizontalAlignment = HorizontalAlignment.Stretch;
         return Across(title, control, "1.08*,1*");
@@ -576,14 +637,59 @@ internal sealed partial class MainWindow
 
     private CheckBox Check(string? label, bool enabled, Action<bool>? action = null)
     {
-        var check = new CheckBox { IsChecked = enabled, MinHeight = 25, MinWidth = label is null ? 23 : 0, Padding = new Thickness(4, 1, 0, 1) };
+        var check = new CheckBox
+        {
+            IsChecked = enabled, MinHeight = 23, MinWidth = label is null ? 21 : 0,
+            Padding = new Thickness(4, 1, 0, 1), Classes = { "compact" }
+        };
         if (label is not null)
         {
-            check.Content = Text(label, 12, wrap: true);
+            var caption = Text(label, wrap: true);
+            // Segoe UI's visible letterforms sit below the center of the line box.
+            caption.RenderTransform = new TranslateTransform(0, -1);
+            check.Content = caption;
             AutomationProperties.SetName(check, label);
         }
         if (action is not null) check.IsCheckedChanged += (_, _) => action(check.IsChecked == true);
         return check;
+    }
+
+    private Control CompactField(string label, Control control)
+    {
+        var caption = Text(label, muted: true);
+        AutomationProperties.SetLabeledBy(control, caption);
+        if (control is ComboBox combo) StyleCompactCombo(combo);
+        var row = Across(caption, control, "Auto,*");
+        row.ColumnSpacing = 2;
+        return row;
+    }
+
+    private void StyleCompactCombo(ComboBox combo)
+    {
+        combo.HorizontalAlignment = HorizontalAlignment.Left;
+        combo.MinWidth = 0;
+        combo.MinHeight = 24;
+        combo.Padding = new Thickness(4, 1);
+        combo.Background = Brushes.Transparent;
+        combo.BorderBrush = Brushes.Transparent;
+        combo.Resources["ComboBoxBackgroundPointerOver"] = _colors.ButtonHover;
+        combo.Resources["ComboBoxBackgroundPressed"] = _colors.ButtonPressed;
+        combo.Resources["ComboBoxBorderBrushPointerOver"] = _colors.Line;
+        combo.Resources["ComboBoxBackgroundBorderBrushFocused"] = _colors.Accent;
+        combo.SelectionBoxItemTemplate = new FuncDataTemplate<string>((value, _) =>
+        {
+            var caption = value switch
+            {
+                _ when value == T("Copy unchanged") => T("Copy"),
+                _ when value == T("Move unchanged") => T("Move"),
+                _ when value == T("Warn before replacement") => T("Warn first"),
+                _ when value == T("Allow reversible JPEG XL archive") => T("Reversible JPEG XL archive"),
+                _ => value
+            };
+            var text = Text(caption, 12, FontWeight.SemiBold);
+            text.ClearValue(TextBlock.ForegroundProperty);
+            return text;
+        });
     }
 
     private ComboBox Select(string title, string selected, Action<string> action, params (string Key, string Caption)[] values)
@@ -592,6 +698,7 @@ internal sealed partial class MainWindow
         var combo = new ComboBox
         {
             ItemsSource = values.Select(value => value.Caption).ToArray(), SelectedIndex = Math.Max(index, 0),
+            Background = _colors.Surface, BorderBrush = _colors.Line,
             HorizontalAlignment = HorizontalAlignment.Stretch, MinHeight = 31, Padding = new Thickness(7, 4), FontSize = 12
         };
         AutomationProperties.SetName(combo, title);
@@ -599,15 +706,23 @@ internal sealed partial class MainWindow
         return combo;
     }
 
-    private NumericUpDown Number(string title, decimal value, decimal min, decimal max, Action<decimal>? action = null, decimal step = 1, string format = "0")
+    private NumericUpDown Number(string title, decimal value, decimal min, decimal max, Action<decimal>? action = null,
+        decimal step = 1, string format = "0", bool compact = true)
     {
         var field = new NumericUpDown
         {
             Value = value, Minimum = min, Maximum = max, Increment = step, FormatString = format,
-            MinWidth = 0, MinHeight = 29, FontSize = 12, Padding = new Thickness(7, 3), ShowButtonSpinner = false,
+            Background = _colors.Surface, BorderBrush = _colors.Line,
+            MinWidth = 0, MinHeight = compact ? 25 : 31, FontSize = 12,
+            Padding = new Thickness(7, compact ? 1 : 3), ShowButtonSpinner = false,
             HorizontalAlignment = HorizontalAlignment.Stretch, VerticalContentAlignment = VerticalAlignment.Center, TextAlignment = TextAlignment.Right
         };
         AutomationProperties.SetName(field, title);
+        if (compact)
+        {
+            field.VerticalAlignment = VerticalAlignment.Center;
+            field.Resources["TextControlThemeMinHeight"] = field.MinHeight;
+        }
         if (action is not null)
             field.ValueChanged += (_, _) => { if (field.Value is { } updated) action(updated); };
         return field;

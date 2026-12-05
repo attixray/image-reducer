@@ -1,9 +1,7 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using Avalonia;
-using Avalonia.Automation;
 using Avalonia.Controls;
-using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Platform.Storage;
@@ -15,21 +13,66 @@ internal sealed partial class MainWindow
 {
     private Control ReviewFileActions(Window owner, string path)
     {
-        var revealLabel = T(OperatingSystem.IsWindows() ? "Reveal in File Explorer" : "Open containing folder");
-        var open = ActionButton(T("Open"), () => OpenReviewedFileAsync(owner, path, reveal: false), icon: "file");
-        var reveal = ActionButton(T("Reveal"), () => OpenReviewedFileAsync(owner, path, reveal: true), icon: "folder");
-        AutomationProperties.SetName(open, T("Open source file"));
-        AutomationProperties.SetName(reveal, revealLabel);
-        ToolTip.SetTip(open, T("Open source file"));
-        ToolTip.SetTip(reveal, revealLabel);
-        foreach (var button in new[] { open, reveal })
+        var open = new MenuItem { Header = T("Open source file") };
+        open.Click += async (_, _) => await OpenReviewedFileAsync(owner, path, reveal: false);
+        var reveal = new MenuItem
         {
-            button.MinHeight = 28;
-            button.Padding = new Thickness(7, 3);
-        }
-        var actions = Row(5, open, reveal);
-        actions.VerticalAlignment = VerticalAlignment.Center;
-        return actions;
+            Header = T(OperatingSystem.IsWindows() ? "Reveal in File Explorer" : "Open containing folder")
+        };
+        reveal.Click += async (_, _) => await OpenReviewedFileAsync(owner, path, reveal: true);
+
+        var label = T("Source file actions");
+        var menu = new ContextMenu { Items = { open, reveal } };
+        Button button = ActionButton(label, subtle: true);
+        button.Content = LineIcon("more", size: 15, inheritForeground: true);
+        button.MinHeight = 24;
+        button.Padding = new Thickness(4);
+        button.ContextMenu = menu;
+        button.Click += (_, _) => menu.Open(button);
+        SetHelp(button, label);
+        return button;
+    }
+
+    private readonly SemaphoreSlim _visibleReviewThumbnailLimit = new(1);
+
+    private void AttachVisibleReviewThumbnail(Border icon, PlanRow row)
+    {
+        var placeholder = icon.Child;
+        CancellationTokenSource? active = null;
+        icon.ClipToBounds = true;
+        icon.AttachedToVisualTree += async (_, _) =>
+        {
+            if (active is not null) return;
+            using var request = new CancellationTokenSource();
+            active = request;
+            try
+            {
+                await Task.Delay(180, request.Token);
+                await _visibleReviewThumbnailLimit.WaitAsync(request.Token);
+                try
+                {
+                    request.CancelAfter(TimeSpan.FromSeconds(4));
+                    var bytes = await _engine.ReviewThumbnailAsync(row, request.Token);
+                    if (bytes is null || active != request || request.IsCancellationRequested) return;
+                    using var input = new MemoryStream(bytes, writable: false);
+                    icon.Child = new Image { Source = new Bitmap(input), Stretch = Stretch.UniformToFill };
+                }
+                finally { _visibleReviewThumbnailLimit.Release(); }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or
+                InvalidOperationException or OperationCanceledException or Win32Exception) { }
+            finally { if (active == request) active = null; }
+        };
+        icon.DetachedFromVisualTree += (_, _) =>
+        {
+            active?.Cancel();
+            active = null;
+            if (icon.Child is Image { Source: Bitmap image })
+            {
+                icon.Child = placeholder;
+                image.Dispose();
+            }
+        };
     }
 
     private async Task OpenReviewedFileAsync(Window owner, string path, bool reveal)

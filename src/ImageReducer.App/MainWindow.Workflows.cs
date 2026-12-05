@@ -1,3 +1,4 @@
+using System.Collections.ObjectModel;
 using System.Diagnostics;
 using Avalonia;
 using Avalonia.Automation;
@@ -51,7 +52,7 @@ internal sealed partial class MainWindow
         IncludedPaths = samplePath is null ? _inventory.Where(file => file.Included).Select(file => file.Path).ToArray() : null,
         Mode = _mode, OutputFolder = _mode == "inplace" ? null : _output,
         Recursive = _recursive, RecycleOtherFiles = _mode == "inplace" && _recycleOther,
-        PermanentDelete = _mode != "copy" && _permanent, RemoveEmptyFolders = _mode != "copy" && _removeFolders,
+        RemoveEmptyFolders = _mode != "copy" && _removeFolders,
         FixMismatchedExtensions = _fixMismatchedExtensions,
         Background = _state.Background, PreventSleep = _state.PreventSleep,
         MaxCpuCores = _state.LimitCpuCores ? Math.Max(1, _state.MaxCpuCores ?? 1) : null
@@ -73,7 +74,7 @@ internal sealed partial class MainWindow
         var profile = CaptureProfile();
         if (settings.Mode != "inplace" && settings.OutputFolder is null)
         {
-            await ShowMessageAsync(T("Choose an output folder"), T("Use Browse in File handling to choose where the processed batch goes."));
+            await ShowMessageAsync(T("Choose an output folder"), T("Choose an output folder under Destination before starting the batch."));
             return;
         }
         if (!await ValidateRulesAsync(profile)) return;
@@ -90,7 +91,7 @@ internal sealed partial class MainWindow
                 if (!await ShowReviewAsync(settings, profile, review.Plan, scanProgress)) return;
                 _converting = true;
                 BatchReport? report;
-                try { report = await RunWithProgressAsync(review); }
+                try { report = await RunWithProgressAsync(review, settings, profile.FullVerification); }
                 finally { _converting = false; }
                 if (report is null) return;
                 await ShowReportAsync(report, settings);
@@ -125,25 +126,38 @@ internal sealed partial class MainWindow
     private async Task<bool> ShowReviewAsync(BatchSettings settings, ProcessingProfile profile, Task<BatchPlan> scan, ReviewScanProgress scanProgress)
     {
         var title = T("Review changes");
-        var window = NewDialog(title, 942, 745);
+        var window = NewDialog(title, 1120, 715);
         var changesSources = settings.Mode != "copy";
         var profileEntry = AllProfiles.FirstOrDefault(entry => entry.Rules.Name == profile.Name);
         var destination = settings.Mode == "inplace" ? T("Alongside the originals") : settings.OutputFolder;
-        var originalDisposition = Text(settings.Mode switch
+        var included = _inventory.Where(file => file.Included).ToArray();
+        var context = WorkflowFacts(
+            (T("Checked selection"), Text(F("{0:N0} files · {1}", included.Length, FormatBytes(included.Sum(file => file.Bytes))),
+                13, FontWeight.SemiBold), null),
+            (T("Destination"), Text(destination, 13, FontWeight.SemiBold), destination),
+            (T("Processing profile"), Text(profileEntry is null ? profile.Name : ProfileName(profileEntry), 13, FontWeight.SemiBold),
+                profileEntry is null ? profile.Name : ProfileName(profileEntry)));
+
+        var imageChanges = profile.Resolution == "resize"
+            ? T("Eligible images may be resized according to the processing profile.")
+            : T("Eligible images are evaluated at their original resolution.");
+        var originalDisposition = Hint(settings.Mode switch
         {
-            "copy" => T("Keep at their source"),
-            _ when settings.PermanentDelete => T("Permanently delete eligible originals after verified publication"),
-            _ => T("Recycle eligible originals after verified publication")
-        }, 12, muted: true, wrap: true);
-        var context = Stack(5, ReviewFact(T("Processing mode"), ModeLabel(settings.Mode)), ReviewFact(T("Destination"), destination),
-            Across(Text(T("Original files"), 12, FontWeight.SemiBold), originalDisposition, "126,*"),
-            ReviewFact(T("Profile"), profileEntry is null ? profile.Name : ProfileName(profileEntry)));
-        var sourceItems = new ListBox
+            "copy" => T("Copy writes to the destination and keeps source files in place."),
+            _ => T("Windows recycles verified originals, or permanently deletes them if the Recycle Bin is disabled on their drive.")
+        });
+        var dispositionTitle = Text(settings.Mode switch
         {
-            ItemsSource = settings.Sources, SelectionMode = SelectionMode.Single,
-            MaxHeight = 120, ItemTemplate = new FuncDataTemplate<string>((path, _) => Text(path, 12, wrap: true))
-        };
-        context.Children.Add(Advanced("review-sources", F("Sources ({0:N0})", settings.Sources.Count), sourceItems));
+            "copy" => T("Originals stay in place"),
+            _ => T("Verified originals may be removed")
+        }, 13, FontWeight.Bold, wrap: true);
+        Control Consequence(string icon, TextBlock caption, Control note, bool warning = false) =>
+            WorkflowBox(Across(LineIcon(icon, warning ? _colors.Warning : _colors.Success, 16),
+                Stack(3, caption, note), "23,*"), warning ? _colors.ModifiedFill : _colors.Active, new Thickness(12, 9));
+        var consequences = WorkflowColumns("*,*",
+            Consequence("image", Text(T("Image changes"), 13, FontWeight.Bold), Hint(imageChanges)),
+            Consequence("shield", dispositionTitle, originalDisposition, changesSources));
+
         var risks = Stack(4);
         void SetRisks(IEnumerable<string> items)
         {
@@ -151,41 +165,59 @@ internal sealed partial class MainWindow
             foreach (var risk in items) risks.Children.Add(Across(LineIcon("shield", _colors.Warning, 13), Hint(risk), "20,*"));
         }
         SetRisks(PendingReviewRisks(settings, profile));
-        var consequenceDetail = (Expander)Advanced("review-risks", T("Consequences and conditions"), risks);
-        consequenceDetail.IsExpanded = true;
-        var summary = Scroll(Stack(8, context, consequenceDetail));
-        summary.MaxHeight = 289;
+        var sourceItems = new ListBox
+        {
+            ItemsSource = settings.Sources, SelectionMode = SelectionMode.Single,
+            MaxHeight = 120, ItemTemplate = new FuncDataTemplate<string>((path, _) => Text(path, 12, wrap: true))
+        };
+        var detail = (Expander)Advanced("review-risks", T("Consequences and conditions"), Stack(6, risks,
+            Advanced("review-sources", F("Sources ({0:N0})", settings.Sources.Count), sourceItems)));
+        detail.IsExpanded = true;
+        var consequenceDetail = Scroll(detail);
+        consequenceDetail.MaxHeight = 116;
 
         var scanStatus = Text(T("Scanning checked files…"), 15, FontWeight.SemiBold);
         var scanPath = Text(null, 12, muted: true);
-        scanPath.TextTrimming = TextTrimming.CharacterEllipsis;
         var loading = StageProgress(scanStatus, scanPath, out var showScan);
         var scanNote = Hint(T("You can approve the full selection now. Already checked files are processed first. Remaining files are checked and processed in batches."));
         loading.Children.Add(scanPath);
         loading.Children.Add(scanNote);
-        var planned = new ContentControl { Content = loading, HorizontalContentAlignment = HorizontalAlignment.Stretch,
-            VerticalContentAlignment = VerticalAlignment.Stretch };
+        var planned = new ContentControl
+        {
+            Content = WorkflowBox(Stack(9, Text(T("Planned operations"), 16, FontWeight.SemiBold), loading),
+                _colors.Surface, new Thickness(12)), HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            VerticalContentAlignment = VerticalAlignment.Stretch
+        };
         var body = new Grid { RowDefinitions = new RowDefinitions("Auto,*,Auto"), RowSpacing = 10 };
-        Put(body, summary);
+        Put(body, context);
         Put(body, planned, 0, 1);
 
         bool canRun = settings.IncludedPaths is { Count: > 0 };
         bool sourceChangesApproved = !changesSources;
-        var run = ActionButton(T("Accept and start conversion"), () =>
+        var approvalGuide = Hint("");
+        var run = WorkflowButton(T("Accept and start conversion"), () =>
         {
             if (canRun && sourceChangesApproved && !scan.IsFaulted && !scan.IsCanceled) window.Close(true);
             return Task.CompletedTask;
-        }, primary: !changesSources, danger: changesSources, icon: "checklist");
-        run.IsEnabled = canRun && sourceChangesApproved;
+        }, icon: "right", danger: changesSources);
+        void RefreshApproval()
+        {
+            run.IsEnabled = canRun && sourceChangesApproved;
+            approvalGuide.Text = !canRun ? T("No planned changes are ready to start.")
+                : sourceChangesApproved ? T("Only acceptance authorizes writing these files.")
+                : T("Acknowledge changes to originals to continue.");
+        }
+        RefreshApproval();
         var approval = Check(T("I approve the listed changes to my source files."), false, allow =>
         {
             sourceChangesApproved = allow;
-            run.IsEnabled = canRun && sourceChangesApproved;
+            RefreshApproval();
         });
         approval.IsVisible = changesSources && canRun;
-        Put(body, approval, 0, 2);
+        Put(body, Stack(6, consequences, consequenceDetail, approval), 0, 2);
         SetHelp(run, T("Approve the full selection and start processing ready files."), showOnDisabled: true);
-        window.Content = DialogLayout(title, null, body, ActionButton(T("Cancel"), () => CloseAsync(window)), run);
+        SetWorkflowContent(window, title, settings, body, WorkflowFooter("shield", approvalGuide,
+            ActionButton(T("Cancel"), () => CloseAsync(window)), run));
 
         var displayed = window.ShowDialog<bool>(this);
         scanProgress.Connect(showScan);
@@ -201,11 +233,14 @@ internal sealed partial class MainWindow
                     var active = plan.Rows.Count(row => row.Action is "Process" or "Transfer" or "Recycle" or "Rename");
                     canRun = active > 0;
                     approval.IsVisible = changesSources && canRun;
-                    run.IsEnabled = canRun && sourceChangesApproved;
+                    RefreshApproval();
                     SetHelp(run, canRun ? T("Start processing the reviewed files.") : T("There are no planned changes to start."),
                         showOnDisabled: true);
                     if (settings.Mode == "inplace" && canRun && plan.Rows.Count(row => row.Action == "Rename") == active)
+                    {
+                        dispositionTitle.Text = T("Original filenames may change");
                         originalDisposition.Text = T("Rename verified originals in place");
+                    }
                     SetRisks(plan.Risks);
                     planned.Content = BuildPlannedOperations(window, plan);
                 }
@@ -213,7 +248,7 @@ internal sealed partial class MainWindow
                 {
                     canRun = false;
                     approval.IsVisible = false;
-                    run.IsEnabled = false;
+                    RefreshApproval();
                     SetHelp(run, T("The scan could not be completed."), showOnDisabled: true);
                     planned.Content = Stack(6, Text(T("The scan could not be completed."), 15, FontWeight.SemiBold),
                         Hint(scan.Exception?.GetBaseException().Message ?? T("The scan was canceled.")));
@@ -279,23 +314,28 @@ internal sealed partial class MainWindow
 
         var files = VirtualRows(planRows, row => PlanItem(window, row));
         var filter = Select(T("Filter planned operations"), "all", value => files.ItemsSource = value == "all" ? planRows : indexed[value], filters.ToArray());
-        filter.MinWidth = 210;
-        var heading = Stack(3, Text(T("Planned operations"), 15, FontWeight.SemiBold),
-            Hint(F("{0:N0} files reviewed. Final choices can depend on verified encoded sizes.", planRows.Count)));
-        var body = new Grid { RowDefinitions = new RowDefinitions("Auto,*"), RowSpacing = 10 };
-        Put(body, Across(heading, filter));
-        Put(body, files, 0, 1);
+        var inspected = StatusBadge(F("{0:N0} inspected", planRows.Count), _colors.Success);
+        var heading = Across(Text(T("Planned operations"), 16, FontWeight.SemiBold), Row(8, inspected, filter));
+        heading.SizeChanged += (_, args) =>
+        {
+            inspected.IsVisible = args.NewSize.Width >= 610;
+            filter.MaxWidth = Math.Min(210, args.NewSize.Width * 0.42);
+        };
+        SetHelp(inspected, T("Final choices can depend on verified encoded sizes."));
+        var body = new Grid { RowDefinitions = new RowDefinitions("Auto,*"), RowSpacing = 6 };
+        Put(body, heading);
+        Put(body, WorkflowTable(PlanColumns, files, [T("Source file"), T("Planned action"), T("Reason"), T("Input size")]), 0, 1);
         return body;
     }
 
-    private Control ReviewFact(string label, string? value) => Across(Text(label, 12, FontWeight.SemiBold), Text(value, 12, muted: true, wrap: true), "126,*");
+    private const string PlanColumns = "2.1*,1.65*,3.7*,82";
 
     private Control PlanItem(Window owner, PlanRow row)
     {
-        var file = Text(row.RelativePath, 13, FontWeight.SemiBold, wrap: true);
+        var file = WorkflowFile(row.Path, row.RelativePath, BatchEngine.CanPreviewReviewFile(row), row);
         AttachReviewThumbnail(file, row);
-        var line = Stack(3, Across(file, StatusBadge(ActionLabel(row.Action), row.Action == "Recycle" ? _colors.Warning : null)));
-        var facts = new List<string> { FormatBytes(row.Bytes) };
+        var source = Across(file, ReviewFileActions(owner, row.Path));
+        var facts = new List<string> { row.Reason };
         if (row.Width > 0 && row.Height > 0)
         {
             var dimensions = F("{0} × {1}", row.Width, row.Height);
@@ -305,11 +345,15 @@ internal sealed partial class MainWindow
         }
         if (row.CorrectedOutput is { } corrected) facts.Add(F("Keep original format as {0}", corrected));
         if (row.ProposedOutput is { } output && output != row.CorrectedOutput) facts.Add(F("Output may be {0}", output));
-        var actions = ReviewFileActions(owner, row.Path);
-        var details = Across(Stack(3, Hint(string.Join("  ·  ", facts)), Hint(row.Reason)), actions);
-        details.ColumnSpacing = 10;
-        line.Children.Add(details);
-        return line;
+        var reason = Text(row.Reason, 12, muted: true);
+        ToolTip.SetTip(reason, string.Join(Environment.NewLine, facts));
+        var action = StatusBadge(ActionLabel(row.Action), row.Action switch
+        {
+            "Recycle" or "Skip" => _colors.Warning,
+            "Process" => _colors.Success,
+            _ => _colors.Muted
+        });
+        return WorkflowColumns(PlanColumns, source, action, reason, WorkflowBytes(FormatBytes(row.Bytes)));
     }
 
     private static string ActionLabel(string action) => action switch
@@ -323,27 +367,48 @@ internal sealed partial class MainWindow
     private async Task ShowReportAsync(BatchReport report, BatchSettings settings)
     {
         var title = report.Canceled ? T("Conversion canceled") : T("Conversion complete");
-        var window = NewDialog(title, 972, 727);
+        var window = NewDialog(title, 1160, 745);
         var rows = report.Rows;
         var outcomes = rows.GroupBy(row => row.Outcome).ToDictionary(group => group.Key, group => group.ToArray(), StringComparer.Ordinal);
-        var published = rows.Where(row => row.Destination is not null && row.OutputBytes > 0).ToArray();
+        var delivered = rows.Where(row => row.Destination is not null && row.OutputBytes > 0).ToArray();
+        var volumes = report.Volumes;
+        var written = volumes.Sum(volume => volume.WrittenBytes);
         var recycled = rows.Sum(row => row.RecycledBytes + row.DestinationRecycledBytes);
-        var header = new Grid { ColumnDefinitions = new ColumnDefinitions("*,9,*,9,*") };
-        Put(header, Metric(T("Files delivered"), F("{0:N0}", published.Length)), 0);
-        Put(header, Metric(T("Logical size savings"), FormatSignedBytes(report.LogicalSavings), report.LogicalSavings > 0 ? _colors.Success : null), 2);
-        Put(header, Metric(T("Confirmed in Recycle Bin"), FormatBytes(recycled)), 4);
-        var volumes = Scroll(BuildVolumeSummary(report));
-        volumes.MaxHeight = 150;
+        var sourcePaths = new HashSet<string>(_inventory.Where(file => file.Included).Select(file => file.Path), PathComparer);
+        var retained = rows.Where(row => sourcePaths.Contains(row.Path) && !row.SourceDisposed && row.RecycledBytes == 0 &&
+            row.Outcome is not ("Warning" or "RecoveryRequired")).Select(row => row.Path).Distinct(PathComparer).Count();
+        var band = WorkflowStorageBand(delivered.Sum(row => row.SourceBytes), delivered.Sum(row => row.OutputBytes), report.LogicalSavings);
+        var metrics = WorkflowFacts(
+            (T("Written to destination"), Text(FormatBytes(written), 20, FontWeight.SemiBold), null),
+            (T("Originals retained"), Text(F("{0:N0} files", retained), 20, FontWeight.SemiBold),
+                T("Source paths retained in place, including skipped and canceled files.")),
+            (T("Confirmed in Recycle Bin"), Text(FormatBytes(recycled), 20, FontWeight.SemiBold), null),
+            (T("Est. free-space change"), Text(FormatSignedBytes(volumes.Sum(volume => volume.NetNow)), 20, FontWeight.SemiBold),
+                T("Estimated free-space change across affected drives before emptying the Recycle Bin.")));
+        var volumeDetails = Scroll(BuildVolumeSummary(report, volumes));
+        volumeDetails.MaxHeight = 95;
+        var details = (Expander)Advanced("result-storage", T("Storage by drive"), volumeDetails);
+        details.IsExpanded = false;
         var filterValues = new List<(string, string)> { ("all", F("All results ({0:N0})", rows.Count)) };
         filterValues.AddRange(outcomes.Select(pair => (pair.Key, F("{0} ({1:N0})", OutcomeLabel(pair.Key), pair.Value.Length))));
         var files = VirtualRows(rows, ResultItem);
         var filter = Select(T("Filter results"), "all", value => files.ItemsSource = value == "all" ? rows : outcomes[value], filterValues.ToArray());
-        filter.MinWidth = 170;
-        var body = new Grid { RowDefinitions = new RowDefinitions("Auto,Auto,Auto,*"), RowSpacing = 10 };
-        Put(body, header, 0);
-        Put(body, volumes, 0, 1);
-        Put(body, Across(Text(T("File results"), 15, FontWeight.SemiBold), filter), 0, 2);
-        Put(body, files, 0, 3);
+        var counts = Row(6, StatusBadge(F("{0:N0} delivered", delivered.Length), _colors.Success));
+        if (outcomes.TryGetValue("Skipped", out var skipped))
+            counts.Children.Add(StatusBadge(F("{0:N0} skipped", skipped.Length), _colors.Warning));
+        var heading = Across(Text(T("File results"), 16, FontWeight.SemiBold), Row(8, counts, filter));
+        heading.SizeChanged += (_, args) =>
+        {
+            counts.IsVisible = args.NewSize.Width >= 610;
+            filter.MaxWidth = Math.Min(210, args.NewSize.Width * 0.42);
+        };
+        var body = new Grid { RowDefinitions = new RowDefinitions("Auto,Auto,Auto,Auto,*"), RowSpacing = 8 };
+        Put(body, band);
+        Put(body, metrics, 0, 1);
+        Put(body, details, 0, 2);
+        Put(body, heading, 0, 3);
+        Put(body, WorkflowTable(ResultColumns, files,
+            [T("Source file"), T("Result"), T("Output filename"), T("Decision reason"), T("Written")]), 0, 4);
 
         string? ResultFolder(ResultRow? row) => row switch
         {
@@ -366,19 +431,22 @@ internal sealed partial class MainWindow
             revealText.TextWrapping = TextWrapping.Wrap;
             revealText.TextTrimming = TextTrimming.None;
         }
-        var actions = Row(7, ActionButton(T("Export CSV"), () => ExportAsync(window, report), icon: "file"),
-            ActionButton(T("Done"), () => CloseAsync(window), primary: true));
-        var footer = Across(reveal, actions);
+        var actions = new WrapPanel();
+        var export = ActionButton(T("Export CSV"), () => ExportAsync(window, report), icon: "file");
+        export.Margin = new Thickness(0, 0, 7, 0);
+        actions.Children.Add(export);
+        actions.Children.Add(reveal);
+        var footer = Across(actions, WorkflowButton(T("Done"), () => CloseAsync(window)));
         footer.ColumnSpacing = 8;
-        window.Content = DialogLayoutWithFooter(title, F("{0:N0} result records", rows.Count), body, footer);
+        SetWorkflowContent(window, title, settings, body, footer);
         await window.ShowDialog(this);
     }
 
-    private Control BuildVolumeSummary(BatchReport report)
+    private Control BuildVolumeSummary(BatchReport report, IReadOnlyList<VolumeResult> volumes)
     {
         var originals = report.Rows.Where(row => !row.SourceDisposed && row.RecycledBytes == 0).Sum(row => row.SourceBytes);
         var entries = Stack(5, Hint(F("{0} of original files remain at their sources.", FormatBytes(originals))));
-        foreach (var volume in report.Volumes)
+        foreach (var volume in volumes)
             entries.Children.Add(Hint(F("{0}  ·  {1} written  ·  {2} in the Bin  ·  Estimated free-space change {3} now, {4} after emptying the Bin",
                 volume.Volume, FormatBytes(volume.WrittenBytes), FormatBytes(volume.RecycledBytes),
                 FormatSignedBytes(volume.NetNow), FormatSignedBytes(volume.NetAfterEmptying))));
@@ -387,43 +455,39 @@ internal sealed partial class MainWindow
 
     private static string FormatSignedBytes(long value) => value > 0 ? "+" + FormatBytes(value) : FormatBytes(value);
 
-    private Control Metric(string caption, string value, IBrush? ink = null)
-    {
-        var number = Text(value, 17, FontWeight.SemiBold);
-        if (ink is not null) number.Foreground = ink;
-        var box = new Border
-        {
-            Background = _colors.Subtle, BorderBrush = _colors.Line, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(7),
-            Padding = new Thickness(11), Child = Stack(4, Hint(caption), number)
-        };
-        return box;
-    }
+    private const string ResultColumns = "2.1*,1.5*,1.6*,2.8*,82";
 
     private Control ResultItem(ResultRow row)
     {
-        var filename = Text(DisplayName(row.Path), 13, FontWeight.SemiBold, wrap: true);
-        ToolTip.SetTip(filename, row.Path);
+        var filename = WorkflowFile(row.Path, DisplayName(row.Path));
+        var output = Text(row.Destination is { } outputPath ? DisplayName(outputPath) : "—", 12);
+        if (row.Destination is not null) ToolTip.SetTip(output, row.Destination);
         var values = row.OutputBytes > 0 ? F("{0} → {1}", FormatBytes(row.SourceBytes), FormatBytes(row.OutputBytes)) : FormatBytes(row.SourceBytes);
-        var details = row.Destination is null ? values : F("{0}  ·  {1}", values, row.Destination);
+        var reason = Text(row.Reason, 12, muted: true);
+        ToolTip.SetTip(reason, row.Reason + Environment.NewLine + values);
         var ink = row.Outcome switch
         {
             "Failed" or "RecoveryRequired" => _colors.DangerFill,
-            "Recycled" or "Warning" or "PublishedSourceRetained" => _colors.Warning,
+            "Skipped" or "Recycled" or "Warning" or "PublishedSourceRetained" => _colors.Warning,
             "Published" => _colors.Success,
-            _ => null
+            _ => _colors.Muted
         };
-        return Stack(3, Across(filename, StatusBadge(OutcomeLabel(row.Outcome), ink)), Hint(details), Hint(row.Reason));
+        var written = row.Destination is not null && row.Outcome is "Published" or "PublishedSourceRetained"
+            ? FormatBytes(row.SourceRenamed ? 0 : row.OutputBytes) : "—";
+        return WorkflowColumns(ResultColumns, filename, StatusBadge(OutcomeLabel(row.Outcome), ink), output, reason, WorkflowBytes(written));
     }
 
-    private Control StatusBadge(string label, IBrush? ink)
+    private Control StatusBadge(string label, IBrush ink)
     {
-        var text = Text(label, 12, FontWeight.SemiBold, muted: true);
-        if (ink is null) return text;
-        text.Foreground = ink;
+        var foreground = Text(label, 11, FontWeight.SemiBold);
+        foreground.Foreground = ink;
+        ToolTip.SetTip(foreground, label);
         return new Border
         {
-            Background = _colors.Subtle, CornerRadius = new CornerRadius(4), Child = text,
-            Padding = new Thickness(6, 2), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(6, 0, 0, 0)
+            Background = ink == _colors.Success ? _colors.Active :
+                ink == _colors.Warning ? _colors.ModifiedFill : _colors.Subtle,
+            CornerRadius = new CornerRadius(4), Child = foreground, Padding = new Thickness(6, 2),
+            VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Left
         };
     }
 
@@ -504,13 +568,13 @@ internal sealed partial class MainWindow
             T("Allow for this run"), danger: true, owner: owner, dismiss: T("Skip permanent overwrites"), ct: ct);
     }
 
-    private async Task<BatchReport?> RunWithProgressAsync(BatchReview review)
+    private async Task<BatchReport?> RunWithProgressAsync(BatchReview review, BatchSettings settings, bool fullVerification)
     {
         using var cancel = new CancellationTokenSource();
         var control = new BatchRunControl();
         var title = T("Running conversion");
-        var window = NewDialog(title, 610, 355);
-        var name = Text(T("Processing"), 15, FontWeight.SemiBold);
+        var window = NewDialog(title, 1000, 758);
+        var name = BandText(T("Processing"), 12, ink: _colors.BandMuted);
         var finished = false;
         var confirming = false;
         Button? stop = null;
@@ -532,8 +596,8 @@ internal sealed partial class MainWindow
             }
             finally { confirming = false; }
         }
-        stop = ActionButton(T("Abort"), RequestStopAsync);
-        pause = ActionButton(T("Pause"), () =>
+        stop = ActionButton(T("Abort…"), RequestStopAsync);
+        pause = WorkflowButton(T("Pause"), () =>
         {
             if (control.IsPaused)
             {
@@ -557,9 +621,10 @@ internal sealed partial class MainWindow
             args.Cancel = true;
             Dispatcher.UIThread.Post(async () => await RequestStopAsync());
         };
-        var body = BuildConversionProgressBody(name, control, () => !finished && !cancel.IsCancellationRequested, out var showProgress);
+        var body = BuildConversionProgressBody(review, name, control, fullVerification, () => !finished && !cancel.IsCancellationRequested, out var showProgress);
         showProgress(new("Processing", 0, 0, "") { ScanInProgress = !review.Plan.IsCompleted });
-        SetFixedDialogContent(window, DialogLayout(title, null, Scroll(body), pause, stop),
+        SetWorkflowContent(window, title, settings, body, WorkflowFooter("shield",
+            Hint(T("Completed outputs are kept if the run is aborted.")), stop, pause),
             minimize: () => WindowState = WindowState.Minimized);
         var displayed = window.ShowDialog(this);
         void ProgressStateChanged(object? sender, AvaloniaPropertyChangedEventArgs args)
@@ -621,7 +686,7 @@ internal sealed partial class MainWindow
         dialogs[^1].Activate();
     }
 
-    private StackPanel StageProgress(TextBlock stage, TextBlock path, out Action<BatchProgress> render, bool conversion = false)
+    private StackPanel StageProgress(TextBlock stage, TextBlock path, out Action<BatchProgress> render)
     {
         var count = Text(null, 12, muted: true);
         var bar = new ProgressBar { Height = 7, IsIndeterminate = true, Foreground = _colors.Accent };
@@ -636,55 +701,113 @@ internal sealed partial class MainWindow
                 count.Text = F("{0:N0} / {1:N0}  ·  {2:P0}", update.Done, update.Total, (double)update.Done / update.Total);
             }
             else if (update.ScanInProgress) count.Text = F("{0:N0} processed · checking files…", update.Done);
-            else count.Text = F(conversion ? "{0:N0} processed" : "{0:N0} found", update.Done);
+            else count.Text = F("{0:N0} found", update.Done);
             path.Text = update.Path;
         };
         return Stack(10, Across(stage, count), bar);
     }
 
-    private Control BuildConversionProgressBody(TextBlock stage, BatchRunControl control, Func<bool> isActive,
-        out Action<BatchProgress> render)
+    private Control BuildConversionProgressBody(BatchReview review, TextBlock stage, BatchRunControl control,
+        bool fullVerification, Func<bool> isActive, out Action<BatchProgress> render)
     {
-        var path = Hint("");
-        var body = StageProgress(stage, path, out var showStage, conversion: true);
-        var totalInput = Text("—", 14, FontWeight.SemiBold);
-        var processedInput = Text(FormatBytes(0), 14, FontWeight.SemiBold);
-        var output = Text(FormatBytes(0), 14, FontWeight.SemiBold);
-        var relative = Text("—", 14, FontWeight.SemiBold);
-        var grid = new Grid
+        var count = BandText("0", 44, FontWeight.SemiBold);
+        var total = BandText(T("files processed"), 20, ink: _colors.BandMuted);
+        var percentage = BandText("—", 32, FontWeight.SemiBold, _colors.Lime);
+        var bar = WorkflowProgressBar(_colors.Lime);
+        var countLine = Row(9, count, total);
+        total.VerticalAlignment = VerticalAlignment.Bottom;
+        total.Margin = new Thickness(0, 0, 0, 6);
+        var band = WorkflowBand(Stack(5, BandText(T("BATCH PROGRESS"), 10, FontWeight.Bold, _colors.BandMuted),
+            Across(countLine, percentage), bar, stage));
+
+        var totalInput = Text("—", 20, FontWeight.SemiBold);
+        var processedInput = Text(FormatBytes(0), 20, FontWeight.SemiBold);
+        var output = Text(FormatBytes(0), 20, FontWeight.SemiBold);
+        var relative = Text("—", 20, FontWeight.SemiBold);
+        var metrics = WorkflowFacts(
+            (T("Planned input"), totalInput, T("Original size of the planned files to process, transfer or keep in place.")),
+            (T("Processed input"), processedInput, T("Original size of the files counted in the current output.")),
+            (T("Current output"), output, T("Size of published outputs and files kept in place so far.")),
+            (T("Average relative output size"), relative, T("Average of the output-to-input ratios for completed images.")));
+
+        const string activityColumns = "2.5*,1.5*,2*,82";
+        var recent = new ObservableCollection<string>();
+        var recentPaths = new HashSet<string>(PathComparer);
+        var sourceFiles = new Dictionary<string, SourceFile>(PathComparer);
+        foreach (var file in _inventory)
+            if (file.Included) sourceFiles.TryAdd(file.Path, file);
+        Dictionary<string, PlanRow>? planned = null;
+        var activity = VirtualRows(recent, path =>
         {
-            ColumnDefinitions = new ColumnDefinitions("*,*"), RowDefinitions = new RowDefinitions("Auto,Auto"),
-            ColumnSpacing = 12, RowSpacing = 8
-        };
-        Put(grid, SizeMetric(T("Total input size"), totalInput, T("Original size of the planned files to process, transfer or keep in place.")));
-        Put(grid, SizeMetric(T("Processed input size"), processedInput, T("Original size of the files counted in the current output.")), 1);
-        Put(grid, SizeMetric(T("Current total output size"), output, T("Size of published outputs and files kept in place so far.")), 0, 1);
-        Put(grid, SizeMetric(T("Avg relative output size"), relative, T("Average of the output-to-input ratios for completed images.")), 1, 1);
-        body.Children.Add(grid);
-        body.Children.Add(path);
+            var source = sourceFiles.GetValueOrDefault(path);
+            var plan = planned?.GetValueOrDefault(path);
+            var bytes = plan?.Bytes ?? source?.Bytes;
+            return WorkflowColumns(activityColumns,
+                WorkflowFile(path, source?.Relative ?? DisplayName(path), source?.ExtensionKind is not null),
+                StatusBadge(T("Reported"), _colors.Success),
+                Text(plan is not null ? ActionLabel(plan.Action) : "—", 12),
+                WorkflowBytes(bytes is not null ? FormatBytes(bytes.Value) : "—"));
+        });
+        var activityNote = Hint(T(fullVerification ? "Full output verification on" : "Full output verification off"));
+        activityNote.TextAlignment = TextAlignment.Right;
+        SetHelp(activityNote, T("Recent files reported by the converter"));
+        var body = new Grid { RowDefinitions = new RowDefinitions("Auto,Auto,Auto,*"), RowSpacing = 9 };
+        Put(body, band);
+        Put(body, metrics, 0, 1);
+        Put(body, Across(Text(T("File activity"), 16, FontWeight.SemiBold), activityNote, "*,2*"), 0, 2);
+        Put(body, WorkflowTable(activityColumns, activity,
+            [T("Source file"), T("State"), T("Planned action"), T("Input size")]), 0, 3);
+
         render = update =>
         {
             if (!isActive()) return;
             var displayStage = update.Stage;
             if (control.IsPaused && update.Stage == "Processing") displayStage = "Pausing…";
             else if (!control.IsPaused && update.Stage == "Paused") displayStage = "Processing";
-            showStage(displayStage == update.Stage ? update : update with { Stage = displayStage });
-            if (update.TotalInputBytes is { } bytes) totalInput.Text = FormatBytes(bytes);
+            stage.Text = update.Path.Length > 0 && displayStage == "Processing"
+                ? F("Processing {0}", DisplayName(update.Path)) : T(displayStage);
+            ToolTip.SetTip(stage, update.Path.Length > 0 ? update.Path : null);
+
+            count.Text = F("{0:N0}", update.Done);
+            bar.IsIndeterminate = update.Total <= 0;
+            if (update.Total > 0)
+            {
+                bar.Maximum = update.Total;
+                bar.Value = Math.Clamp(update.Done, 0, update.Total);
+                total.Text = F("/ {0:N0} files", update.Total);
+                percentage.Text = F("{0:P0}", bar.Value / bar.Maximum);
+            }
+            else
+            {
+                total.Text = T(update.ScanInProgress ? "processed · checking files…" : "files processed");
+                percentage.Text = "—";
+            }
+            if (update.TotalInputBytes is { } bytes)
+                totalInput.Text = update.Total > 0 ? FormatBytes(bytes) : F("{0} inspected", FormatBytes(bytes));
             if (update.Sizes is { } sizes)
             {
                 processedInput.Text = FormatBytes(sizes.ProcessedInputBytes);
                 output.Text = FormatBytes(sizes.OutputBytes);
                 relative.Text = sizes.AverageRelativeOutputSize is { } ratio ? F("{0:P1}", ratio) : "—";
             }
+            if (planned is null && review.Plan.IsCompletedSuccessfully)
+            {
+                planned = new Dictionary<string, PlanRow>(PathComparer);
+                foreach (var row in review.Plan.Result.Rows) planned.TryAdd(row.Path, row);
+                activity.ItemsSource = null;
+                activity.ItemsSource = recent;
+            }
+            if (update.Stage == "Processing" && update.Path.Length > 0 && recentPaths.Add(update.Path))
+            {
+                recent.Insert(0, update.Path);
+                if (recent.Count > 150)
+                {
+                    recentPaths.Remove(recent[^1]);
+                    recent.RemoveAt(recent.Count - 1);
+                }
+            }
         };
         return body;
-    }
-
-    private Control SizeMetric(string caption, TextBlock value, string help)
-    {
-        var metric = Stack(2, Hint(caption), value);
-        ToolTip.SetTip(metric, help);
-        return metric;
     }
 
     private async Task<bool> WaitForRestoredOwnerAsync()
@@ -752,19 +875,29 @@ internal sealed partial class MainWindow
     {
         var list = new ListBox
         {
-            ItemsSource = items, Background = _colors.Surface, BorderBrush = _colors.Line, BorderThickness = new Thickness(1),
+            ItemsSource = items, Background = _colors.Surface, BorderThickness = new Thickness(0),
             ItemsPanel = new FuncTemplate<Panel?>(() => new VirtualizingStackPanel()),
             ItemTemplate = new FuncDataTemplate<TItem>((item, _) =>
             {
                 if (item is null) return new Border();
-                return new Border { Child = build(item), BorderBrush = _colors.Line, BorderThickness = new Thickness(0, 0, 0, 1), Padding = new Thickness(1, 6) };
+                return new Border
+                {
+                    Child = build(item), BorderBrush = _colors.Line, BorderThickness = new Thickness(0, 0, 0, 1),
+                    MinHeight = 42, Padding = new Thickness(12, 4)
+                };
             })
         };
         list.Styles.Add(new Style(selector => selector.OfType<ListBoxItem>())
         {
-            Setters = { new Setter(ContentControl.HorizontalContentAlignmentProperty, HorizontalAlignment.Stretch) }
+            Setters =
+            {
+                new Setter(ContentControl.HorizontalContentAlignmentProperty, HorizontalAlignment.Stretch),
+                new Setter(TemplatedControl.PaddingProperty, new Thickness(0)),
+                new Setter(Layoutable.MinHeightProperty, 0d)
+            }
         });
         ScrollViewer.SetHorizontalScrollBarVisibility(list, ScrollBarVisibility.Disabled);
+        ScrollViewer.SetVerticalScrollBarVisibility(list, ScrollBarVisibility.Visible);
         return list;
     }
 
@@ -869,7 +1002,7 @@ internal sealed partial class MainWindow
     {
         if (!await WaitForRestoredOwnerAsync()) return;
         var window = NewDialog(caption, 560, 279);
-        window.Content = DialogLayout(caption, null, Scroll(Text(body, 13, wrap: true)),
+        window.Content = DialogLayout(caption, null, Scroll(Text(body, wrap: true)),
             ActionButton(T("OK"), () => CloseAsync(window), primary: true));
         await window.ShowDialog(owner ?? this);
     }
@@ -879,7 +1012,7 @@ internal sealed partial class MainWindow
     {
         ct.ThrowIfCancellationRequested();
         var window = NewDialog(caption, 510, 261);
-        SetFixedDialogContent(window, DialogLayout(caption, null, Scroll(Text(body, 13, wrap: true)),
+        SetFixedDialogContent(window, DialogLayout(caption, null, Scroll(Text(body, wrap: true)),
             ActionButton(dismiss ?? T("Cancel"), () => CloseAsync(window)),
             ActionButton(confirm, () => { window.Close(true); return Task.CompletedTask; }, primary: !danger, danger: danger)));
         using var canceled = ct.Register(() => Dispatcher.UIThread.Post(() => { if (window.IsVisible) window.Close(); }));

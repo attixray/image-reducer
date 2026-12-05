@@ -171,7 +171,7 @@ public sealed class SafeFilePublisher : IAsyncDisposable
             ConfirmCompanionsUnchanged(work);
             foreach (var member in work)
                 if (member.Disposition == SourceDisposition.Recycle && member.Request.Mode is PublicationMode.MoveOriginal or PublicationMode.EncodedMove &&
-                    WindowsRecycle.MoveUnavailableReason(member.SourcePath) is { } reason)
+                    WindowsRecycle.UnavailableReason(member.SourcePath) is { } reason)
                     throw new PublicationSkippedException(reason);
             await ApproveConflictsAsync().ConfigureAwait(false);
             journal ??= new FileJournal(journalPath);
@@ -325,6 +325,8 @@ public sealed class SafeFilePublisher : IAsyncDisposable
                         var current = await FileSnapshot.CaptureAsync(source, member.SourcePath, true, CancellationToken.None)
                             .ConfigureAwait(false);
                         if (!member.Source.Matches(current)) throw ChangedSource();
+                        if (member.Request.RequireDisabledSourceBin && WindowsRecycle.Availability(member.SourcePath) != RecycleAvailability.Disabled)
+                            throw new IOException("The source drive’s Recycle Bin setting changed before removal.");
                         FilePaths.RenameHandle(source.SafeFileHandle, member.Recovery!);
                     }
                     member.DispositionConfirmed = true;

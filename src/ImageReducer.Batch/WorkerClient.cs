@@ -35,6 +35,8 @@ internal sealed class WorkerClient(bool background, IEnumerable<string>? previou
         Action<string, string?>? reportPhase = null, CodecTempFiles? codecFiles = null,
         SavingsEstimateContext? savingsEstimateContext = null)
     {
+        // The worker receives the active thresholds while profiles retain the entered percentages.
+        var workerProfile = profile with { OriginalSavings = profile.EffectiveOriginalSavings, FullSavings = profile.EffectiveFullSavings };
         while (true)
         {
             token.ThrowIfCancellationRequested();
@@ -43,7 +45,7 @@ internal sealed class WorkerClient(bool background, IEnumerable<string>? previou
             string? stage = codecFiles?.Parent ?? directory?.NewAttempt();
             var stageFiles = codecFiles?.Reserve();
             var request = new { v = 1, id, op = codecFiles is null ? op : "processToFiles", source, stage, stageFiles,
-                profile, renderPreview = preview, codecThreads, reportProgress = reportPhase is not null, savingsEstimateContext };
+                profile = workerProfile, renderPreview = preview, codecThreads, reportProgress = reportPhase is not null, savingsEstimateContext };
             try
             {
                 var result = await ExchangeAsync(id, request, token, reportPhase is null ? null : (phase, file) =>

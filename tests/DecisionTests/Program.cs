@@ -1,6 +1,14 @@
 using ImageReducer.Batch;
+using ImageReducer.Batch.Files;
 
 if (WorkerFaults.IsChild) { await WorkerFaults.Simulate(); return; }
+foreach (var availability in Enum.GetValues<RecycleAvailability>())
+{
+    var expected = availability == RecycleAvailability.Disabled ? SourceDisposition.DeletePermanently : SourceDisposition.Recycle;
+    if (WindowsRecycle.DefaultDisposition(availability) != expected)
+        throw new Exception($"Unexpected original disposition for {availability}.");
+}
+
 var p = new ProcessingProfile { WidthLimit = 1920, HeightLimit = 1920, MegapixelLimit = null };
 var image = new ImageInspection { Format = "jpeg", Width = 4000, Height = 3000 };
 const long mb = 1_000_000;
@@ -17,6 +25,9 @@ void Expect(string label, string? expected, ImageInspection input, ProcessingPro
     if (result.Winner?.Kind != expected) throw new Exception($"{label}: expected {expected ?? "skip"}, got {result.Winner?.Kind} ({result.Reason})");
     passed++;
 }
+var legacySavings = System.Text.Json.JsonSerializer.Deserialize<ProcessingProfile>("""{"OriginalSavings":15,"FullSavings":null}""")!;
+if (legacySavings.EffectiveOriginalSavings != 15 || legacySavings.EffectiveFullSavings is not null)
+    throw new Exception("Legacy profiles must keep their saved savings settings.");
 var original = Make("original", mb, "jpeg");
 Expect("10 percent equality", "resized", image, p, original, Make("resized", 900_000));
 Expect("one byte over threshold", "original", image, p, original, Make("resized", 900_001));
@@ -24,6 +35,12 @@ Expect("smallest lossless", "reversible", image, p, original, Make("reversible",
 Expect("secondary threshold", "reversible", image, p, original, Make("reversible", 820_000), Make("resized", 780_000));
 Expect("disabled secondary threshold", "resized", image, p with { FullSavings = null }, original, Make("reversible", 820_000), Make("resized", 780_000));
 Expect("disabled secondary threshold uses source alone", "resized", image, p with { FullSavings = null }, original, Make("reversible", 780_000), Make("resized", 850_000));
+Expect("unchecked full-resolution goal ignores its stored setting", "resized", image, p with { FullSavingsEnabled = false },
+    original, Make("reversible", 780_000), Make("resized", 850_000));
+var noSavingsGoals = p with { OriginalSavingsEnabled = false, FullSavingsEnabled = false };
+Expect("unchecked original goal allows a smaller resize", "resized", image, noSavingsGoals, original, Make("resized", 950_000));
+Expect("unchecked original goal still caps an optional resize at the original size", "original", image, noSavingsGoals,
+    original, Make("resized", 1_000_001));
 Expect("enforce stricter of two thresholds", "original", image, p with { OriginalSavings = 5, FullSavings = 15 }, original, Make("resized", 880_000));
 Expect("prefer JXL", "original", image, p with { Resolution = "keep" }, original, Make("pixelLossless", 1_100_000));
 Expect("force JXL", "pixelLossless", image, p with { Resolution = "keep", ForceFormat = true }, original, Make("pixelLossless", 1_100_000));

@@ -77,9 +77,9 @@ public sealed partial class BatchEngine
         string? MoveRecycleBlock(string path)
         {
             if (forSample || settings.Mode != "move" || settings.PermanentDelete) return null;
-            var volume = Path.GetPathRoot(path)!;
-            if (!recycleBlocks.TryGetValue(volume, out var reason))
-                recycleBlocks[volume] = reason = WindowsRecycle.MoveUnavailableReason(path);
+            var directory = Path.GetDirectoryName(path) ?? path;
+            if (!recycleBlocks.TryGetValue(directory, out var reason))
+                recycleBlocks[directory] = reason = WindowsRecycle.MoveUnavailableReason(path);
             return reason;
         }
         var excluded = settings.ExcludedPaths.ToHashSet(StringComparer.Ordinal);
@@ -294,7 +294,7 @@ public sealed partial class BatchEngine
         var risks = new List<string>();
         if (moveBlocked > 0)
             risks.Add($"Move will skip {moveBlocked:N0} of the reviewed files because the Recycle Bin is unavailable at their source. " +
-                "Under File handling, choose Copy to convert and keep the originals, or choose Permanently delete to move them.");
+                "Under Destination, choose Copy to convert and keep the originals.");
         var process = rows.Where(r => r.Action == "Process").ToList();
         int lossyPng = process.Count(r => r.ConvertedName is not null && images.TryGetValue(r.Path, out var png) && p.CanCompareLossyPng(png));
         if (lossyPng > 0) risks.Add($"{lossyPng:N0} PNG images may use full-resolution lossy JPEG XL below {p.PngLossyJxlPercent}% of the lossless JPEG XL size.");
@@ -320,7 +320,7 @@ public sealed partial class BatchEngine
         if (!p.PreserveFileTimes || !p.PreserveFolderTimes) risks.Add("The profile disables preservation of some file or folder dates.");
         int removals = rows.Count(r => r.Action == "Process" || (s.Mode == "move" && r.Action == "Transfer"));
         if (s.Mode != "copy" && removals > 0)
-            risks.Add($"{removals:N0} originals may be {(s.PermanentDelete ? "permanently deleted" : "sent to the Recycle Bin")} after verified publication.");
+            risks.Add($"{removals:N0} originals may be {(s.PermanentDelete ? "permanently deleted" : "recycled, or permanently deleted if recycling is disabled on their drive")} after verified publication.");
         int misc = rows.Count(r => r.Action == "Recycle");
         if (misc > 0) risks.Add($"{misc:N0} unrelated files will be sent to the Recycle Bin.");
         if ((s.Mode != "copy" && !s.PermanentDelete && removals > 0) || misc > 0)

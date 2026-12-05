@@ -13,6 +13,9 @@
   </PropertyGroup>
   <ItemGroup>
     <EmbeddedResource Include="Assets/ImageReducer.ico" />
+    <None Include="../../LICENSE" Link="LICENSE" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../../NOTICE.txt" Link="NOTICE.txt" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../../docs/ThirdParty.md" Link="licenses/ThirdParty.md" CopyToOutputDirectory="PreserveNewest" />
     <PackageReference Include="Avalonia.Desktop" Version="11.3.23" />
     <PackageReference Include="Avalonia.Themes.Fluent" Version="11.3.23" />
     <PackageReference Include="Velopack" Version="1.2.161" />

@@ -1,12 +1,14 @@
 using Avalonia;
 using Avalonia.Automation;
 using Avalonia.Controls;
+using Avalonia.Controls.Chrome;
 using Avalonia.Controls.Documents;
 using Avalonia.Controls.Primitives;
 using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Styling;
+using Avalonia.Platform;
 using ImageReducer.Batch;
 using static ImageReducer.App.ProfileNames;
 
@@ -14,6 +16,8 @@ namespace ImageReducer.App;
 
 internal sealed partial class MainWindow : Window
 {
+    private const double BodyFontSize = 12;
+
     private readonly BatchEngine _engine = new();
     private readonly HashSet<string> _excluded = new(PathComparer);
     private readonly List<string> _sources = [];
@@ -28,7 +32,6 @@ internal sealed partial class MainWindow : Window
     private string _mode = "copy";
     private string? _output;
     private bool _outputSelected;
-    private bool _permanent;
     private bool _removeFolders;
     private bool _fixMismatchedExtensions;
     private bool _sourcesExpanded;
@@ -45,6 +48,7 @@ internal sealed partial class MainWindow : Window
     private Button? _previewButton;
     private Button? _reviewButton;
     private ScrollViewer? _mainScroll;
+    private TextBlock? _selectionSummary;
     private readonly Palette _colors = new();
 
     private static readonly StringComparer PathComparer = StringComparer.Ordinal;
@@ -54,13 +58,14 @@ internal sealed partial class MainWindow : Window
         Title = F("Image Reducer {0}", ApplicationUpdates.CurrentVersion);
         using (var icon = typeof(MainWindow).Assembly.GetManifestResourceStream("ImageReducer.App.Assets.ImageReducer.ico")!)
             Icon = new WindowIcon(icon);
-        Width = 1256;
-        Height = 865;
-        MinWidth = 560;
-        MinHeight = 460;
+        var screen = Screens.Primary;
+        Width = Math.Min(1380, screen is null ? 1380 : screen.WorkingArea.Width / screen.Scaling - 24);
+        Height = Math.Min(930, screen is null ? 930 : screen.WorkingArea.Height / screen.Scaling - 48);
+        MinWidth = Math.Min(560, Width);
+        MinHeight = Math.Min(460, Height);
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
         FontFamily = new FontFamily("Segoe UI, Arial");
-        FontSize = 13;
+        FontSize = BodyFontSize;
         _state = AppState.Load(out _notice);
         _sourcesExpanded = !_state.RememberSourcesPanelState || _state.SourcesPanelExpanded;
         _fileHandlingExpanded = !_state.RememberFileHandlingPanelState || _state.FileHandlingPanelExpanded;
@@ -72,13 +77,24 @@ internal sealed partial class MainWindow : Window
         _recycleOther = _saved.RecycleOther;
         _moveOtherImages = _saved.MoveOtherImages;
         _moveOtherFiles = _saved.MoveOtherFiles;
+        StartFollowingSystemAccent();
         ApplyTheme();
+        if (OperatingSystem.IsWindows())
+        {
+            ExtendClientAreaChromeHints = ExtendClientAreaChromeHints.NoChrome;
+            ExtendClientAreaTitleBarHeightHint = 42;
+            ExtendClientAreaToDecorationsHint = true;
+            Bind(PaddingProperty, this.GetObservable(OffScreenMarginProperty));
+        }
         WindowsWindowBehavior.FollowTitleBarTheme(this);
         ActualThemeVariantChanged += (_, _) => RenderWorkspace();
         Closed += (_, _) =>
         {
             _inventoryCancel?.Cancel();
             _previewProbeCancel?.Cancel();
+            ClearFocusedImagePane();
+            ClearSourcePreviews();
+            StopFollowingSystemAccent();
         };
         Opened += RecoverOnStartup;
         RenderWorkspace();
@@ -89,25 +105,31 @@ internal sealed partial class MainWindow : Window
     private ProfileEntry CurrentProfile => new(_profile, _recursive, _recycleOther, _moveOtherImages, _moveOtherFiles);
     private bool IsCustom => _state.Profiles.Any(profile => SameName(profile.Rules.Name, _saved.Rules.Name));
 
-    private void ApplyTheme() => RequestedThemeVariant = _state.Theme switch
+    private void ApplyTheme()
     {
-        "light" => ThemeVariant.Light,
-        "dark" => ThemeVariant.Dark,
-        _ => ThemeVariant.Default
-    };
+        RequestedThemeVariant = _state.Theme switch
+        {
+            "light" => ThemeVariant.Light,
+            "dark" => ThemeVariant.Dark,
+            _ => ThemeVariant.Default
+        };
+        ApplyAccentTheme();
+    }
 
     private void RenderWorkspace()
     {
         var offset = _mainScroll?.Offset ?? default;
-        _colors.Apply(ActualThemeVariant == ThemeVariant.Dark);
+        ApplyAccentTheme();
         Background = _colors.Canvas;
         Foreground = _colors.Text;
 
-        _noticeHost = new ContentControl { Margin = new Thickness(18, 10, 18, 0), HorizontalContentAlignment = HorizontalAlignment.Stretch };
+        _noticeHost = new ContentControl { Margin = new Thickness(22, 0, 22, 10), HorizontalContentAlignment = HorizontalAlignment.Stretch };
         RefreshNotice();
 
+        _visibleSummary = Text(null, 12);
+        _visibleSummary.Foreground = _colors.BandMuted;
         var setup = BuildSetup();
-        setup.Margin = new Thickness(18, 12, 18, 16);
+        setup.Margin = new Thickness(22, 14, 22, 16);
         _mainScroll = new ScrollViewer { Content = setup, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
         if (offset.Y > 0)
         {
@@ -115,30 +137,103 @@ internal sealed partial class MainWindow : Window
             scroll.Loaded += (_, _) => scroll.Offset = offset;
         }
 
-        _reviewButton = ActionButton(T("Start conversion…"), ReviewAsync, primary: true, icon: "checklist");
+        _reviewButton = ActionButton(T("Review and convert…"), ReviewAsync, primary: true, icon: "arrow");
+        _reviewButton.Background = _colors.Lime;
+        _reviewButton.Foreground = _colors.OnLime;
+        _reviewButton.Resources["ButtonForegroundPointerOver"] = _colors.OnLime;
+        _reviewButton.Resources["ButtonForegroundPressed"] = _colors.OnLime;
+        _reviewButton.Resources["ButtonBackgroundPointerOver"] = _colors.LimeHover;
+        _reviewButton.Resources["ButtonBackgroundPressed"] = _colors.LimePressed;
+        _reviewButton.Resources["ButtonBackgroundDisabled"] = _colors.BandTrack;
+        _reviewButton.Resources["ButtonForegroundDisabled"] = _colors.BandMuted;
+        _reviewButton.Padding = new Thickness(16, 8);
         _reviewButton.HorizontalAlignment = HorizontalAlignment.Right;
         _reviewButton.HotKey = new KeyGesture(Key.Enter, KeyModifiers.Control);
-        var preferences = ActionButton(T("Preferences"), ShowPreferencesAsync, icon: "settings", subtle: true);
-        preferences.HorizontalAlignment = HorizontalAlignment.Left;
-        preferences.HotKey = new KeyGesture(Key.OemComma, KeyModifiers.Control);
+        _selectionSummary = Text(null, 14, FontWeight.SemiBold);
+        _selectionSummary.Foreground = _colors.OnBand;
+        var countIcon = new Border
+        {
+            Width = 32, Height = 32, Background = _colors.BandTrack, CornerRadius = new CornerRadius(6),
+            Child = LineIcon("checklist", _colors.Lime, 17)
+        };
+        var counts = new WrapPanel
+        {
+            ItemSpacing = 16, LineSpacing = 2, VerticalAlignment = VerticalAlignment.Center,
+            Children = { _visibleSummary, _selectionSummary }
+        };
+        var selection = Across(countIcon, counts, "Auto,*");
+        selection.ColumnSpacing = 10;
+        var footerRow = Across(selection, _reviewButton);
+        footerRow.ColumnSpacing = 10;
         var footer = new Border
         {
-            Child = Across(preferences, _reviewButton), Padding = new Thickness(18, 8), Background = _colors.Surface,
-            BorderBrush = _colors.Line, BorderThickness = new Thickness(0, 1, 0, 0)
+            Child = footerRow, Padding = new Thickness(22, 12), Background = _colors.Band
         };
-        var workspace = new Grid { RowDefinitions = new RowDefinitions("Auto,*,Auto") };
-        Put(workspace, _noticeHost);
-        Put(workspace, _mainScroll, 0, 1);
-        Put(workspace, footer, 0, 2);
+        var workspace = new Grid { RowDefinitions = new RowDefinitions("Auto,Auto,*,Auto"), Background = _colors.Canvas };
+        Put(workspace, BuildWorkspaceTitleBar());
+        Put(workspace, _noticeHost, 0, 1);
+        Put(workspace, _mainScroll, 0, 2);
+        Put(workspace, footer, 0, 3);
         Content = workspace;
+        RefreshBatchSummary();
         UpdateRuleStatus();
+    }
+
+    private Control BuildWorkspaceTitleBar()
+    {
+        var brand = Text(T("Image Reducer"), 16, FontWeight.SemiBold);
+        brand.Foreground = _colors.OnBand;
+        var version = Text(ApplicationUpdates.CurrentVersion, 11);
+        version.Foreground = _colors.BandMuted;
+        var emblem = new Border
+        {
+            Width = 24, Height = 24, CornerRadius = new CornerRadius(5), Background = _colors.Lime,
+            Child = LineIcon("image", _colors.OnLime, 17)
+        };
+        var dragArea = new Border
+        {
+            Child = Row(9, emblem, brand, version), Background = Brushes.Transparent, Padding = new Thickness(17, 0)
+        };
+        var preferences = ActionButton(T("Preferences"), ShowPreferencesAsync, subtle: true);
+        preferences.Content = LineIcon("settings", _colors.OnBand, 17);
+        preferences.Width = 39;
+        preferences.Height = 32;
+        preferences.Padding = new Thickness(0);
+        preferences.HorizontalContentAlignment = HorizontalAlignment.Center;
+        preferences.Resources["ButtonBackgroundPointerOver"] = _colors.BandTrack;
+        preferences.Resources["ButtonBackgroundPressed"] = _colors.BandTrack;
+        preferences.HotKey = new KeyGesture(Key.OemComma, KeyModifiers.Control);
+        SetHelp(preferences, T("Preferences"));
+        var actions = Row(4, preferences);
+        if (OperatingSystem.IsWindows())
+        {
+            Win32Properties.SetNonClientHitTestResult(dragArea, Win32Properties.Win32HitTestValue.Caption);
+            Win32Properties.SetNonClientHitTestResult(preferences, Win32Properties.Win32HitTestValue.Client);
+            var captions = new CaptionButtons { Foreground = _colors.OnBand };
+            captions.Resources["CaptionButtonForeground"] = _colors.OnBand;
+            captions.Resources["CaptionButtonBackground"] = _colors.BandTrack;
+            captions.AttachedToVisualTree += (_, _) => captions.Attach(this);
+            captions.DetachedFromVisualTree += (_, _) => captions.Detach();
+            actions.Children.Add(captions);
+        }
+        return new Border { Background = _colors.Band, Height = 42, Child = Across(dragArea, actions) };
+    }
+
+    private void RefreshBatchSummary()
+    {
+        if (_selectionSummary is null) return;
+        var count = _inventory.Count - _excluded.Count;
+        _selectionSummary.Text = _inventoryLoading ? T("Listing source files…") :
+            count > 0 ? F("{0}  ·  {1}", count == 1 ? T("1 file selected") : F("{0:N0} files selected", count),
+                FormatBytes(_inventory.Where(f => f.Included).Sum(f => f.Bytes))) :
+            T("No files selected");
     }
 
     private Control BuildSetup()
     {
         var layout = new Grid
         {
-            ColumnDefinitions = new ColumnDefinitions("1.25*,*"), ColumnSpacing = 14,
+            ColumnDefinitions = new ColumnDefinitions("1.75*,*"), ColumnSpacing = 16,
             RowDefinitions = new RowDefinitions("Auto,Auto"), VerticalAlignment = VerticalAlignment.Top
         };
         var sources = BuildSources();
@@ -149,14 +244,14 @@ internal sealed partial class MainWindow : Window
         Put(layout, rules, 1);
         void ArrangeCards(double width)
         {
-            var stacked = width < 810;
+            var stacked = width < 975;
             Grid.SetColumnSpan(files, stacked ? 2 : 1);
             Grid.SetColumn(rules, stacked ? 0 : 1);
             Grid.SetColumnSpan(rules, stacked ? 2 : 1);
             Grid.SetRow(rules, stacked ? 1 : 0);
             layout.RowSpacing = stacked ? 14 : 0;
         }
-        ArrangeCards((ClientSize.Width > 0 ? ClientSize.Width : Width) - 36);
+        ArrangeCards((ClientSize.Width > 0 ? ClientSize.Width : Width) - 44);
         layout.SizeChanged += (_, args) => ArrangeCards(args.NewSize.Width);
         layout.LayoutUpdated += (_, _) =>
         {
@@ -235,7 +330,7 @@ internal sealed partial class MainWindow : Window
     private static string T(string text) => UiText.Get(text);
     private static string F(string format, params object?[] values) => string.Format(T(format), values);
 
-    private TextBlock Text(string? text, double size = 13, FontWeight? weight = null, bool muted = false, bool wrap = false)
+    private TextBlock Text(string? text, double size = BodyFontSize, FontWeight? weight = null, bool muted = false, bool wrap = false)
         => new()
         {
             Text = text, FontSize = size, FontWeight = weight ?? FontWeight.Normal,
@@ -244,7 +339,7 @@ internal sealed partial class MainWindow : Window
             TextTrimming = wrap ? TextTrimming.None : TextTrimming.CharacterEllipsis
         };
 
-    private TextBlock Hint(string text) => Text(text, 12, muted: true, wrap: true);
+    private TextBlock Hint(string text) => Text(text, muted: true, wrap: true);
 
     private Border Surface(Control content, Thickness? padding = null) => new()
     {
@@ -255,18 +350,25 @@ internal sealed partial class MainWindow : Window
 
     private Border Divider() => new() { Height = 1, Background = _colors.Line };
 
-    private Control SectionTitle(string label, string icon) => Row(8, LineIcon(icon), Text(label, 16, FontWeight.SemiBold));
+    private Control SectionTitle(string label, string icon) => Row(8, LineIcon(icon, _colors.Accent), Text(label, 18, FontWeight.SemiBold));
 
     private Border WorkspacePanel(string label, string icon, Control body, bool expanded, Func<bool, Task> expansionChanged,
-        Control? headerActions = null)
+        Control? headerActions = null, Control? headerDetails = null,
+        HorizontalAlignment headerActionsAlignment = HorizontalAlignment.Right)
     {
         var chevron = LineIcon("right", size: 14, inheritForeground: true);
         var rotation = new RotateTransform();
         chevron.RenderTransform = rotation;
         var toggle = ActionButton(label, subtle: true);
-        toggle.Content = Row(6, chevron, SectionTitle(label, icon));
+        var heading = Row(8, SectionTitle(label, icon));
+        if (headerDetails is not null) heading.Children.Add(headerDetails);
+        toggle.Content = null;
+        heading.IsHitTestVisible = false;
+        heading.Margin = new Thickness(3, 0, 0, 0);
+        chevron.IsHitTestVisible = false;
+        chevron.Margin = new Thickness(0, 0, 4, 0);
         toggle.HorizontalAlignment = HorizontalAlignment.Stretch;
-        toggle.HorizontalContentAlignment = HorizontalAlignment.Left;
+        toggle.HorizontalContentAlignment = HorizontalAlignment.Stretch;
         toggle.Padding = new Thickness(3, 4);
 
         void SetExpansion(bool open)
@@ -285,8 +387,17 @@ internal sealed partial class MainWindow : Window
             SetExpansion(open);
             await expansionChanged(open);
         };
-        var header = headerActions is null ? (Control)toggle : Across(toggle, headerActions);
-        return Surface(Stack(13, header, body));
+        var header = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto"), ColumnSpacing = 8 };
+        Grid.SetColumnSpan(toggle, 3);
+        Put(header, toggle);
+        Put(header, heading);
+        Put(header, chevron, 2);
+        if (headerActions is not null)
+        {
+            headerActions.HorizontalAlignment = headerActionsAlignment;
+            Put(header, headerActions, 1);
+        }
+        return Surface(Stack(9, header, body), new Thickness(14, 10, 14, 12));
     }
 
     private Control LineIcon(string key, IBrush? stroke = null, int size = 17, bool inheritForeground = false)
@@ -387,6 +498,17 @@ internal sealed partial class MainWindow : Window
 
     private static readonly Dictionary<string, string> Icons = new()
     {
+        ["arrow"] = "M 3,12 L 20,12 M 14,6 L 20,12 L 14,18",
+        ["resize"] = "M 3,10 L 3,4 L 9,4 M 4,5 L 10,11 M 21,14 L 21,20 L 15,20 M 20,19 L 14,13",
+        ["savings"] = "M 3,4 L 3,20 L 21,20 M 6,7 L 11,12 L 14,9 L 21,16 M 16,16 L 21,16 L 21,11",
+        ["layers"] = "M 3,7 L 12,3 L 21,7 L 12,12 Z M 3,12 L 12,17 L 21,12 M 3,17 L 12,22 L 21,17",
+        ["zoom"] = "M 16,16 L 21,21 M 17,10 A 7,7 0 1 1 3,10 A 7,7 0 0 1 17,10 M 7,10 L 13,10 M 10,7 L 10,13",
+        ["link"] = "M 8,16 L 16,8 M 9,7 L 12,4 A 5,5 0 0 1 19,11 L 16,14 M 15,17 L 12,20 A 5,5 0 0 1 5,13 L 8,10",
+        ["hand"] = "M 8,12 L 8,6 Q 9,3 11,6 L 11,10 L 11,4 Q 12,1 14,4 L 14,10 L 14,6 Q 16,3 17,6 L 17,11 L 17,9 Q 19,7 20,9 L 20,15 Q 20,21 15,21 L 12,21 Q 9,21 8,18 L 4,13 Q 3,9 6,11 L 8,13 Z",
+        ["display"] = "M 3,4 L 21,4 L 21,17 L 3,17 Z M 12,17 L 12,21 M 7,21 L 17,21",
+        ["cpu"] = "M 6,6 L 18,6 L 18,18 L 6,18 Z M 9,2 L 9,6 M 15,2 L 15,6 M 9,18 L 9,22 M 15,18 L 15,22 M 2,9 L 6,9 M 2,15 L 6,15 M 18,9 L 22,9 M 18,15 L 22,15",
+        ["refresh"] = "M 20,4 L 20,10 L 14,10 M 20,10 A 8,8 0 1 0 19,17",
+        ["info"] = "M 21,12 A 9,9 0 1 1 3,12 A 9,9 0 0 1 21,12 M 12,11 L 12,17 M 12,7 L 12,8",
         ["compare"] = "M 3,5 L 21,5 L 21,19 L 3,19 Z M 12,3 L 12,21 M 5,15 L 8,12 L 11,15 M 14,13 L 17,10 L 20,14",
         ["folder"] = "M 3,7 L 3,5 L 9,5 L 11,8 L 21,8 L 21,19 L 3,19 Z",
         ["openFolder"] = "M 3,19 L 3,5 L 9,5 L 11,8 L 20,8 L 20,11 M 3,19 L 7,11 L 22,11 L 18,19 Z",
@@ -397,6 +519,7 @@ internal sealed partial class MainWindow : Window
         ["cross"] = "M 6,6 L 18,18 M 18,6 L 6,18",
         ["minimize"] = "M 4,12 L 20,12",
         ["more"] = "M 3.5,12 A 1.5,1.5 0 1 0 6.5,12 A 1.5,1.5 0 1 0 3.5,12 M 10.5,12 A 1.5,1.5 0 1 0 13.5,12 A 1.5,1.5 0 1 0 10.5,12 M 17.5,12 A 1.5,1.5 0 1 0 20.5,12 A 1.5,1.5 0 1 0 17.5,12",
+        ["tag"] = "M 3,4 L 12,4 L 21,13 L 13,21 L 3,11 Z M 6.5,8 A 1.5,1.5 0 1 0 9.5,8 A 1.5,1.5 0 1 0 6.5,8",
         ["shield"] = "M 12,3 L 20,6 L 20,11 Q 20,17 12,21 Q 4,17 4,11 L 4,6 Z M 8,12 L 11,15 L 16,9",
         ["image"] = "M 3,4 L 21,4 L 21,20 L 3,20 Z M 3,16 L 9,10 L 13,14 L 16,11 L 21,17 M 15,8 L 16,8",
         ["check"] = "M 5,12 L 9,16 L 19,6",
@@ -406,12 +529,12 @@ internal sealed partial class MainWindow : Window
         ["down"] = "M 6,9 L 12,15 L 18,9"
     };
 
-    internal static Color LightAccent { get; } = Color.Parse("#755C53");
-    internal static Color DarkAccent { get; } = Color.Parse("#BFA599");
+    internal static Color LightAccent { get; } = Color.Parse("#285641");
+    internal static Color DarkAccent { get; } = Color.Parse("#B4D7A4");
 
-    private sealed class Palette
+    private sealed partial class Palette
     {
-        private readonly List<(SolidColorBrush Brush, Color Light, Color Dark)> _brushes = [];
+        private readonly List<(SolidColorBrush Brush, Color Light, Color Dark, bool Semantic)> _brushes = [];
         public IBrush Canvas { get; }
         public IBrush Surface { get; }
         public IBrush Subtle { get; }
@@ -435,47 +558,69 @@ internal sealed partial class MainWindow : Window
         public IBrush DangerPressed { get; }
         public IBrush Warning { get; }
         public IBrush Success { get; }
+        public IBrush Band { get; }
+        public IBrush OnBand { get; }
+        public IBrush BandMuted { get; }
+        public IBrush BandTrack { get; }
+        public IBrush Lime { get; }
+        public IBrush OnLime { get; }
+        public IBrush LimeHover { get; }
+        public IBrush LimePressed { get; }
 
         public Palette()
         {
-            Canvas = Pair("#F5F5F5", "#1B1B1D");
-            Surface = Pair("#FFFFFF", "#262628");
-            Subtle = Pair("#F3F3F4", "#303033");
-            Line = Pair("#D9D9DC", "#454549");
-            Text = Pair("#252527", "#EFEFF0");
-            Muted = Pair("#5B5B61", "#BFBFC4");
-            ButtonHover = Pair("#DEDEE2", "#3A3A3F");
-            ButtonPressed = Pair("#D3D3D8", "#48484E");
+            Canvas = Pair("#F0F2ED", "#171E1A");
+            Surface = Pair("#FFFFFF", "#242D27");
+            Subtle = Pair("#F3F5F0", "#1C251F");
+            Line = Pair("#D8DFD7", "#425046");
+            Text = Pair("#1D2822", "#F1F5EE");
+            Muted = Pair("#54635A", "#BFCBC1");
+            ButtonHover = Pair("#E8EEE7", "#38473D");
+            ButtonPressed = Pair("#D5E2D6", "#44574A");
             Accent = Pair(LightAccent, DarkAccent);
-            AccentHover = Pair("#634A42", "#CEB5AA");
-            AccentPressed = Pair("#543E37", "#A98B7F");
-            OnAccent = Pair("#FFFFFF", "#252122");
-            Active = Pair("#EAE5E3", "#3D3532");
-            ActiveHover = Pair("#E0D6D2", "#4D403C");
-            ActivePressed = Pair("#D6C8C1", "#5A4A44");
-            ActiveInk = Pair("#664E46", "#DDC9C0");
-            ModifiedFill = Pair("#FFF1BC", "#403409");
-            ModifiedInk = Pair("#755300", "#FFE065");
-            DangerFill = Pair("#864E4A", "#D69E98");
-            DangerHover = Pair("#753E3A", "#E6ADA7");
-            DangerPressed = Pair("#64322F", "#BE847E");
-            Warning = Pair("#735B34", "#D9BF95");
-            Success = Pair("#39654C", "#9BC7AF");
+            AccentHover = Pair("#336A50", "#C6E4B7");
+            AccentPressed = Pair("#204A36", "#9CBD8E");
+            OnAccent = Pair("#FFFFFF", "#1B2C1E");
+            Active = Pair("#E8F1E5", "#344A36");
+            ActiveHover = Pair("#DCEAD8", "#3E5641");
+            ActivePressed = Pair("#D0E2CC", "#405943");
+            ActiveInk = Pair("#285641", "#C2E5B5");
+            ModifiedFill = Pair("#FFF1BC", "#403409", semantic: true);
+            ModifiedInk = Pair("#755300", "#FFE065", semantic: true);
+            DangerFill = Pair("#864E4A", "#D69E98", semantic: true);
+            DangerHover = Pair("#753E3A", "#E6ADA7", semantic: true);
+            DangerPressed = Pair("#64322F", "#BE847E", semantic: true);
+            Warning = Pair("#735B34", "#D9BF95", semantic: true);
+            Success = Pair("#39654C", "#9BC7AF", semantic: true);
+            LimePressed = Pair("#ACD982", "#ACD982");
+            LimeHover = Pair("#D1F5AD", "#D1F5AD");
+            OnLime = Pair("#17291C", "#17291C");
+            Lime = Pair("#C0ED90", "#C0ED90");
+            BandTrack = Pair("#405345", "#405345");
+            BandMuted = Pair("#C3CFC5", "#C3CFC5");
+            OnBand = Pair("#F3F7F1", "#F3F7F1");
+            Band = Pair("#1D2822", "#1D2822");
         }
 
-        private SolidColorBrush Pair(string light, string dark) => Pair(Color.Parse(light), Color.Parse(dark));
+        private SolidColorBrush Pair(string light, string dark, bool semantic = false) => Pair(Color.Parse(light), Color.Parse(dark), semantic);
 
-        private SolidColorBrush Pair(Color light, Color dark)
+        private SolidColorBrush Pair(Color light, Color dark, bool semantic = false)
         {
             var brush = new SolidColorBrush(light);
-            _brushes.Add((brush, light, dark));
+            _brushes.Add((brush, light, dark, semantic));
             return brush;
         }
 
-        public void Apply(bool dark)
+        public void Apply(bool dark, HslColor? hue, string intensity)
         {
+            var tints = hue is { } source ? AccentTints(source, dark) : null;
             foreach (var entry in _brushes)
-                entry.Brush.Color = dark ? entry.Dark : entry.Light;
+            {
+                var color = dark ? entry.Dark : entry.Light;
+                if (tints is not null && tints.TryGetValue(entry.Brush, out var tint)) color = tint;
+                if (!entry.Semantic) color = WithIntensity(color, intensity);
+                if (entry.Brush.Color != color) entry.Brush.Color = color;
+            }
         }
     }
 }

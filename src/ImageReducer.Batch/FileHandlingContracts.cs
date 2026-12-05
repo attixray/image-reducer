@@ -61,6 +61,7 @@ public sealed record PublicationRequest(
     internal DestinationApproval? ApprovedDestination { get; init; }
     internal bool VerifyCopyContents { get; init; } = true;
     internal bool CorrectExtension { get; init; }
+    internal bool RequireDisabledSourceBin { get; init; }
     internal bool DirectStage { get; init; }
 }
 

@@ -35,7 +35,9 @@ public sealed record ProcessingProfile
     public bool PreserveFileTimes { get; init; } = true;
     public bool PreserveFolderTimes { get; init; } = true;
     public double OriginalSavings { get; init; } = 10;
+    public bool OriginalSavingsEnabled { get; init; } = true;
     public double? FullSavings { get; init; } = 10;
+    public bool FullSavingsEnabled { get; init; } = true;
     public bool FastSavingsEstimate { get; init; }
     public double SavingsEstimateMargin { get; init; } = 15;
     public bool TransferOtherImages { get; init; } = true;
@@ -71,6 +73,9 @@ public sealed record ProcessingProfile
         if (PngLossyJxlPercent is < 1 or > 100)
             throw new ArgumentException("The PNG lossy output size threshold must be between 1 and 100 percent.");
     }
+
+    internal double EffectiveOriginalSavings => OriginalSavingsEnabled ? OriginalSavings : 0;
+    internal double? EffectiveFullSavings => FullSavingsEnabled ? FullSavings : null;
 
     private static bool ValidSavings(double value) => double.IsFinite(value) && value >= 0 && value <= 100;
 }

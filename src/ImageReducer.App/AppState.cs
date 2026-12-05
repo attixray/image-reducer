@@ -39,6 +39,8 @@ internal static class ProfileNames
 
 internal sealed class AppState
 {
+    private const string DefaultAccentTheme = "orange";
+    private const string DefaultColorIntensity = "mid";
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
     private static readonly string StatePath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "ImageReducer", "settings.json");
@@ -49,6 +51,8 @@ internal sealed class AppState
     public List<ProfileEntry> Profiles { get; init; } = [];
     public string? ActiveProfile { get; set; }
     public string Theme { get; set; } = "system";
+    public string AccentTheme { get; set; } = DefaultAccentTheme;
+    public string ColorIntensity { get; set; } = DefaultColorIntensity;
     public bool RememberInputFolder { get; set; } = true;
     public bool RememberOutputFolder { get; set; } = true;
     public bool RememberSourcesPanelState { get; set; } = true;
@@ -85,6 +89,16 @@ internal sealed class AppState
                 if (!settings.TryGetProperty(nameof(RememberOutputFolder), out _))
                     loaded.RememberOutputFolder = remember;
             }
+            if (loaded.ColorIntensity == "grayscale")
+                loaded.AccentTheme = "gray";
+            if (loaded.AccentTheme is not ("green" or "orange" or "blue" or "teal" or "purple" or "rose" or "gray" or "system"))
+                loaded.AccentTheme = DefaultAccentTheme;
+            loaded.ColorIntensity = loaded.ColorIntensity switch
+            {
+                "high" or "standard" => "high",
+                "low" or "muted" => "low",
+                _ => DefaultColorIntensity
+            };
             loaded.ReconcileBuiltInProfiles();
             return loaded;
         }

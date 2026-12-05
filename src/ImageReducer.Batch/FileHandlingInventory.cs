@@ -187,8 +187,10 @@ public static partial class FileInventory
             void Add(string path, string relative, long bytes)
             {
                 if (!entryKeys.Add(Key(path))) return;
-                bool supported = SupportedExtensions.TryGetValue(Path.GetExtension(path), out var kind);
-                listed.Add(new ListedSourceFile(path, relative, bytes, supported) { ExtensionKind = supported ? kind : null });
+                string extension = Path.GetExtension(path);
+                bool supported = SupportedExtensions.TryGetValue(extension, out var kind);
+                ImageKind? extensionKind = supported ? kind : OtherImageExtensions.Contains(extension) ? ImageKind.OtherImage : null;
+                listed.Add(new ListedSourceFile(path, relative, bytes, supported) { ExtensionKind = extensionKind });
             }
         }
 

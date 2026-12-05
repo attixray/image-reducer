@@ -109,6 +109,14 @@ internal static class Integration
             Check(it.OutputImage is { Width: 64, Height: 48 } && it.Decision.Contains(estimateSkipped, StringComparison.Ordinal),
                 "Compare did not explain why it kept the verified full-resolution output.");
         }
+        var uncheckedEstimate = estimateProfile with { OriginalSavings = 100, OriginalSavingsEnabled = false, FullSavingsEnabled = false };
+        var uncheckedPlan = await engine.ScanAsync(estimateSettings, uncheckedEstimate, null, default);
+        using (var sample = await engine.SampleAsync(uncheckedPlan, [file], null, default))
+        {
+            var it = sample.Items.Single();
+            Check(it.OutputImage is { Width: 32, Height: 24 } && !it.Decision.Contains(estimateSkipped, StringComparison.Ordinal),
+                "Fast estimation must ignore the percentages stored in unchecked savings goals.");
+        }
         var estimatedResult = (await engine.RunAsync(estimatePlan, true, null, default)).Rows.Single();
         Check(estimatedResult.Outcome == "Published" && estimatedResult.Reason.Contains(estimateSkipped, StringComparison.Ordinal),
             "The batch did not report the same estimated choice as Compare.");
@@ -686,7 +694,7 @@ internal static class Integration
         Check(blocked.Rows.Count == 3 && blocked.Rows.All(row => row.Action == "Skip") && blocked.Images.Count == 0 &&
             blocked.Rows.Where(row => inputs.Contains(row.Path)).All(row => row.Reason == unavailable && row.ProposedOutput is null),
             "Review must show that otherwise eligible JPEGs will be skipped before encoding when Move cannot recycle them.");
-        Check(blocked.Risks.Any(risk => risk.Contains("Move will skip 2") && risk.Contains("choose Copy") && risk.Contains("Permanently delete")) &&
+        Check(blocked.Risks.Any(risk => risk.Contains("Move will skip 2") && risk.Contains("choose Copy")) &&
             !blocked.RiskGroups.Any(group => group.Title == "Possible original removal"),
             "Review must explain the affected count and the ways to proceed.");
         var skipped = await engine.RunAsync(blocked, true, null, default);

@@ -18,17 +18,22 @@ internal static class WindowsRecycle
 {
     internal static RecycleAvailability Availability(string path)
     {
-        if (!OperatingSystem.IsWindows() || path.StartsWith(@"\\", StringComparison.Ordinal) ||
-            Path.GetPathRoot(path) is not { Length: > 0 } root || new DriveInfo(root).DriveType != DriveType.Fixed)
+        if (!OperatingSystem.IsWindows() || path.StartsWith(@"\\", StringComparison.Ordinal))
             return RecycleAvailability.Unsupported;
+        var volume = new StringBuilder(Math.Max(260, path.Length + 2));
+        if (!GetVolumePathNameW(path, volume, (uint)volume.Capacity)) return RecycleAvailability.Unsupported;
+        var root = volume.ToString();
+        if (GetDriveTypeW(root) != 3) return RecycleAvailability.Unsupported; // DRIVE_FIXED
         return RecyclingDisabled(root) ? RecycleAvailability.Disabled : RecycleAvailability.Available;
     }
 
     internal static string? UnavailableReason(string path) => UnavailableReason(Availability(path));
 
-    internal static string? MoveUnavailableReason(string path) => UnavailableReason(path) is { } reason
-        ? reason + " Move requires recycling or explicitly choosing Permanently delete."
-        : null;
+    internal static string? MoveUnavailableReason(string path) =>
+        Availability(path) == RecycleAvailability.Unsupported ? UnavailableReason(RecycleAvailability.Unsupported) : null;
+
+    internal static SourceDisposition DefaultDisposition(RecycleAvailability availability) =>
+        availability == RecycleAvailability.Disabled ? SourceDisposition.DeletePermanently : SourceDisposition.Recycle;
 
     internal static string? UnavailableReason(RecycleAvailability availability) => availability switch
     {
@@ -45,6 +50,8 @@ internal static class WindowsRecycle
         const string volumePrefix = @"\\?\Volume";
         try
         {
+            using var policy = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer");
+            if (policy?.GetValue("NoRecycleFiles") is int policyValue && policyValue != 0) return true;
             using var preferences = Registry.CurrentUser.OpenSubKey(bitBucket);
             var volumeName = new StringBuilder(64);
             if (GetVolumeNameForVolumeMountPointW(root, volumeName, (uint)volumeName.Capacity))
@@ -222,6 +229,13 @@ internal static class WindowsRecycle
 
     [DllImport("shell32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
     private static extern int SHQueryRecycleBinW(string root, ref RecycleBinInfo info);
+
+    [DllImport("kernel32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetVolumePathNameW(string path, StringBuilder volume, uint capacity);
+
+    [DllImport("kernel32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
+    private static extern uint GetDriveTypeW(string root);
 
     [DllImport("kernel32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
     [return: MarshalAs(UnmanagedType.Bool)]

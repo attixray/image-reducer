@@ -297,6 +297,9 @@
   <data name="If metadata would be lost" xml:space="preserve">
     <value>If metadata would be lost</value>
   </data>
+  <data name="On metadata loss" xml:space="preserve">
+    <value>On metadata loss</value>
+  </data>
   <data name="Image Reducer" xml:space="preserve">
     <value>Image Reducer</value>
   </data>
@@ -675,8 +678,8 @@
   <data name="Resampling filter" xml:space="preserve">
     <value>Resampling filter</value>
   </data>
-  <data name="Resize to limits" xml:space="preserve">
-    <value>Resize to limits</value>
+  <data name="Limit size" xml:space="preserve">
+    <value>Limit size</value>
   </data>
   <data name="Resolution" xml:space="preserve">
     <value>Resolution</value>
@@ -687,8 +690,8 @@
   <data name="Review changes" xml:space="preserve">
     <value>Review changes</value>
   </data>
-  <data name="Start conversion…" xml:space="preserve">
-    <value>Start conversion…</value>
+  <data name="Review and convert…" xml:space="preserve">
+    <value>Review and convert…</value>
   </data>
   <data name="Review ready" xml:space="preserve">
     <value>Review ready</value>
@@ -726,6 +729,9 @@
   <data name="Selected output" xml:space="preserve">
     <value>Selected output</value>
   </data>
+  <data name="Source format cannot resize these selected images: {0}." xml:space="preserve">
+    <value>Source format cannot resize these selected images: {0}.</value>
+  </data>
   <data name="Settings could not be saved. {0}" xml:space="preserve">
     <value>Settings could not be saved. {0}</value>
   </data>
@@ -749,6 +755,15 @@
   </data>
   <data name="Source format" xml:space="preserve">
     <value>Source format</value>
+  </data>
+  <data name="JPEG, JPEG XL and WebP can be resized in their original format." xml:space="preserve">
+    <value>JPEG, JPEG XL and WebP can be resized in their original format.</value>
+  </data>
+  <data name="HEIC/HEIF, AVIF, PNG and other image formats stay unchanged when kept or transferred." xml:space="preserve">
+    <value>HEIC/HEIF, AVIF, PNG and other image formats stay unchanged when kept or transferred.</value>
+  </data>
+  <data name="HEIC/HEIF" xml:space="preserve">
+    <value>HEIC/HEIF</value>
   </data>
   <data name="Sources" xml:space="preserve">
     <value>Sources</value>
@@ -881,6 +896,12 @@
   </data>
   <data name="Warn before replacement" xml:space="preserve">
     <value>Warn before replacement</value>
+  </data>
+  <data name="Warn first" xml:space="preserve">
+    <value>Warn first</value>
+  </data>
+  <data name="Reversible JPEG XL archive" xml:space="preserve">
+    <value>Reversible JPEG XL archive</value>
   </data>
   <data name="Warning" xml:space="preserve">
     <value>Warning</value>
@@ -1494,5 +1515,467 @@
   </data>
   <data name="Recycled files occupy space until you empty the Recycle Bin. You can empty it during conversion." xml:space="preserve">
     <value>Recycled files occupy space until you empty the Recycle Bin. You can empty it during conversion.</value>
+  </data>
+  <data name="/ {0:N0} files" xml:space="preserve">
+    <value>/ {0:N0} files</value>
+  </data>
+  <data name="1 file selected" xml:space="preserve">
+    <value>1 file selected</value>
+  </data>
+  <data name="Abort…" xml:space="preserve">
+    <value>Abort…</value>
+  </data>
+  <data name="Acknowledge changes to originals to continue." xml:space="preserve">
+    <value>Acknowledge changes to originals to continue.</value>
+  </data>
+  <data name="Add folders" xml:space="preserve">
+    <value>Add folders</value>
+  </data>
+  <data name="Appearance" xml:space="preserve">
+    <value>Appearance</value>
+  </data>
+  <data name="Average relative output size" xml:space="preserve">
+    <value>Average relative output size</value>
+  </data>
+  <data name="BATCH PROGRESS" xml:space="preserve">
+    <value>BATCH PROGRESS</value>
+  </data>
+  <data name="Changes selection for every file that matches the current filename and format filters." xml:space="preserve">
+    <value>Changes selection for every file that matches the current filename and format filters.</value>
+  </data>
+  <data name="Checked selection" xml:space="preserve">
+    <value>Checked selection</value>
+  </data>
+  <data name="Choose a destination in File handling before starting the batch." xml:space="preserve">
+    <value>Choose a destination in File handling before starting the batch.</value>
+  </data>
+  <data name="Completed outputs are kept if the run is aborted." xml:space="preserve">
+    <value>Completed outputs are kept if the run is aborted.</value>
+  </data>
+  <data name="Copy writes to the destination and keeps source files in place." xml:space="preserve">
+    <value>Copy writes to the destination and keeps source files in place.</value>
+  </data>
+  <data name="Current output" xml:space="preserve">
+    <value>Current output</value>
+  </data>
+  <data name="Decision reason" xml:space="preserve">
+    <value>Decision reason</value>
+  </data>
+  <data name="Delivered inputs" xml:space="preserve">
+    <value>Delivered inputs</value>
+  </data>
+  <data name="Delivered outputs" xml:space="preserve">
+    <value>Delivered outputs</value>
+  </data>
+  <data name="Deselect all" xml:space="preserve">
+    <value>Deselect all</value>
+  </data>
+  <data name="Deselect all files that are not listed" xml:space="preserve">
+    <value>Deselect all files that are not listed</value>
+  </data>
+  <data name="Deselect all listed files" xml:space="preserve">
+    <value>Deselect all listed files</value>
+  </data>
+  <data name="Dimensions" xml:space="preserve">
+    <value>Dimensions</value>
+  </data>
+  <data name="Drag to pan" xml:space="preserve">
+    <value>Drag to pan</value>
+  </data>
+  <data name="Eligible images are evaluated at their original resolution." xml:space="preserve">
+    <value>Eligible images are evaluated at their original resolution.</value>
+  </data>
+  <data name="Eligible images may be resized according to the processing profile." xml:space="preserve">
+    <value>Eligible images may be resized according to the processing profile.</value>
+  </data>
+  <data name="Est. free-space change" xml:space="preserve">
+    <value>Est. free-space change</value>
+  </data>
+  <data name="Estimated free-space change across affected drives before emptying the Recycle Bin." xml:space="preserve">
+    <value>Estimated free-space change across affected drives before emptying the Recycle Bin.</value>
+  </data>
+  <data name="File activity" xml:space="preserve">
+    <value>File activity</value>
+  </data>
+  <data name="File size" xml:space="preserve">
+    <value>File size</value>
+  </data>
+  <data name="Filename" xml:space="preserve">
+    <value>Filename</value>
+  </data>
+  <data name="Files that match the current filename and format filters." xml:space="preserve">
+    <value>Files that match the current filename and format filters.</value>
+  </data>
+  <data name="Final choices can depend on verified encoded sizes." xml:space="preserve">
+    <value>Final choices can depend on verified encoded sizes.</value>
+  </data>
+  <data name="Focused image" xml:space="preserve">
+    <value>Focused image</value>
+  </data>
+  <data name="Folder locations" xml:space="preserve">
+    <value>Folder locations</value>
+  </data>
+  <data name="Format" xml:space="preserve">
+    <value>Format</value>
+  </data>
+  <data name="Full output verification off" xml:space="preserve">
+    <value>Full output verification off</value>
+  </data>
+  <data name="Full output verification on" xml:space="preserve">
+    <value>Full output verification on</value>
+  </data>
+  <data name="I understand that verified originals may be moved to the Recycle Bin." xml:space="preserve">
+    <value>I understand that verified originals may be moved to the Recycle Bin.</value>
+  </data>
+  <data name="Image changes" xml:space="preserve">
+    <value>Image changes</value>
+  </data>
+  <data name="Input folder" xml:space="preserve">
+    <value>Input folder</value>
+  </data>
+  <data name="Input size" xml:space="preserve">
+    <value>Input size</value>
+  </data>
+  <data name="JPEG XL  ·  {0}  ·  Effort {1}" xml:space="preserve">
+    <value>JPEG XL  ·  {0}  ·  Effort {1}</value>
+  </data>
+  <data name="LOGICAL FILE-SIZE SAVINGS" xml:space="preserve">
+    <value>LOGICAL FILE-SIZE SAVINGS</value>
+  </data>
+  <data name="Linked framing" xml:space="preserve">
+    <value>Linked framing</value>
+  </data>
+  <data name="Listed:" xml:space="preserve">
+    <value>Listed:</value>
+  </data>
+  <data name="Manage sources" xml:space="preserve">
+    <value>Manage sources</value>
+  </data>
+  <data name="Max. height (px)" xml:space="preserve">
+    <value>Max. height (px)</value>
+  </data>
+  <data name="Max. width (px)" xml:space="preserve">
+    <value>Max. width (px)</value>
+  </data>
+  <data name="Mode" xml:space="preserve">
+    <value>Mode</value>
+  </data>
+  <data name="No files delivered" xml:space="preserve">
+    <value>No files delivered</value>
+  </data>
+  <data name="No files selected" xml:space="preserve">
+    <value>No files selected</value>
+  </data>
+  <data name="No image selected" xml:space="preserve">
+    <value>No image selected</value>
+  </data>
+  <data name="No planned changes are ready to start." xml:space="preserve">
+    <value>No planned changes are ready to start.</value>
+  </data>
+  <data name="Not listed:" xml:space="preserve">
+    <value>Not listed:</value>
+  </data>
+  <data name="Only acceptance authorizes writing these files." xml:space="preserve">
+    <value>Only acceptance authorizes writing these files.</value>
+  </data>
+  <data name="Original filenames may change" xml:space="preserve">
+    <value>Original filenames may change</value>
+  </data>
+  <data name="Originals retained" xml:space="preserve">
+    <value>Originals retained</value>
+  </data>
+  <data name="Originals stay in place" xml:space="preserve">
+    <value>Originals stay in place</value>
+  </data>
+  <data name="Output filename" xml:space="preserve">
+    <value>Output filename</value>
+  </data>
+  <data name="Output folder" xml:space="preserve">
+    <value>Output folder</value>
+  </data>
+  <data name="Panel state" xml:space="preserve">
+    <value>Panel state</value>
+  </data>
+  <data name="Performance" xml:space="preserve">
+    <value>Performance</value>
+  </data>
+  <data name="Planned action" xml:space="preserve">
+    <value>Planned action</value>
+  </data>
+  <data name="Planned input" xml:space="preserve">
+    <value>Planned input</value>
+  </data>
+  <data name="Processed input" xml:space="preserve">
+    <value>Processed input</value>
+  </data>
+  <data name="Processing profile" xml:space="preserve">
+    <value>Processing profile</value>
+  </data>
+  <data name="Processing {0}" xml:space="preserve">
+    <value>Processing {0}</value>
+  </data>
+  <data name="Reason" xml:space="preserve">
+    <value>Reason</value>
+  </data>
+  <data name="Recent files reported by the converter" xml:space="preserve">
+    <value>Recent files reported by the converter</value>
+  </data>
+  <data name="Remember File handling state" xml:space="preserve">
+    <value>Remember File handling state</value>
+  </data>
+  <data name="Remember Sources state" xml:space="preserve">
+    <value>Remember Sources state</value>
+  </data>
+  <data name="Remember last location" xml:space="preserve">
+    <value>Remember last location</value>
+  </data>
+  <data name="Reported" xml:space="preserve">
+    <value>Reported</value>
+  </data>
+  <data name="Resized {0}" xml:space="preserve">
+    <value>Resized {0}</value>
+  </data>
+  <data name="Restore the expanded or collapsed panel." xml:space="preserve">
+    <value>Restore the expanded or collapsed panel.</value>
+  </data>
+  <data name="Result" xml:space="preserve">
+    <value>Result</value>
+  </data>
+  <data name="Select all" xml:space="preserve">
+    <value>Select all</value>
+  </data>
+  <data name="Select all files that are not listed" xml:space="preserve">
+    <value>Select all files that are not listed</value>
+  </data>
+  <data name="Select all listed files" xml:space="preserve">
+    <value>Select all listed files</value>
+  </data>
+  <data name="Select or deselect all listed files" xml:space="preserve">
+    <value>Select or deselect all listed files</value>
+  </data>
+  <data name="Source file actions" xml:space="preserve">
+    <value>Source file actions</value>
+  </data>
+  <data name="Source files may be permanently deleted" xml:space="preserve">
+    <value>Source files may be permanently deleted</value>
+  </data>
+  <data name="Source files may be recycled" xml:space="preserve">
+    <value>Source files may be recycled</value>
+  </data>
+  <data name="Source files outside the current filtered list." xml:space="preserve">
+    <value>Source files outside the current filtered list.</value>
+  </data>
+  <data name="Source paths retained in place, including skipped and canceled files." xml:space="preserve">
+    <value>Source paths retained in place, including skipped and canceled files.</value>
+  </data>
+  <data name="State" xml:space="preserve">
+    <value>State</value>
+  </data>
+  <data name="Storage by drive" xml:space="preserve">
+    <value>Storage by drive</value>
+  </data>
+  <data name="Updates" xml:space="preserve">
+    <value>Updates</value>
+  </data>
+  <data name="Use a fixed folder" xml:space="preserve">
+    <value>Use a fixed folder</value>
+  </data>
+  <data name="Used when browsing for a destination." xml:space="preserve">
+    <value>Used when browsing for a destination.</value>
+  </data>
+  <data name="Used when browsing for source files." xml:space="preserve">
+    <value>Used when browsing for source files.</value>
+  </data>
+  <data name="Workspace" xml:space="preserve">
+    <value>Workspace</value>
+  </data>
+  <data name="Written" xml:space="preserve">
+    <value>Written</value>
+  </data>
+  <data name="Written to destination" xml:space="preserve">
+    <value>Written to destination</value>
+  </data>
+  <data name="files processed" xml:space="preserve">
+    <value>files processed</value>
+  </data>
+  <data name="saved" xml:space="preserve">
+    <value>saved</value>
+  </data>
+  <data name="{0:N0} delivered" xml:space="preserve">
+    <value>{0:N0} delivered</value>
+  </data>
+  <data name="{0:N0} files" xml:space="preserve">
+    <value>{0:N0} files</value>
+  </data>
+  <data name="{0:N0} files selected" xml:space="preserve">
+    <value>{0:N0} files selected</value>
+  </data>
+  <data name="{0:N0} files · {1}" xml:space="preserve">
+    <value>{0:N0} files · {1}</value>
+  </data>
+  <data name="{0:N0} inspected" xml:space="preserve">
+    <value>{0:N0} inspected</value>
+  </data>
+  <data name="{0:N0} skipped" xml:space="preserve">
+    <value>{0:N0} skipped</value>
+  </data>
+  <data name="{0:N0} sources" xml:space="preserve">
+    <value>{0:N0} sources</value>
+  </data>
+  <data name="{0:N0} visible" xml:space="preserve">
+    <value>{0:N0} visible</value>
+  </data>
+  <data name="{0:P0}" xml:space="preserve">
+    <value>{0:P0}</value>
+  </data>
+  <data name="{0:P1} change across delivered files" xml:space="preserve">
+    <value>{0:P1} change across delivered files</value>
+  </data>
+  <data name="{0:P1} smaller across delivered files" xml:space="preserve">
+    <value>{0:P1} smaller across delivered files</value>
+  </data>
+  <data name="{0} / {1}" xml:space="preserve">
+    <value>{0} / {1}</value>
+  </data>
+  <data name="{0} inspected" xml:space="preserve">
+    <value>{0} inspected</value>
+  </data>
+  <data name="{0}. {1}" xml:space="preserve">
+    <value>{0}. {1}</value>
+  </data>
+  <data name="Appearance mode" xml:space="preserve">
+    <value>Appearance mode</value>
+  </data>
+  <data name="Accent color" xml:space="preserve">
+    <value>Accent color</value>
+  </data>
+  <data name="Green" xml:space="preserve">
+    <value>Green</value>
+  </data>
+  <data name="Orange" xml:space="preserve">
+    <value>Orange</value>
+  </data>
+  <data name="Blue" xml:space="preserve">
+    <value>Blue</value>
+  </data>
+  <data name="Teal" xml:space="preserve">
+    <value>Teal</value>
+  </data>
+  <data name="Purple" xml:space="preserve">
+    <value>Purple</value>
+  </data>
+  <data name="Rose" xml:space="preserve">
+    <value>Rose</value>
+  </data>
+  <data name="Gray" xml:space="preserve">
+    <value>Gray</value>
+  </data>
+  <data name="Use the Windows accent color." xml:space="preserve">
+    <value>Use the Windows accent color.</value>
+  </data>
+  <data name="Color intensity" xml:space="preserve">
+    <value>Color intensity</value>
+  </data>
+  <data name="High" xml:space="preserve">
+    <value>High</value>
+  </data>
+  <data name="Mid" xml:space="preserve">
+    <value>Mid</value>
+  </data>
+  <data name="Low" xml:space="preserve">
+    <value>Low</value>
+  </data>
+  <data name="Windows recycles verified originals, or permanently deletes them if the Recycle Bin is disabled on their drive." xml:space="preserve">
+    <value>Windows recycles verified originals, or permanently deletes them if the Recycle Bin is disabled on their drive.</value>
+  </data>
+  <data name="Verified originals may be removed" xml:space="preserve">
+    <value>Verified originals may be removed</value>
+  </data>
+  <data name="Choose an output folder under Destination before starting the batch." xml:space="preserve">
+    <value>Choose an output folder under Destination before starting the batch.</value>
+  </data>
+  <data name="Remember Destination state" xml:space="preserve">
+    <value>Remember Destination state</value>
+  </data>
+  <data name="Restore the Destination panel when the app opens. If disabled, the panel starts expanded." xml:space="preserve">
+    <value>Restore the Destination panel when the app opens. If disabled, the panel starts expanded.</value>
+  </data>
+  <data name="JPEG, WebP, PNG, JPEG XL, HEIC / HEIF and AVIF can be processed. Other files follow the rules under Destination." xml:space="preserve">
+    <value>JPEG, WebP, PNG, JPEG XL, HEIC / HEIF and AVIF can be processed. Other files follow the rules under Destination.</value>
+  </data>
+  <data name="About" xml:space="preserve">
+    <value>About</value>
+  </data>
+  <data name="Licenses" xml:space="preserve">
+    <value>Licenses</value>
+  </data>
+  <data name="Source code on GitHub" xml:space="preserve">
+    <value>Source code on GitHub</value>
+  </data>
+  <data name="The source repository could not be opened." xml:space="preserve">
+    <value>The source repository could not be opened.</value>
+  </data>
+  <data name="Image Reducer license" xml:space="preserve">
+    <value>Image Reducer license</value>
+  </data>
+  <data name="Mozilla Public License 2.0" xml:space="preserve">
+    <value>Mozilla Public License 2.0</value>
+  </data>
+  <data name="Read license" xml:space="preserve">
+    <value>Read license</value>
+  </data>
+  <data name="Third-party licenses" xml:space="preserve">
+    <value>Third-party licenses</value>
+  </data>
+  <data name="Licenses and notices for bundled components." xml:space="preserve">
+    <value>Licenses and notices for bundled components.</value>
+  </data>
+  <data name="Browse licenses" xml:space="preserve">
+    <value>Browse licenses</value>
+  </data>
+  <data name="License document" xml:space="preserve">
+    <value>License document</value>
+  </data>
+  <data name="License text" xml:space="preserve">
+    <value>License text</value>
+  </data>
+  <data name="Application notice" xml:space="preserve">
+    <value>Application notice</value>
+  </data>
+  <data name="Third-party overview" xml:space="preserve">
+    <value>Third-party overview</value>
+  </data>
+  <data name="No license documents are available in this build." xml:space="preserve">
+    <value>No license documents are available in this build.</value>
+  </data>
+  <data name="This license document could not be read." xml:space="preserve">
+    <value>This license document could not be read.</value>
+  </data>
+  <data name="Loading license…" xml:space="preserve">
+    <value>Loading license…</value>
+  </data>
+  <data name="Savings vs. original" xml:space="preserve">
+    <value>Savings vs. original</value>
+  </data>
+  <data name="Savings vs. full resolution" xml:space="preserve">
+    <value>Savings vs. full resolution</value>
+  </data>
+  <data name="Fast estimate margin" xml:space="preserve">
+    <value>Fast estimate margin</value>
+  </data>
+  <data name="No savings goals enabled" xml:space="preserve">
+    <value>No savings goals enabled</value>
+  </data>
+  <data name="A 10% goal against a 1 MB original requires a resize of 900 kB or smaller. With this goal off, an optional resize can match the original file size." xml:space="preserve">
+    <value>A 10% goal against a 1 MB original requires a resize of 900 kB or smaller. With this goal off, an optional resize can match the original file size.</value>
+  </data>
+  <data name="A 10% goal against the best full-resolution result of 820 kB requires a resize of 738 kB or smaller. The original savings goal also applies when enabled." xml:space="preserve">
+    <value>A 10% goal against the best full-resolution result of 820 kB requires a resize of 738 kB or smaller. The original savings goal also applies when enabled.</value>
+  </data>
+  <data name="For optional JPEG XL resizing at Effort 6–9, test the size at Effort 4 first. A larger margin gives more candidates a chance at the selected effort." xml:space="preserve">
+    <value>For optional JPEG XL resizing at Effort 6–9, test the size at Effort 4 first. A larger margin gives more candidates a chance at the selected effort.</value>
+  </data>
+  <data name="{0} (%)" xml:space="preserve">
+    <value>{0} (%)</value>
   </data>
 </root>

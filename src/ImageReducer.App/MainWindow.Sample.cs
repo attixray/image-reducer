@@ -32,14 +32,15 @@ internal sealed partial class MainWindow
     private async Task ShowOutputPreviewAsync(string path, ProcessingProfile profile)
     {
         var title = F("Compare output quality — {0}", DisplayName(path));
-        var window = NewDialog(title, 994, 779);
+        var window = NewDialog(title, 1300, 816);
+        window.MinHeight = Math.Min(window.Height, 400);
         var settings = CaptureSettings(path);
         using var cancel = new CancellationTokenSource();
         var loading = true;
         var closed = false;
         Window closeTarget = window;
         var cancelButton = ActionButton(T("Cancel"), () => CloseAsync(window));
-        var view = BuildSampleView(window, cancelButton);
+        var view = BuildSampleView(window, cancelButton, path, ProfileName(CurrentProfile));
         var progress = new UiProgress(update =>
         {
             if (loading && !closed && !cancel.IsCancellationRequested) view.Report(update);
@@ -113,7 +114,7 @@ internal sealed partial class MainWindow
     }
 
     private (Action<BatchProgress> Report, Action Cancel, Action<SampleItem> Complete, Action<string> ShowIssue, Action Release)
-        BuildSampleView(Window window, Button cancel)
+        BuildSampleView(Window window, Button cancel, string path, string profileName)
     {
         SampleItem? item = null;
         string? sourcePreviewPath = null;
@@ -124,18 +125,31 @@ internal sealed partial class MainWindow
         var result = new MatchedPreview();
         var outputActualSize = false;
         var panPosition = new Point(0.5, 0.5);
-        var sourceTitle = Text(T("Original"), 15, FontWeight.SemiBold);
-        var resultTitle = Text(T("Selected output"), 15, FontWeight.SemiBold);
-        var sourceZoom = Text("", 13, FontWeight.SemiBold);
-        var resultZoom = Text("", 13, FontWeight.SemiBold);
+        var fileName = DisplayName(path);
+        var sourceTitle = PreviewText(T("Original"), 14, FontWeight.SemiBold);
+        var resultTitle = PreviewText(T("Selected output"), 14, FontWeight.SemiBold);
+        var sourceName = PreviewText(fileName, 12, FontWeight.SemiBold, muted: true);
+        sourceName.TextTrimming = TextTrimming.CharacterEllipsis;
+        sourceName.MaxWidth = 210;
+        ToolTip.SetTip(sourceName, fileName);
+        var badgeLabel = Text("", 10, FontWeight.Bold);
+        badgeLabel.Foreground = _colors.OnLime;
+        badgeLabel.TextTrimming = TextTrimming.CharacterEllipsis;
+        var outputBadge = new Border
+        {
+            Background = _colors.Lime, Padding = new Thickness(7, 3), CornerRadius = new CornerRadius(4),
+            Child = badgeLabel, MaxWidth = 142, VerticalAlignment = VerticalAlignment.Center, IsVisible = false
+        };
+        var sourceZoom = PreviewText("", 12);
+        var resultZoom = PreviewText("", 12);
         foreach (var label in new[] { sourceZoom, resultZoom })
             ToolTip.SetTip(label, T("At 100%, one image pixel spans one screen pixel."));
-        var sourceFacts = Text("—", 12, muted: true);
-        var resultFacts = Text("—", 12, muted: true);
-        var sourceStatus = Hint(T("Preview unavailable"));
-        var resultStatus = Hint(T("Waiting for the original…"));
-        var sourceStage = Hint(T("Scanning sources"));
-        var resultStage = Hint(T("Processing output candidates"));
+        var sourceFacts = PreviewText("—", 12, muted: true);
+        var resultFacts = PreviewText("—", 12, muted: true);
+        var sourceStatus = PreviewText(T("Preview unavailable"), 12, muted: true, wrap: true);
+        var resultStatus = PreviewText(T("Waiting for the original…"), 12, muted: true, wrap: true);
+        var sourceStage = PreviewText(T("Scanning sources"), 12, muted: true, wrap: true);
+        var resultStage = PreviewText(T("Processing output candidates"), 12, muted: true, wrap: true);
         var sourceBusy = PreviewActivity(sourceStage);
         var resultBusy = PreviewActivity(resultStage);
         sourceBusy.IsVisible = true;
@@ -144,24 +158,34 @@ internal sealed partial class MainWindow
         var inspectLabel = T("Hold to inspect unresized encoded alternative");
         var inspectText = Text(inspectLabel, 12.5, FontWeight.SemiBold, wrap: true);
         inspectText.ClearValue(TextBlock.ForegroundProperty);
-        var inspect = new HoldPreviewButton { Content = inspectText, HorizontalAlignment = HorizontalAlignment.Right, IsEnabled = false };
+        var inspect = new HoldPreviewButton
+        {
+            Content = Across(LineIcon("hand", size: 15, inheritForeground: true), inspectText, "22,*"),
+            HorizontalAlignment = HorizontalAlignment.Left, IsEnabled = false
+        };
         StyleActionButton(inspect);
         AutomationProperties.SetName(inspect, inspectLabel);
         ToolTip.SetShowOnDisabled(inspect, true);
         var alternativeUnavailable = Hint("");
         alternativeUnavailable.IsVisible = false;
-        alternativeUnavailable.TextAlignment = TextAlignment.Right;
+        alternativeUnavailable.TextAlignment = TextAlignment.Left;
         var zoom = SliderControl(T("Zoom"), 1, 20, 1);
         zoom.IsEnabled = false;
-        zoom.MinWidth = 60;
+        zoom.MinWidth = 58;
+        zoom.Width = 108;
+        zoom.Foreground = _colors.Lime;
+        zoom.Resources["SliderTrackFill"] = _colors.BandMuted;
+        zoom.Resources["SliderTrackValueFill"] = _colors.Lime;
+        zoom.Resources["SliderThumbBackground"] = _colors.Lime;
         zoom.SmallChange = 0.25;
         zoom.LargeChange = 1;
         var zoomHelp = T("Magnification of the original image, from 1x to 20x.");
         ToolTip.SetTip(zoom, zoomHelp);
         AutomationProperties.SetHelpText(zoom, zoomHelp);
-        var zoomDisplay = Text(F("{0:0.##}x", zoom.Value), 12, muted: true);
+        var zoomDisplay = PreviewText(F("{0:0.##}x", zoom.Value), 12, muted: true);
         zoomDisplay.MinWidth = 36;
-        zoomDisplay.TextAlignment = TextAlignment.Right;
+        zoomDisplay.TextAlignment = TextAlignment.Left;
+        zoomDisplay.IsVisible = false;
         var fit = new ToggleButton { Content = T("Fit"), IsEnabled = false, FontSize = 12.5, FontWeight = FontWeight.SemiBold };
         AutomationProperties.SetName(fit, T("Fit"));
         SetHelp(fit, T("Fit both full images into their panes."));
@@ -182,6 +206,7 @@ internal sealed partial class MainWindow
                 showActualSize();
                 return Task.CompletedTask;
             });
+            StylePreviewButton(button);
             button.MinHeight = 24;
             button.Padding = new Thickness(6, 1);
             ToolTip.SetTip(button, description);
@@ -199,7 +224,7 @@ internal sealed partial class MainWindow
 
         void StyleFitButton()
         {
-            StyleActionButton(fit, active: fit.IsChecked == true);
+            StylePreviewButton(fit, fit.IsChecked == true);
             fit.MinHeight = 26;
             fit.Padding = new Thickness(8, 2);
         }
@@ -216,7 +241,8 @@ internal sealed partial class MainWindow
         void UpdateZoom()
         {
             Transform();
-            zoomDisplay.Text = fit.IsChecked == true ? "—" : F("{0:0.##}x", zoom.Value);
+            zoomDisplay.Text = F("{0:0.##}x", zoom.Value);
+            zoomDisplay.IsVisible = fit.IsChecked != true && zoom.Value > 1;
             sourceZoom.Text = source.PixelScale is { } left ? F("{0:0.#}%", left * 100) : "";
             resultZoom.Text = result.PixelScale is { } right ? F("{0:0.#}%", right * 100) : "";
         }
@@ -279,8 +305,17 @@ internal sealed partial class MainWindow
             resultTitle.Text = T(showAlternative ? "Unresized encoded alternative" : "Selected output");
             ToolTip.SetTip(resultTitle, resultTitle.Text);
             var bytes = showAlternative ? item.AlternativeBytes.GetValueOrDefault() : item.OutputBytes;
+            var image = showAlternative ? item.AlternativeImage : item.OutputImage;
+            outputBadge.IsVisible = bytes > 0 && image is not null;
+            if (image is not null)
+            {
+                var format = ImageFormatName(image.Format);
+                badgeLabel.Text = (IsResizedPreview(item.SourceImage, image) ? F("Resized {0}", format) : format)
+                    .ToUpper(System.Globalization.CultureInfo.CurrentCulture);
+                ToolTip.SetTip(outputBadge, badgeLabel.Text);
+            }
             if (bytes > 0)
-                SetPreviewFacts(resultFacts, showAlternative ? item.AlternativeImage : item.OutputImage, bytes,
+                SetPreviewFacts(resultFacts, image, bytes,
                     Difference(item.SourceBytes, bytes));
             else
             {
@@ -303,22 +338,21 @@ internal sealed partial class MainWindow
             ResetZoom();
             return Task.CompletedTask;
         });
+        StylePreviewButton(resetZoom);
         resetZoom.MinHeight = 26;
         resetZoom.IsEnabled = false;
         resetZoom.Padding = new Thickness(6, 2);
         var resetHelp = T("Center both images and show the original at 100%.");
         ToolTip.SetTip(resetZoom, resetHelp);
         AutomationProperties.SetHelpText(resetZoom, resetHelp);
-        var toolbar = new Grid
-        {
-            ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto,Auto,Auto"),
-            ColumnSpacing = 7
-        };
-        Put(toolbar, Text(T("Zoom:"), 12, FontWeight.SemiBold), 0);
-        Put(toolbar, zoom, 1);
-        Put(toolbar, zoomDisplay, 2);
-        Put(toolbar, resetZoom, 3);
-        Put(toolbar, fit, 4);
+
+        var zoomRow = Row(8, LineIcon("zoom", _colors.BandMuted, 15), PreviewText(T("Zoom"), 12, FontWeight.SemiBold),
+            zoom, fit, resetZoom, zoomDisplay);
+        var compareHints = Row(14,
+            Row(6, LineIcon("link", _colors.BandMuted, 15), PreviewText(T("Linked framing"), 12, muted: true)),
+            Row(6, LineIcon("hand", _colors.BandMuted, 15), PreviewText(T("Drag to pan"), 12, muted: true)));
+        var toolbar = Across(zoomRow, compareHints);
+        toolbar.ColumnSpacing = 10;
         var toolbarViewport = new ScrollViewer
         {
             Content = toolbar, HorizontalContentAlignment = HorizontalAlignment.Stretch,
@@ -326,37 +360,72 @@ internal sealed partial class MainWindow
         };
 
         var compare = Across(
-            PreviewCard(sourceTitle, Row(6, sourceActual, sourceZoom), sourceFacts, source, sourceStatus, sourceBusy),
-            PreviewCard(resultTitle, Row(6, resultActual, resultZoom), resultFacts, result, resultStatus, resultBusy), "*,*");
-        compare.ColumnSpacing = 10;
-        var details = new Grid
-        {
-            ColumnDefinitions = new ColumnDefinitions("*,*"), RowDefinitions = new RowDefinitions("Auto,Auto"),
-            ColumnSpacing = 10, RowSpacing = 5
-        };
-        details.ColumnDefinitions[1].MaxWidth = 255;
-        Put(details, Text(T("Why this result?"), 13, FontWeight.SemiBold), 0);
-        Put(details, inspect, 1);
+            PreviewCard(sourceTitle, sourceName, Row(7, sourceZoom, sourceActual), sourceFacts, source, sourceStatus, sourceBusy),
+            PreviewCard(resultTitle, outputBadge, Row(7, resultZoom, resultActual), resultFacts, result, resultStatus, resultBusy), "*,*");
+        compare.ColumnSpacing = 14;
+        var frame = new Grid { RowDefinitions = new RowDefinitions("Auto,*"), RowSpacing = 13 };
+        Put(frame, toolbarViewport);
+        Put(frame, compare, 0, 1);
+        var frameBand = new Border { Background = _colors.Band, Padding = new Thickness(22, 14, 22, 18), Child = frame };
+
+        var decisionTitle = Text(T("Why this result?"), 15, FontWeight.Bold, wrap: true);
+        AutomationProperties.SetHeadingLevel(decisionTitle, 2);
         var note = Hint("");
         var notes = Scroll(note);
-        notes.MaxHeight = 110;
-        Put(details, notes, 0, 1);
-        var close = ActionButton(T("Close"), () => CloseAsync(window), primary: true);
+        notes.MaxHeight = 61;
+        var metricValue = Text("", 27, FontWeight.SemiBold);
+        metricValue.Foreground = _colors.Success;
+        var metricCaption = Text(T("saved"), 12, muted: true);
+        metricCaption.Margin = new Thickness(0, 7, 0, 0);
+        var metric = Row(5, metricValue, metricCaption);
+        metric.IsVisible = false;
+        var decision = Across(Stack(4, decisionTitle, notes), metric);
+        decision.ColumnSpacing = 14;
+        var decisionBand = new Border { Background = _colors.Canvas, Padding = new Thickness(22, 13), Child = decision };
+
+        var close = ActionButton(T("Done"), () => CloseAsync(window), primary: true);
+        StyleDialogDone(close);
         close.IsVisible = false;
         var footerAction = new Grid { HorizontalAlignment = HorizontalAlignment.Right, Children = { cancel, close } };
-        var inspectStatus = Across(alternativeUnavailable, footerAction);
-        inspectStatus.ColumnSpacing = 8;
-        inspectStatus.VerticalAlignment = VerticalAlignment.Top;
-        Put(details, inspectStatus, 1, 1);
-        var body = new Grid { RowDefinitions = new RowDefinitions("Auto,*,Auto"), RowSpacing = 10, Margin = new Thickness(19, 13) };
-        Put(body, toolbarViewport, 0);
-        Put(body, compare, 0, 1);
-        Put(body, details, 0, 2);
+        var profile = Text(profileName, 12, muted: true);
+        profile.TextTrimming = TextTrimming.CharacterEllipsis;
+        profile.MaxWidth = 220;
+        ToolTip.SetTip(profile, profileName);
+        var inspectArea = Stack(3, inspect, alternativeUnavailable);
+        var footer = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto,Auto"), ColumnSpacing = 12 };
+        Put(footer, inspectArea);
+        Put(footer, profile, 1);
+        Put(footer, footerAction, 2);
+
+        var root = new Grid { RowDefinitions = new RowDefinitions("Auto,*,Auto,Auto") };
+        var folder = Path.GetFileName(Path.GetDirectoryName(path));
+        var crumb = string.IsNullOrEmpty(folder) ? fileName : F("{0} / {1}", folder, fileName);
+        Put(root, WorkspaceDialogHeading(window, T("Compare output quality"), crumb));
+        Put(root, frameBand, 0, 1);
+        Put(root, decisionBand, 0, 2);
+        Put(root, WorkspaceDialogFooter(footer), 0, 3);
+
+        void UpdateDensity(double width, double height)
+        {
+            bool narrow = width < 670;
+            compareHints.IsVisible = !narrow;
+            profile.IsVisible = !narrow;
+            sourceName.MaxWidth = Math.Clamp((width - 100) / 3, 60, 210);
+            outputBadge.MaxWidth = narrow ? 92 : 142;
+            frameBand.Padding = narrow ? new Thickness(12, 9, 12, 11) : new Thickness(22, 14, 22, 18);
+            frame.RowSpacing = narrow ? 7 : 13;
+            compare.ColumnSpacing = narrow ? 8 : 14;
+            decisionBand.Padding = narrow ? new Thickness(12, 8) : new Thickness(22, 13);
+            notes.MaxHeight = height < 540 ? 34 : 61;
+        }
+
+        window.SizeChanged += (_, args) => UpdateDensity(args.NewSize.Width, args.NewSize.Height);
+        UpdateDensity(window.Width, window.Height);
         inspect.HoldingChanged += ShowResult;
         window.ScalingChanged += ScalingChanged;
         window.Deactivated += StopInspection;
         window.Closing += CloseInspection;
-        window.Content = body;
+        window.Content = root;
         UpdateZoom();
         return (Report, () => note.Text = T("Canceling…"), Complete, Finish, ReleasePreviews);
 
@@ -426,6 +495,13 @@ internal sealed partial class MainWindow
             item = completed;
             SetOriginal(item.SourcePreview);
             SetPreviewFacts(sourceFacts, item.SourceImage, item.SourceBytes);
+            decisionTitle.Text = T(item.OutputBytes <= 0 ? "No eligible output" :
+                IsResizedPreview(item.SourceImage, item.OutputImage) ? "Resized output selected" :
+                PathComparer.Equals(item.SourcePreview, item.OutputPreview) && item.SourcePreview is not null
+                    ? "Original selected" : "Full-resolution output selected");
+            var savings = item.SourceBytes - item.OutputBytes;
+            metric.IsVisible = item.OutputBytes > 0 && savings > 0;
+            if (metric.IsVisible) metricValue.Text = FormatBytes(savings);
             outputBitmap = PathComparer.Equals(item.OutputPreview, item.SourcePreview) ? sourceBitmap : LoadPreview(item.OutputPreview);
             // Decode the alternative before enabling the hold button so pointer and key releases stay immediate.
             var hasAlternative = item.AlternativeBytes is > 0 && item.AlternativePreview is not null;
@@ -486,14 +562,54 @@ internal sealed partial class MainWindow
     private StackPanel PreviewActivity(TextBlock caption)
     {
         caption.TextAlignment = TextAlignment.Center;
-        return Stack(9, new ProgressBar { Height = 5, Width = 88, IsIndeterminate = true, Foreground = _colors.Accent }, caption);
+        return Stack(9, new ProgressBar { Height = 5, Width = 88, IsIndeterminate = true, Foreground = _colors.Lime }, caption);
     }
 
-    private Control PreviewCard(TextBlock title, Control zoom, TextBlock facts, MatchedPreview visual, Control placeholder, Control activity)
+    private TextBlock PreviewText(string content, double size, FontWeight? weight = null, bool muted = false, bool wrap = false)
     {
-        var content = new Grid { RowDefinitions = new RowDefinitions("Auto,*"), RowSpacing = 8 };
-        Put(content, Stack(3, Across(title, zoom), facts), 0);
-        var crop = new Grid { Children = { visual, placeholder, activity } };
+        var label = Text(content, size, weight, wrap: wrap);
+        label.Foreground = muted ? _colors.BandMuted : _colors.OnBand;
+        return label;
+    }
+
+    private void StylePreviewButton(Button button, bool active = false)
+    {
+        StyleActionButton(button);
+        var foreground = active ? _colors.OnLime : _colors.OnBand;
+        var background = active ? _colors.Lime : CompareCardFill;
+        button.BorderBrush = _colors.BandTrack;
+        button.Foreground = foreground;
+        button.Background = background;
+        button.Resources["ButtonForegroundPointerOver"] = foreground;
+        button.Resources["ButtonForegroundPressed"] = foreground;
+        button.Resources["ButtonForegroundDisabled"] = _colors.BandMuted;
+        button.Resources["ButtonBackgroundPointerOver"] = active ? _colors.LimeHover : _colors.BandTrack;
+        button.Resources["ButtonBackgroundPressed"] = active ? _colors.LimePressed : _colors.BandTrack;
+        button.Resources["ButtonBorderBrushPointerOver"] = _colors.BandTrack;
+        button.Resources["ButtonBorderBrushPressed"] = _colors.BandTrack;
+        button.Resources["ToggleButtonBackgroundChecked"] = background;
+        button.Resources["ToggleButtonBackgroundCheckedPointerOver"] = _colors.LimeHover;
+        button.Resources["ToggleButtonBackgroundCheckedPressed"] = _colors.LimePressed;
+        button.Resources["ToggleButtonForegroundChecked"] = foreground;
+        button.Resources["ToggleButtonForegroundCheckedPointerOver"] = foreground;
+        button.Resources["ToggleButtonForegroundCheckedPressed"] = foreground;
+    }
+
+    private static readonly IBrush CompareCardFill = Brush.Parse("#27352C");
+    private static readonly IBrush CompareImageFill = Brush.Parse("#151E18");
+
+    private Control PreviewCard(TextBlock title, Control tag, Control zoom, TextBlock facts, MatchedPreview visual,
+        Control placeholder, Control activity)
+    {
+        title.TextTrimming = TextTrimming.CharacterEllipsis;
+        facts.TextTrimming = TextTrimming.CharacterEllipsis;
+        var heading = Across(title, tag);
+        heading.ColumnSpacing = 7;
+        var metrics = Across(facts, zoom);
+        metrics.ColumnSpacing = 6;
+        var content = new Grid { RowDefinitions = new RowDefinitions("Auto,*,Auto") };
+        Put(content, new Border { Child = heading, Padding = new Thickness(11, 8), MinHeight = 37 });
+        var crop = new Grid { Background = CompareImageFill, Children = { visual, placeholder, activity } };
         foreach (var overlay in new[] { placeholder, activity })
         {
             overlay.HorizontalAlignment = HorizontalAlignment.Center;
@@ -501,11 +617,19 @@ internal sealed partial class MainWindow
             overlay.Margin = new Thickness(12);
             overlay.IsHitTestVisible = false;
         }
-        Put(content, new Border { Child = crop, Background = _colors.Subtle, CornerRadius = new CornerRadius(5), ClipToBounds = true }, 0, 1);
-        var card = Surface(content, new Thickness(11));
-        card.VerticalAlignment = VerticalAlignment.Stretch;
-        return card;
+        Put(content, crop, 0, 1);
+        Put(content, new Border { Child = metrics, Padding = new Thickness(11, 6), MinHeight = 40 }, 0, 2);
+        return new Border
+        {
+            Child = content, Background = CompareCardFill, BorderBrush = _colors.BandTrack,
+            BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(7), ClipToBounds = true
+        };
     }
+
+    private static bool IsResizedPreview(SampleImageInfo? original, SampleImageInfo? output) =>
+        original is { Width: > 0, Height: > 0 } && output is { Width: > 0, Height: > 0 } &&
+        (Math.Min(original.Width, original.Height) != Math.Min(output.Width, output.Height) ||
+         Math.Max(original.Width, original.Height) != Math.Max(output.Width, output.Height));
 
     private static string Difference(long baseline, long result)
     {

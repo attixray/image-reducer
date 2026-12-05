@@ -6,7 +6,8 @@ The release target is Windows 10 22H2 x64 and Windows 11 x64. The desktop and in
 
 | Check | Coverage |
 |---|---|
-| Managed decisions | Exact savings boundaries, the independent full-resolution comparison, required formats and resolution, metadata loss policy, Motion Photo archives, separate full-resolution JPEG XL and PNG lossy permissions. |
+| Managed decisions | Exact savings boundaries, independently enabled savings goals, older profiles, required formats and resolution, metadata loss policy, Motion Photo archives, and separate full-resolution JPEG XL and PNG lossy permissions. |
+| Windows desktop UI | Light and dark themes, accent controls, source selection under filtering, resize warnings, compact rule controls, review approval and cancellation, and the bundled license viewer. |
 | Managed worker integration | Real codec candidates, read-only Review and Compare, early approval for the checked selection, file status and statistics, worker CPU limits, cancellation and staging cleanup. |
 | Worker fault injection | Isolated retry, repeated failure, continuation on healthy files and cancellation of an unresponsive worker. |
 | File safety | Unchanged copies, source identity changes, collisions and run-wide choices, companion groups, same-path replacement, direct destination staging, NTFS named-stream exclusion and startup recovery. |
