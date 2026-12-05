@@ -383,8 +383,17 @@ internal sealed partial class MainWindow
         var fullResolutionHelp = FullResolutionSavingsHelp();
         SetHelp(extra, fullResolutionHelp, showOnDisabled: true);
         SetHelp(extraField, fullResolutionHelp);
-        return Stack(7, originalField, compare, extraField,
-            Hint(T("Optional resizing wins only when it passes the active thresholds.")));
+        var margin = Number(T("Estimate margin (%)"), (decimal)_profile.SavingsEstimateMargin, 0, 100,
+            value => Change(_profile with { SavingsEstimateMargin = (double)value }), format: "0.##");
+        margin.IsEnabled = _profile.FastSavingsEstimate;
+        var estimate = Check(T("Fast savings estimate"), _profile.FastSavingsEstimate, enabled =>
+        {
+            margin.IsEnabled = enabled;
+            Change(_profile with { FastSavingsEstimate = enabled });
+        });
+        SetHelp(estimate, T("For optional JPEG XL resizing at Effort 6–9, test the size at Effort 4 first. Estimates can miss smaller outputs. Mandatory limits always use the selected effort."));
+        SetHelp(margin, T("Run the selected effort when the estimate is within this percentage above the size limit. A larger margin tests more files at the selected effort."), showOnDisabled: true);
+        return Stack(7, originalField, compare, extraField, estimate, Field(T("Estimate margin (%)"), margin));
     }
 
     private static string FullResolutionSavingsHelp() => T("A 10% goal against the best full-resolution result of 820 kB requires a resize of 738 kB or smaller. It must also meet the goal against the original.");
@@ -513,6 +522,8 @@ internal sealed partial class MainWindow
         summaries.Savings.Text = _profile.FullSavings is double full
             ? F("{0:0.##}% vs original  ·  {1:0.##}% vs full", _profile.OriginalSavings, full)
             : F("{0:0.##}% vs original", _profile.OriginalSavings);
+        if (_profile.CanEstimateResizeSavings("jxl"))
+            summaries.Savings.Text += "  ·  " + F("Estimate +{0:0.##}%", _profile.SavingsEstimateMargin);
         summaries.Metadata.Text = _profile.PreserveMetadata
             ? F("{0}  ·  {1}", _profile.Coverage == "strict" ? T("Strict") : T("Standard"), policy)
             : T("Preservation off");

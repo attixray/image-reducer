@@ -47,6 +47,8 @@ For the default profile, suppose a **1,000 kB JPEG** can become an **820 kB reve
 
 You can edit both savings thresholds, choose a bounding box or megapixel limit, and save your settings as a profile. **Save as…** starts with the current name and asks before replacing a changed saved profile. For a clean saved or built-in profile, use **… → Duplicate** to start from the first available numbered name. Saving the copy makes it active. Built-in profiles are read-only. Use **… → Reset changes** or reselect the active profile to restore its saved rules after confirmation.
 
+**Fast savings estimate** in **Size savings goals** is off by default. For optional JPEG XL resizing at Effort 6–9, it tries Effort 4 with the same quality and dimensions. If the estimated size exceeds the savings limit plus the margin (15% by default), Image Reducer can keep an eligible full-resolution output. A larger margin gives more candidates a chance at the selected effort. Mandatory resize limits always use the selected effort.
+
 Resolution and output format are independent. With **Force output format** off, an eligible original can keep its existing format. With it on, the app skips files for which it cannot produce an eligible output in the chosen format.
 
 Image Reducer reads **JPEG** (`.jpg`, `.jpeg`), **JPEG XL** (`.jxl`), **WebP** (`.webp`), **PNG** (`.png`, `.apng`), **HEIC / HEIF** (`.heic`, `.heif`, `.hif`), and **AVIF** (`.avif`). Select **Source format** to keep WebP when resizing a WebP. A reversible JPEG XL can restore the original JPEG byte for byte. Recognized formats such as camera RAW can be transferred unchanged.

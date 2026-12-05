@@ -101,6 +101,7 @@ public static partial class FileInventory
                 try
                 {
                     var path = FilePaths.Normalize(source);
+                    if (CodecTempFiles.IsStageName(Path.GetFileName(path.AsSpan()))) continue;
                     var attr = FilePaths.Attributes(path);
                     if ((attr is null || !attr.Value.HasFlag(FileAttributes.Directory)) && OutsideSelection(path)) continue;
                     if (attr is null || attr.Value.HasFlag(FileAttributes.ReparsePoint) || attr.Value.HasFlag(FileAttributes.Device))
@@ -194,7 +195,10 @@ public static partial class FileInventory
         private readonly record struct DirectoryEntry(string Path, FileAttributes Attributes, long Bytes);
 
         private static FileSystemEnumerable<DirectoryEntry> EnumerateDirectory(string path) => new(path,
-            static (ref FileSystemEntry entry) => new DirectoryEntry(entry.ToFullPath(), entry.Attributes, entry.IsDirectory ? 0 : entry.Length), DirectoryOptions);
+            static (ref FileSystemEntry entry) => new DirectoryEntry(entry.ToFullPath(), entry.Attributes, entry.IsDirectory ? 0 : entry.Length), DirectoryOptions)
+        {
+            ShouldIncludePredicate = static (ref FileSystemEntry entry) => entry.IsDirectory || !CodecTempFiles.IsStageName(entry.FileName)
+        };
 
         private sealed record CheckedFile(string Path, string Relative, string Parent, string ParentKey);
 
@@ -244,7 +248,7 @@ public static partial class FileInventory
             foreach (var path in checkedPaths)
             {
                 ct.ThrowIfCancellationRequested();
-                if (OutsideSelection(path) || Excluded(path)) continue;
+                if (OutsideSelection(path) || Excluded(path) || CodecTempFiles.IsStageName(Path.GetFileName(path.AsSpan()))) continue;
                 var parent = Path.GetDirectoryName(path)!;
                 if (!mappedParents.TryGetValue(parent, out var mapping))
                     mappedParents.Add(parent, mapping = (FindSelectedRoot(path, roots), Key(parent)));

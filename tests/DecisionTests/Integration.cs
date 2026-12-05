@@ -97,6 +97,29 @@ internal static class Integration
                 "Full-size output did not win against an insufficient resize: " + it.Decision);
             Check(it.AlternativeBytes is null && it.AlternativePreview is null, "Quick Sample offered the rejected resized file as unresized.");
         }
+        var estimateSettings = copy with { OutputFolder = Path.Combine(fixture.Path, "fast-savings-estimate") };
+        var estimateProfile = optional with { FastSavingsEstimate = true, JxlEffort = 6, FullSavings = 100 };
+        var estimatePlan = await engine.ScanAsync(estimateSettings, estimateProfile, null, default);
+        const string estimateSkipped = "Fast savings estimate skipped the resized JPEG XL";
+        Check(estimatePlan.Risks.Any(risk => risk.Contains("15% margin", StringComparison.Ordinal)),
+            "Review did not describe the active estimate margin.");
+        using (var sample = await engine.SampleAsync(estimatePlan, [file], null, default))
+        {
+            var it = sample.Items.Single();
+            Check(it.OutputImage is { Width: 64, Height: 48 } && it.Decision.Contains(estimateSkipped, StringComparison.Ordinal),
+                "Compare did not explain why it kept the verified full-resolution output.");
+        }
+        var estimatedResult = (await engine.RunAsync(estimatePlan, true, null, default)).Rows.Single();
+        Check(estimatedResult.Outcome == "Published" && estimatedResult.Reason.Contains(estimateSkipped, StringComparison.Ordinal),
+            "The batch did not report the same estimated choice as Compare.");
+        var mandatoryEstimatePlan = await engine.ScanAsync(estimateSettings with { OutputFolder = Path.Combine(fixture.Path, "mandatory-jxl") },
+            estimateProfile with { RequireLimits = true }, null, default);
+        using (var sample = await engine.SampleAsync(mandatoryEstimatePlan, [file], null, default))
+        {
+            var it = sample.Items.Single();
+            Check(it.OutputImage is { Width: 32, Height: 24 } && !it.Decision.Contains(estimateSkipped, StringComparison.Ordinal),
+                "A mandatory JPEG XL resize was gated by the estimate.");
+        }
         var resize = archive with { Resolution = "resize", WidthLimit = 32, HeightLimit = 32, RequireLimits = true, OutputFormat = "jpeg", JpegQuality = 85 };
         var resizedPlan = await engine.ScanAsync(copy with { OutputFolder = Path.Combine(fixture.Path, "smaller") }, resize, null, default);
         using (var sample = await engine.SampleAsync(resizedPlan, [file], null, default))
@@ -216,6 +239,7 @@ internal static class Integration
         await VerifyCollisionQueueAsync(fixture.Path, simulatedEngine, archive, early: true);
         await VerifyCollisionQueueAsync(fixture.Path, simulatedEngine, archive, early: false);
         if (OperatingSystem.IsWindows()) await VerifyCollisionQueueAsync(fixture.Path, simulatedEngine, archive, early: false, move: true);
+        await VerifyDirectStageAsync(fixture.Path, simulatedEngine, archive);
         await VerifyDeferredOverwriteAsync(fixture.Path, simulatedEngine, archive);
         var interruptedRecycle = new DestinationRecycler(_ => RecycleAvailability.Available, (path, _) =>
         {
@@ -572,8 +596,8 @@ internal static class Integration
         if (move)
         {
             while (File.Exists(Path.Combine(source, "z.jpg"))) await Task.Delay(20, timeout.Token);
-            Check(Directory.GetDirectories(source, ".image-reducer-work-*").Length == 0 &&
-                Directory.GetDirectories(target, ".image-reducer-work-*").Length > 0,
+            Check(Directory.GetFiles(source, ".ImgReduce-*.tmp").Length == 0 &&
+                Directory.GetFiles(target, ".ImgReduce-*.tmp").Length > 0,
                 "A parked encoded candidate should be in the destination while completed originals are already removed.");
             Check(File.Exists(Path.Combine(source, "a.jpg")) && File.Exists(Path.Combine(source, "b.jpg")),
                 "A source with an unanswered collision was removed.");
@@ -585,13 +609,66 @@ internal static class Integration
         Check(!report.Canceled && report.Rows.Count(r => r.Outcome == "Skipped") == 2 &&
             report.Rows.Single(r => Path.GetFileName(r.Path) == "z.jpg").Outcome == "Published" && prompts == 1,
             "Skip all affected the non-conflicting file or prompted again.");
-        Check(Directory.GetDirectories(target, ".image-reducer-work-*").Length == 0, "Codec workspaces leaked after completion.");
+        Check(Directory.GetFiles(target, ".ImgReduce-*.tmp").Length == 0 &&
+            Directory.GetDirectories(target, ".image-reducer-work-*").Length == 0, "Codec artifacts leaked after completion.");
         if (move)
         {
             Check(report.Rows.Single(r => Path.GetFileName(r.Path) == "z.jpg").SourceDisposed &&
                 report.Volumes.Single().RemovedBytes == Jpeg.Length, "Move did not report the removed original.");
         }
         Console.WriteLine($"{namePrefix}: a non-conflicting file completed with one worker and an unanswered prompt.");
+    }
+
+    private static async Task VerifyDirectStageAsync(string root, BatchEngine engine, ProcessingProfile profile)
+    {
+        var source = Path.Combine(root, "direct-source");
+        var output = Path.Combine(root, "direct-output");
+        var album = Directory.CreateDirectory(Path.Combine(source, "album")).FullName;
+        var target = Directory.CreateDirectory(Path.Combine(output, "album")).FullName;
+        var sourcePhoto = Path.Combine(album, "direct.jpg");
+        var destination = Path.Combine(target, "direct.jxl");
+        var unrelated = Path.Combine(target, $".ImgReduce-{Guid.NewGuid():N}.tmp");
+        await File.WriteAllBytesAsync(sourcePhoto, Jpeg);
+        await File.WriteAllTextAsync(unrelated, "An unrelated temporary file.");
+        var settings = new BatchSettings { Sources = [source], OutputFolder = output, PreventSleep = false };
+        profile = profile with { ForceFormat = false, OriginalSavings = 0 };
+
+        foreach (bool abort in new[] { true, false })
+        {
+            const string old = "Existing JPEG XL name.";
+            await File.WriteAllTextAsync(destination, old);
+            await File.WriteAllTextAsync(Path.Combine(target, "direct.jpg"), "Existing JPEG name.");
+            var plan = await engine.ScanAsync(settings, profile, null, default);
+            FileSnapshot? beforeRename = null;
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var report = await engine.RunAsync(plan, true, null, timeout.Token, null, async (collision, ct) =>
+            {
+                Check(!collision.OutputSizePending && collision.DestinationPath == destination,
+                    "Expected the encoded name to be selected before asking about its collision.");
+                var candidate = Directory.GetFiles(target, ".ImgReduce-*.tmp").Single(path => path != unrelated);
+                Check(CodecTempFiles.IsStageName(Path.GetFileName(candidate)) &&
+                    Directory.GetFiles(output, ".ImgReduce-*.tmp").Length == 0 &&
+                    Directory.GetDirectories(output, ".image-reducer-work-*", SearchOption.AllDirectories).Length == 0,
+                    "The worker did not stage the winner directly in the final folder.");
+                var listed = await FileInventory.ListAsync([target], null, true, ct);
+                Check(listed.Files.All(file => !CodecTempFiles.IsStageName(Path.GetFileName(file.Path))),
+                    "Sources listed a temporary output as a selectable input.");
+                beforeRename = await FileSnapshot.CaptureAsync(candidate, ct);
+                return abort ? DestinationCollisionChoice.AbortConversion : DestinationCollisionChoice.OverwriteThis;
+            });
+            Check(beforeRename is not null && report.Canceled == abort && File.Exists(sourcePhoto) &&
+                Directory.GetFiles(target, ".ImgReduce-*.tmp").SequenceEqual([unrelated]),
+                "Abort or publication leaked an output or changed an unrelated file. " + string.Join(" | ", report.Rows.Select(row => row.Reason)));
+            if (abort) Check(await File.ReadAllTextAsync(destination) == old, "Abort overwrote the existing output.");
+            else
+            {
+                var afterRename = await FileSnapshot.CaptureAsync(destination, default);
+                Check(report.Rows.Single().Outcome == "Published" && beforeRename!.SameContent(afterRename) &&
+                    (!OperatingSystem.IsWindows() || beforeRename.Identity is not null && beforeRename.Identity == afterRename.Identity),
+                    "The verified candidate was copied instead of being renamed to its final path.");
+            }
+        }
+        Console.WriteLine("Direct staging used the nested target, discarded alternatives, retained unrelated files and renamed the verified winner.");
     }
 
     private static async Task VerifyUnavailableMoveReviewAsync(string root, BatchEngine engine, ProcessingProfile profile)

@@ -229,6 +229,9 @@ internal sealed partial class MainWindow
         if (profile.Resolution == "resize")
             yield return T(profile.RequireLimits ? "Eligible images may be downscaled to the mandatory limits. Images that cannot meet them are skipped." :
                 "Eligible images may be downscaled when the savings goals are met.");
+        if (profile.CanEstimateResizeSavings("jxl"))
+            yield return F("Fast savings estimate may keep a full-resolution result based on an Effort 4 trial with a {0:0.##}% margin.",
+                profile.SavingsEstimateMargin);
         bool lossyPng = profile.AllowLossyPngJxl && profile.OutputFormat == "jxl" && profile.JxlQuality < 100;
         if ((profile.Resolution == "resize" && (profile.OutputFormat != "jxl" || profile.JxlQuality < 100)) ||
             (profile.ForceFormat && profile.OutputFormat == "jpeg") ||

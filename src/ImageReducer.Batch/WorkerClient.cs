@@ -6,6 +6,7 @@ using System.Text.Json;
 namespace ImageReducer.Batch;
 
 internal sealed class WorkerFailedException(string message) : IOException(message);
+internal sealed record SavingsEstimateContext(bool OriginalAvailable, bool ProtectMetadata);
 
 internal sealed class WorkerClient(bool background, IEnumerable<string>? previousRetries = null,
     WorkerCpuLimit? cpuLimit = null) : IAsyncDisposable
@@ -31,19 +32,23 @@ internal sealed class WorkerClient(bool background, IEnumerable<string>? previou
 
     internal async Task<T> RequestAsync<T>(string op, string source, ProcessingProfile profile,
         TemporaryDirectory? directory, bool preview, Func<JsonElement, string?, T> read, CancellationToken token, int codecThreads = 1,
-        Action<string, string?>? reportPhase = null)
+        Action<string, string?>? reportPhase = null, CodecTempFiles? codecFiles = null,
+        SavingsEstimateContext? savingsEstimateContext = null)
     {
         while (true)
         {
             token.ThrowIfCancellationRequested();
             if (_process is null) await StartAsync(token).ConfigureAwait(false);
             string id = Guid.NewGuid().ToString("N");
-            string? stage = directory?.NewAttempt();
-            var request = new { v = 1, id, op, source, stage, profile, renderPreview = preview, codecThreads, reportProgress = reportPhase is not null };
+            string? stage = codecFiles?.Parent ?? directory?.NewAttempt();
+            var stageFiles = codecFiles?.Reserve();
+            var request = new { v = 1, id, op = codecFiles is null ? op : "processToFiles", source, stage, stageFiles,
+                profile, renderPreview = preview, codecThreads, reportProgress = reportPhase is not null, savingsEstimateContext };
             try
             {
                 var result = await ExchangeAsync(id, request, token, reportPhase is null ? null : (phase, file) =>
                     reportPhase(phase, file is not null && stage is not null ? TemporaryDirectory.ResolveFile(stage, file) : null)).ConfigureAwait(false);
+                codecFiles?.ReleasePins();
                 return read(result, stage);
             }
             catch (OperationCanceledException)
@@ -54,9 +59,11 @@ internal sealed class WorkerClient(bool background, IEnumerable<string>? previou
             catch (Exception ex) when (ex is WorkerFailedException or EndOfStreamException or JsonException || ex is IOException && ex is not InvalidDataException)
             {
                 await StopAsync().ConfigureAwait(false);
+                codecFiles?.DiscardExcept();
                 token.ThrowIfCancellationRequested();
                 if (!_retried.Add(source)) throw new WorkerFailedException($"Worker failed after an isolated retry: {ex.Message}");
             }
+            finally { codecFiles?.ReleasePins(); }
         }
     }
 

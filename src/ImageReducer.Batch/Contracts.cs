@@ -36,6 +36,8 @@ public sealed record ProcessingProfile
     public bool PreserveFolderTimes { get; init; } = true;
     public double OriginalSavings { get; init; } = 10;
     public double? FullSavings { get; init; } = 10;
+    public bool FastSavingsEstimate { get; init; }
+    public double SavingsEstimateMargin { get; init; } = 15;
     public bool TransferOtherImages { get; init; } = true;
     public bool TransferOtherFiles { get; init; }
 
@@ -47,6 +49,9 @@ public sealed record ProcessingProfile
         AllowLossyPngJxl && OutputFormat == "jxl" && JxlQuality < 100 && !source.PngLosslessOnly &&
         !source.Animated && !source.Secondary && !source.Hdr &&
         (!RequireLimits || Decisions.Fits(source.Width, source.Height, this));
+
+    public bool CanEstimateResizeSavings(string sourceFormat) => FastSavingsEstimate && Resolution == "resize" &&
+        !RequireLimits && JxlEffort >= 6 && (OutputFormat == "jxl" || OutputFormat == "original" && sourceFormat == "jxl");
 
     internal void Validate()
     {
@@ -61,7 +66,7 @@ public sealed record ProcessingProfile
             throw new ArgumentException("Resize limits must be positive.");
         if (JxlQuality is < 0 or > 100 || JpegQuality is < 0 or > 100 || WebpQuality is < 0 or > 100 || JxlEffort is < 1 or > 9)
             throw new ArgumentException("Quality must be between 0 and 100 and effort between 1 and 9.");
-        if (!ValidSavings(OriginalSavings) || (FullSavings.HasValue && !ValidSavings(FullSavings.Value)))
+        if (!ValidSavings(OriginalSavings) || (FullSavings.HasValue && !ValidSavings(FullSavings.Value)) || !ValidSavings(SavingsEstimateMargin))
             throw new ArgumentException("Savings must be a percentage from 0 to 100.");
         if (PngLossyJxlPercent is < 1 or > 100)
             throw new ArgumentException("The PNG lossy output size threshold must be between 1 and 100 percent.");

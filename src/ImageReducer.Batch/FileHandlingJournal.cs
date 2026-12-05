@@ -8,6 +8,7 @@ internal sealed record JournalMember(string SourcePath, FileSnapshot Source, str
     FileSnapshot? Staged, string? RecoveryPath, FileSnapshot? Recovery, bool MayRemoveSource, bool SamePath, bool Published)
 {
     public JournalDestination? ReplacedDestination { get; init; }
+    public bool DirectStage { get; init; }
 }
 
 internal sealed record JournalDestination(FileSnapshot Previous, string BackupPath, FileSnapshot? Backup = null, bool Recycled = false,
@@ -126,7 +127,7 @@ internal sealed class FileJournal : IDisposable
                         var restore = await RestoreDestinationAsync(entry.Id, member).ConfigureAwait(false);
                         if (restore is not null) issues.Add(new InventoryIssue(member.DestinationPath!, restore));
                     }
-                    await CleanupOwnedAsync(entry.Id, member.StagePath, member.Staged, "stage").ConfigureAwait(false);
+                    await CleanupStageAsync(entry.Id, member).ConfigureAwait(false);
                     if (entry.Phase == JournalPhase.Complete || issues.Count == before)
                     {
                         await CleanupOwnedAsync(entry.Id, member.RecoveryPath, member.Recovery, "original").ConfigureAwait(false);
@@ -240,10 +241,19 @@ internal sealed class FileJournal : IDisposable
     internal static bool ProvenFile(FileSnapshot approved, FileSnapshot current) => approved.SameContent(current)
         && (approved.Identity is null || approved.Identity == current.Identity);
 
-    internal static async Task CleanupOwnedAsync(Guid id, string? path, FileSnapshot? approved, string category)
+    internal static Task CleanupStageAsync(Guid id, JournalMember member) => member.DirectStage
+        ? CleanupVerifiedAsync(member.StagePath, member.Staged,
+            member.StagePath is { } stage && member.DestinationPath is { } target && CodecTempFiles.IsStageName(Path.GetFileName(stage.AsSpan())) &&
+            FilePaths.SamePath(Path.GetDirectoryName(stage)!, Path.GetDirectoryName(target)!))
+        : CleanupOwnedAsync(id, member.StagePath, member.Staged, "stage");
+
+    internal static Task CleanupOwnedAsync(Guid id, string? path, FileSnapshot? approved, string category) =>
+        CleanupVerifiedAsync(path, approved, path is not null && IsOwned(id, path, category));
+
+    private static async Task CleanupVerifiedAsync(string? path, FileSnapshot? approved, bool owned)
     {
         if (path is null || FilePaths.Attributes(path) is null) return;
-        if (approved is null || !IsOwned(id, path, category)) throw new IOException($"A temporary path requires manual review: {path}");
+        if (approved is null || !owned) throw new IOException($"A temporary path requires manual review: {path}");
         using var guard = FilePaths.GuardParent(path);
         if (OperatingSystem.IsWindows())
         {

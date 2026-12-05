@@ -302,6 +302,9 @@ public sealed partial class BatchEngine
         if (corrected > 0) risks.Add($"{corrected:N0} image filenames may receive a corrected extension when the original format is kept.");
         int resize = process.Count(r => r.Width != r.PlannedWidth || r.Height != r.PlannedHeight);
         if (resize > 0) risks.Add($"{resize:N0} images may be downscaled. Resolution limits are {(p.RequireLimits ? "mandatory" : "subject to the savings thresholds")}.");
+        if (process.Any(r => r.ConvertedName is not null && (r.Width != r.PlannedWidth || r.Height != r.PlannedHeight) &&
+            p.CanEstimateResizeSavings(r.Kind)))
+            risks.Add($"Fast savings estimate may keep a full-resolution result based on an Effort 4 trial with a {p.SavingsEstimateMargin:0.##}% margin.");
         if (process.Count > 0)
         {
             if (process.Any(row => BatchPlan.MayEncodeLossy(row, p, images)))

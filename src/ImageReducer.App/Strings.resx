@@ -462,8 +462,23 @@
   <data name="Optimize JPEG Huffman tables" xml:space="preserve">
     <value>Optimize JPEG Huffman tables</value>
   </data>
-  <data name="Optional resizing wins only when it passes the active thresholds." xml:space="preserve">
-    <value>Optional resizing wins only when it passes the active thresholds.</value>
+  <data name="Fast savings estimate" xml:space="preserve">
+    <value>Fast savings estimate</value>
+  </data>
+  <data name="Fast savings estimate may keep a full-resolution result based on an Effort 4 trial with a {0:0.##}% margin." xml:space="preserve">
+    <value>Fast savings estimate may keep a full-resolution result based on an Effort 4 trial with a {0:0.##}% margin.</value>
+  </data>
+  <data name="Estimate margin (%)" xml:space="preserve">
+    <value>Estimate margin (%)</value>
+  </data>
+  <data name="Estimate +{0:0.##}%" xml:space="preserve">
+    <value>Estimate +{0:0.##}%</value>
+  </data>
+  <data name="For optional JPEG XL resizing at Effort 6–9, test the size at Effort 4 first. Estimates can miss smaller outputs. Mandatory limits always use the selected effort." xml:space="preserve">
+    <value>For optional JPEG XL resizing at Effort 6–9, test the size at Effort 4 first. Estimates can miss smaller outputs. Mandatory limits always use the selected effort.</value>
+  </data>
+  <data name="Run the selected effort when the estimate is within this percentage above the size limit. A larger margin tests more files at the selected effort." xml:space="preserve">
+    <value>Run the selected effort when the estimate is within this percentage above the size limit. A larger margin tests more files at the selected effort.</value>
   </data>
   <data name="Original" xml:space="preserve">
     <value>Original</value>
@@ -551,6 +566,9 @@
   </data>
   <data name="Processing output candidates" xml:space="preserve">
     <value>Processing output candidates</value>
+  </data>
+  <data name="Estimating JPEG XL savings" xml:space="preserve">
+    <value>Estimating JPEG XL savings</value>
   </data>
   <data name="Processing rules" xml:space="preserve">
     <value>Processing rules</value>

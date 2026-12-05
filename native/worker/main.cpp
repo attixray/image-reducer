@@ -17,6 +17,7 @@
 #include <io.h>
 #include <windows.h>
 #else
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -169,18 +170,31 @@ void ensureStage(const Path& path) {
         "The assigned staging directory is unavailable or linked");
 #endif
 }
-void writeFile(const Path& path,ByteView bytes,const Stop& stop) {
+void writeFile(const Path& path,ByteView bytes,const Stop& stop,bool reserved = false) {
     require(!bytes.empty() && bytes.size() <= fileLimit,"Encoded image exceeds worker file budget");
     stop.check();
 #ifdef _WIN32
     struct File {
         HANDLE handle;
         ~File() { if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle); }
-    } out{CreateFileW(nativePath(path).c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr)};
-    require(out.handle != INVALID_HANDLE_VALUE,"Cannot exclusively create assigned staging file");
+    } out{CreateFileW(nativePath(path).c_str(),GENERIC_WRITE,reserved ? FILE_SHARE_READ | FILE_SHARE_WRITE : 0,
+        nullptr,reserved ? OPEN_EXISTING : CREATE_NEW,FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
+    require(out.handle != INVALID_HANDLE_VALUE,"Cannot open assigned staging file for writing");
+    if (reserved) {
+        BY_HANDLE_FILE_INFORMATION info{};
+        require(GetFileInformationByHandle(out.handle,&info) &&
+            !(info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE)) &&
+            info.nFileSizeHigh == 0 && info.nFileSizeLow == 0,"The reserved staging file is not an empty regular file");
+    }
 #else
-    struct File { int fd; ~File() { if (fd >= 0) close(fd); } } out{open(path.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC,0600)};
-    require(out.fd >= 0,"Cannot exclusively create assigned staging file");
+    const int flags = reserved ? O_NOFOLLOW|O_NONBLOCK : O_CREAT|O_EXCL;
+    struct File { int fd; ~File() { if (fd >= 0) close(fd); } } out{open(path.c_str(),O_WRONLY|O_CLOEXEC|flags,0600)};
+    require(out.fd >= 0,"Cannot open assigned staging file for writing");
+    if (reserved) {
+        struct stat info{};
+        require(fstat(out.fd,&info) == 0 && S_ISREG(info.st_mode) && info.st_size == 0,
+            "The reserved staging file is not an empty regular file");
+    }
 #endif
     constexpr std::size_t block = 1024 * 1024;
     for (std::size_t offset=0;offset<bytes.size();) {
@@ -207,7 +221,9 @@ struct Settings {
     std::string resolution, format, privacy, filter;
     unsigned width, height;
     double megapixel;
-    bool requireLimits, force, lossy, pngLossy, preserve, strict, thumbnail, archive, fullVerification;
+    bool requireLimits, force, lossy, pngLossy, preserve, strict, thumbnail, archive, fullVerification, fastSavingsEstimate;
+    double originalSavings, savingsEstimateMargin;
+    std::optional<double> fullSavings;
     Encoding encoding;
     explicit Settings(const Json& p)
         : resolution(p.value("resolution",std::string("keep"))), format(p.value("outputFormat",std::string("original"))),
@@ -217,6 +233,10 @@ struct Settings {
           lossy(p.value("allowLossyFullJxl",false)), pngLossy(p.value("allowLossyPngJxl",false)), preserve(p.value("preserveMetadata",true)),
           strict(p.value("coverage",std::string("strict")) == "strict"), thumbnail(p.value("preserveThumbnail",true)),
           archive(p.value("archiveMotion",false)), fullVerification(p.value("fullVerification",true)),
+          fastSavingsEstimate(p.value("fastSavingsEstimate",false)), originalSavings(percentage(p,"originalSavings",10)),
+          savingsEstimateMargin(percentage(p,"savingsEstimateMargin",15)),
+          fullSavings(p.contains("fullSavings") && p.at("fullSavings").is_null()
+              ? std::nullopt : std::optional<double>{percentage(p,"fullSavings",10)}),
           encoding{p.value("jpegQuality",92),p.value("webpQuality",90),p.value("jxlQuality",90),
           p.value("jxlEffort",7),p.value("progressive",false),p.value("optimizeHuffman",true),p.value("subsampling",std::string("444")) == "420"} {
         require(resolution == "keep" || resolution == "resize","Unknown resolution setting");
@@ -230,6 +250,12 @@ struct Settings {
         return resolution == "resize" ? limitedDimensions(source,width,height,megapixel) : source;
     }
 private:
+    static double percentage(const Json& p,const char* key,double fallback) {
+        const auto value = p.value(key,fallback);
+        require(std::isfinite(value) && value >= 0 && value <= 100,"Invalid size savings percentage");
+        return value;
+    }
+
     template <typename T> static T limit(const Json& input,std::string_view key) {
         auto i = input.find(key);
         if (i == input.end() || i->is_null()) return 0;
@@ -310,10 +336,28 @@ std::string extension(const std::string& format) { return format == "jpeg" ? "jp
 
 enum class ProcessMode { Candidates, OriginalOnly, Thumbnail };
 
+struct SavingsEstimateContext {
+    bool originalAvailable = false;
+    bool protectMetadata = true;
+};
+
+std::vector<std::string> reservedStageFiles(const Json& request) {
+    auto names = request.at("stageFiles").get<std::vector<std::string>>();
+    require(!names.empty() && names.size() <= 3,"Invalid staging file count");
+    for (auto name = names.begin(); name != names.end(); ++name) {
+        require(name->size() == 47 && name->starts_with(".ImgReduce-") && name->ends_with(".tmp") &&
+            std::string_view(*name).substr(11,32).find_first_not_of("0123456789abcdef") == std::string_view::npos &&
+            std::find(names.begin(),name,*name) == name,"Invalid assigned staging file name");
+    }
+    return names;
+}
+
 class Pipeline {
 public:
-    Pipeline(Path dir,const Settings& settings,const Stop& stop,bool preview,const ReportProgress& reportProgress)
-        : dir_(std::move(dir)), settings_(settings), stop_(stop), preview_(preview), reportProgress_(reportProgress) {}
+    Pipeline(Path dir,const Settings& settings,const Stop& stop,bool preview,const ReportProgress& reportProgress,
+        std::vector<std::string> reservedFiles,SavingsEstimateContext estimateContext)
+        : dir_(std::move(dir)), settings_(settings), stop_(stop), preview_(preview), reportProgress_(reportProgress),
+          reservedFiles_(std::move(reservedFiles)), estimateContext_(estimateContext) {}
     Json run(const Path& path,ProcessMode mode) {
         const bool thumbnail = mode == ProcessMode::Thumbnail;
         if (mode != ProcessMode::OriginalOnly || preview_) ensureStage(dir_);
@@ -470,6 +514,8 @@ public:
                 }
                 const auto& processed = transformed ? *transformed : input;
                 auto prepared = outputMetadata(info,processed,format,settings_,stop_);
+                if (resized && format == "jxl" && skipEstimatedResize(info,original.size(),processed,prepared.metadata))
+                    return;
                 auto bytes = encode(processed,format,settings_.encoding,lossless,prepared.metadata,stop_);
                 const auto stage = stageFile(kind,format,bytes);
                 auto readback = readFile(dir_/stage,stop_);
@@ -528,6 +574,9 @@ private:
     const Stop& stop_;
     bool preview_;
     const ReportProgress& reportProgress_;
+    const std::vector<std::string> reservedFiles_;
+    const SavingsEstimateContext estimateContext_;
+    std::size_t nextFile_ = 0;
     Json result_ = Json::object(), candidates_ = Json::array();
     std::vector<std::string> warnings_;
     Json finish() {
@@ -537,6 +586,40 @@ private:
     }
     void warn(const std::string& label,const std::exception& e) { warnings_.push_back(label + ": " + e.what()); }
     void phase(const char* code) const { if (reportProgress_) reportProgress_(Json{{"progress",code}}); }
+
+    bool skipEstimatedResize(const Info& source,std::size_t sourceBytes,const Image& resized,const Metadata& metadata) {
+        if (!settings_.fastSavingsEstimate || settings_.requireLimits || settings_.encoding.effort < 6 || source.metadata.motion)
+            return false;
+        std::optional<std::size_t> fullBytes;
+        if (estimateContext_.originalAvailable && settings_.privacy == "none" && (!settings_.force || source.format == "jxl"))
+            fullBytes = sourceBytes;
+        // Only the verified full-resolution candidates have been staged at this point.
+        for (const auto& full : candidates_) {
+            if (estimateContext_.protectMetadata && full.at("metadataLoss").get<bool>()) continue;
+            const auto bytes = full.at("bytes").get<std::size_t>();
+            fullBytes = fullBytes ? std::min(*fullBytes,bytes) : bytes;
+        }
+        if (!fullBytes) return false; // Preserve the chance to deliver an output when a resize is the only route.
+        const auto goal = [](std::size_t bytes,double savings) { return static_cast<double>(bytes) * (100 - savings) / 100; };
+        auto limit = goal(sourceBytes,settings_.originalSavings);
+        if (settings_.fullSavings) limit = std::min(limit,goal(*fullBytes,*settings_.fullSavings));
+        const auto withMargin = static_cast<std::uint64_t>(std::ceil(limit * (1 + settings_.savingsEstimateMargin / 100)));
+        auto trial = settings_.encoding;
+        trial.effort = 4;
+        phase("estimatingSavings");
+        std::size_t estimatedBytes;
+        try { estimatedBytes = encode(resized,"jxl",trial,false,metadata,stop_).size(); }
+        catch (const Canceled&) { throw; }
+        catch (const std::exception&) { phase("processCandidates"); return false; }
+        if (estimatedBytes <= withMargin) {
+            phase("processCandidates");
+            return false;
+        }
+        warnings_.push_back("Fast savings estimate skipped the resized JPEG XL. The Effort 4 trial was " +
+            std::to_string(estimatedBytes) + " bytes. The size limit with margin was " + std::to_string(withMargin) + " bytes.");
+        return true;
+    }
+
     template <class Fn> bool attempt(const std::string& label,Fn&& operation) {
         try { stop_.check(); phase("processCandidates"); operation(); return true; }
         catch (const Canceled&) { throw; }
@@ -548,6 +631,12 @@ private:
         object[field] = previewPath;
     }
     std::string stageFile(const std::string& kind,const std::string& format,ByteView bytes) {
+        if (!reservedFiles_.empty()) {
+            require(nextFile_ < reservedFiles_.size(),"The request has no remaining assigned staging files");
+            auto name = reservedFiles_[nextFile_++];
+            writeFile(dir_/name,bytes,stop_,true);
+            return name;
+        }
         auto name = kind + "." + extension(format);
         writeFile(dir_/name,bytes,stop_);
         return name;
@@ -568,12 +657,19 @@ Json dispatch(const Json& request,const Stop& stop,const ReportProgress& reportP
     Settings settings(request.value("profile",Json::object()));
     auto src = pathFromUtf8(request.at("source").get<std::string>());
     if (op == "inspect") return inspection(inspectFile(src,stop),settings);
-    if (op == "thumbnail" || op == "process" || op == "validateOriginal") {
+    if (op == "thumbnail" || op == "process" || op == "processToFiles" || op == "validateOriginal") {
         const auto mode = op == "thumbnail" ? ProcessMode::Thumbnail :
             op == "validateOriginal" ? ProcessMode::OriginalOnly : ProcessMode::Candidates;
         const bool preview = mode == ProcessMode::Thumbnail || request.value("renderPreview",false);
+        require(op != "processToFiles" || !preview,"Previews require a private staging directory");
         const auto dir = mode == ProcessMode::OriginalOnly && !preview ? Path{} : pathFromUtf8(request.at("stage").get<std::string>());
-        return Pipeline(dir,settings,stop,preview,reportProgress).run(src,mode);
+        SavingsEstimateContext estimateContext;
+        if (auto context = request.find("savingsEstimateContext"); context != request.end() && !context->is_null()) {
+            estimateContext.originalAvailable = context->value("originalAvailable",false);
+            estimateContext.protectMetadata = context->value("protectMetadata",true);
+        }
+        return Pipeline(dir,settings,stop,preview,reportProgress,
+            op == "processToFiles" ? reservedStageFiles(request) : std::vector<std::string>{},estimateContext).run(src,mode);
     }
     throw std::runtime_error("Unsupported worker operation");
 }
@@ -620,7 +716,7 @@ int main() {
             busy.store(true,std::memory_order_release);
             operation = std::jthread([&,id,op,request=std::move(request)] {
                 try {
-                    const bool processesImage = op == "process" || op == "validateOriginal";
+                    const bool processesImage = op == "process" || op == "processToFiles" || op == "validateOriginal";
                     ir::Stop stop{canceled,processesImage ? ir::codecThreadCount(request) : 1u};
                     ir::ReportProgress reportProgress;
                     if (processesImage && request.value("reportProgress",false))

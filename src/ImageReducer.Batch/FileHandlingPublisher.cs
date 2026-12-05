@@ -18,7 +18,7 @@ public sealed class SafeFilePublisher : IAsyncDisposable
     private readonly Dictionary<string, DirectorySnapshot> sourceFolders;
     private readonly Dictionary<string, DirectorySnapshot> sourceRelativeFolders;
     private readonly Dictionary<string, DirectorySnapshot> touched = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, DirectorySnapshot> workspaceParents = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, DirectorySnapshot> codecParents = new(StringComparer.Ordinal);
     private readonly HashSet<string> pruneCandidates = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim gate = new(1);
     private FileJournal? journal;
@@ -73,15 +73,17 @@ public sealed class SafeFilePublisher : IAsyncDisposable
     public static Task<IReadOnlyList<InventoryIssue>> RecoverAsync(string journalDirectory, CancellationToken ct = default) =>
         FileJournal.RecoverAsync(FilePaths.Normalize(journalDirectory), ct);
 
-    internal async Task CreateCodecWorkspaceAsync(InventoryItem item, TemporaryDirectory workspace, CancellationToken ct)
+    internal async Task<CodecTempFiles> PrepareCodecFilesAsync(InventoryItem item, string outputName, int slots,
+        Action<InventoryIssue> reportIssue, CancellationToken ct)
     {
-        var parent = inventory.OutputRoot ?? Path.GetDirectoryName(item.FilePath)!;
-        if (!workspaceParents.TryGetValue(parent, out var expected))
+        var target = FileInventory.ResolveDestination(inventory, item, outputName);
+        var parent = Path.GetDirectoryName(target)!;
+        if (!codecParents.TryGetValue(parent, out var expected))
         {
             await gate.WaitAsync(ct).ConfigureAwait(false);
             try
             {
-                if (!workspaceParents.TryGetValue(parent, out expected))
+                if (!codecParents.TryGetValue(parent, out expected))
                 {
                     var folderTimes = new Dictionary<string, DirectorySnapshot>(StringComparer.Ordinal);
                     if (inventory.OutputRoot is not null) RecordDestinationFolders(parent, folderTimes);
@@ -98,7 +100,7 @@ public sealed class SafeFilePublisher : IAsyncDisposable
                         journal.Append(new JournalRecord(Guid.NewGuid(), JournalPhase.Complete, [], folderTimes.Values.ToArray()));
                     }
                     expected = FilePaths.ReadDirectory(parent, "", false);
-                    workspaceParents[parent] = expected;
+                    codecParents[parent] = expected;
                 }
             }
             finally { gate.Release(); }
@@ -107,8 +109,8 @@ public sealed class SafeFilePublisher : IAsyncDisposable
         try
         {
             if (FilePaths.ReadDirectory(parent, "", false).Identity != expected.Identity)
-                throw new IOException("The codec workspace parent changed during the run.");
-            workspace.CreateIn(parent, guard);
+                throw new IOException("The output folder changed during the run.");
+            return new CodecTempFiles(parent, guard, slots, reportIssue);
         }
         catch { guard.Dispose(); throw; }
     }
@@ -182,7 +184,12 @@ public sealed class SafeFilePublisher : IAsyncDisposable
                 {
                     var destinationParent = Path.GetDirectoryName(member.Target)!;
                     RecordDestinationFolders(destinationParent, folderTimes);
-                    member.Stage = FileJournal.NewOwnedPath(destinationParent, id, index, "stage");
+                    if (member.Request.DirectStage)
+                    {
+                        member.Stage = member.InputPath;
+                        member.StageSnapshot = member.InputMatches;
+                    }
+                    else member.Stage = FileJournal.NewOwnedPath(destinationParent, id, index, "stage");
                 }
                 if (member.Disposition != SourceDisposition.Keep)
                 {
@@ -208,7 +215,9 @@ public sealed class SafeFilePublisher : IAsyncDisposable
                         member.Recovery = FileJournal.NewOwnedPath(destinationParent, id, index, "original");
                         Checkpoint(JournalPhase.Preparing);
                     }
-                    await StageAsync(member, () => Checkpoint(JournalPhase.Preparing), ct).ConfigureAwait(false);
+                    if (member.Request.DirectStage)
+                        await ConfirmDirectStageAsync(member, ct).ConfigureAwait(false);
+                    else await StageAsync(member, () => Checkpoint(JournalPhase.Preparing), ct).ConfigureAwait(false);
                 }
             }
 
@@ -332,7 +341,7 @@ public sealed class SafeFilePublisher : IAsyncDisposable
                 try
                 {
                     await FileJournal.CleanupOwnedAsync(id, member.Recovery, member.RecoverySnapshot, "original").ConfigureAwait(false);
-                    await FileJournal.CleanupOwnedAsync(id, member.Stage, member.StageSnapshot, "stage").ConfigureAwait(false);
+                    await FileJournal.CleanupStageAsync(id, member.Record()).ConfigureAwait(false);
                     await FileJournal.CleanupDestinationAsync(id, member.Record()).ConfigureAwait(false);
                     member.DestinationBackupRemoved = member.ReplacedDestination is { Detached: true };
                 }
@@ -365,7 +374,9 @@ public sealed class SafeFilePublisher : IAsyncDisposable
                             member.DispositionConfirmed = false;
                             await FileJournal.CleanupOwnedAsync(id, member.Recovery, member.RecoverySnapshot, "original").ConfigureAwait(false);
                         }
-                        await FileJournal.CleanupOwnedAsync(id, member.Stage, member.StageSnapshot, "stage").ConfigureAwait(false);
+                        // A late conflict can retry publication with the same encoded file.
+                        if (!member.Request.DirectStage || ex is not DestinationApprovalRequired)
+                            await FileJournal.CleanupStageAsync(id, member.Record()).ConfigureAwait(false);
                         var destinationRecovery = phase >= JournalPhase.Verified && member.ReplacedDestination is not null
                             ? await FileJournal.RestoreDestinationAsync(id, member.Record()).ConfigureAwait(false) : null;
                         if (destinationRecovery is null) await FileJournal.CleanupDestinationAsync(id, member.Record()).ConfigureAwait(false);
@@ -555,6 +566,9 @@ public sealed class SafeFilePublisher : IAsyncDisposable
         if (encoded && (FilePaths.SamePath(candidate, item.FilePath) || source.Identity is not null && source.Identity == expected.Identity
             || target is not null && FilePaths.SamePath(candidate, target)))
             throw new IOException("An encoded candidate must have its own temporary identity and name.");
+        if (request.DirectStage && (!encoded || target is null || !CodecTempFiles.IsStageName(Path.GetFileName(candidate.AsSpan())) ||
+            !FilePaths.SamePath(Path.GetDirectoryName(candidate)!, Path.GetDirectoryName(target)!)))
+            throw new IOException("A direct temporary output must be beside its approved destination.");
         return new Member(request, source, candidate, expected, target, samePath);
     }
 
@@ -601,6 +615,15 @@ public sealed class SafeFilePublisher : IAsyncDisposable
                 || x.Mode != first.Mode || x.Disposition != first.Disposition || x.AllowExplicitCompanionOmission)
             || first.Mode is not (PublicationMode.CopyOriginal or PublicationMode.MoveOriginal))
             throw new IOException("The complete confirmed companion group must be approved for an unchanged transfer.");
+    }
+
+    private static async Task ConfirmDirectStageAsync(Member member, CancellationToken ct)
+    {
+        var expected = member.StageSnapshot!;
+        var current = await FileSnapshot.CaptureAsync(member.Stage!, ct, digest: !expected.HasStableStamp, fingerprint: false)
+            .ConfigureAwait(false);
+        if (expected.HasStableStamp ? !expected.MatchesStamp(current) : !FileJournal.ProvenFile(expected, current))
+            throw new IOException("The encoded output changed before publication.");
     }
 
     private async Task StageAsync(Member member, Action checkpoint, CancellationToken ct)
@@ -844,7 +867,8 @@ public sealed class SafeFilePublisher : IAsyncDisposable
         internal List<string> Notes { get; } = [];
 
         internal JournalMember Record() => new(SourcePath, Source, Target, Stage, StageSnapshot, Recovery, RecoverySnapshot,
-            Disposition != SourceDisposition.Keep, SamePath, Published) { ReplacedDestination = ReplacedDestination };
+            Disposition != SourceDisposition.Keep, SamePath, Published)
+            { ReplacedDestination = ReplacedDestination, DirectStage = Request.DirectStage };
 
         internal PublicationResult Result(string? failure = null, bool skipped = false)
         {

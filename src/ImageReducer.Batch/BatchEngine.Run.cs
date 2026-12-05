@@ -432,7 +432,8 @@ public sealed partial class BatchEngine
             var plan = group.Work.Plan;
             var selected = group.Work.Rows;
             var completed = new List<ResultRow>(members.Length);
-            using var directory = new TemporaryDirectory();
+            var codecFiles = new List<CodecTempFiles>();
+            var cleanupIssues = new List<InventoryIssue>();
             var prepared = new List<Prepared>(members.Length);
             try
             {
@@ -457,7 +458,15 @@ public sealed partial class BatchEngine
                         completed.Add(new(row.Path, null, "Skipped", skip, row.Bytes, 0, 0));
                         continue;
                     }
-                    var operation = await PrepareAsync(plan, row, item, worker, directory, publisher, codecThreads, ct);
+                    CodecTempFiles? staging = null;
+                    if (row.Action == "Process" && row.ConvertedName is { } outputName)
+                    {
+                        // The worker can try a full-resolution transform, its fallback and one resize or lossy alternative.
+                        int slots = plan.Images[row.Path].MandatoryResizeOnly ? 1 : 3;
+                        staging = await publisher.PrepareCodecFilesAsync(item, outputName, slots, cleanupIssues.Add, ct);
+                        codecFiles.Add(staging);
+                    }
+                    var operation = await PrepareAsync(plan, row, item, worker, staging, codecThreads, ct);
                     if (early?.Approval is { } approval && operation.Request is { } request &&
                         FilePaths.SamePath(early.Target, FileInventory.ResolveDestination(plan.Inventory, item, request.DestinationRelativePath)))
                         operation = operation with { Request = request with { ApprovedDestination = approval } };
@@ -470,7 +479,6 @@ public sealed partial class BatchEngine
                     if (members[0].GroupId != null && requests.Length != members.Length && !privacyCopy)
                         throw new InvalidDataException("The complete primary/companion group could not be safely transferred.");
                     ct.ThrowIfCancellationRequested();
-                    directory.DiscardUnusedFiles(requests.Select(request => request.CandidatePath));
                     var outcomes = await publisher.PublishWithCollisionApprovalAsync(requests, ct, (collision, token) =>
                     {
                         var decision = ApproveReplacementAsync(collision, token);
@@ -506,6 +514,10 @@ public sealed partial class BatchEngine
                 foreach (var item in members)
                     completed.Add(new(item.FilePath, null, "Failed", ex.Message, item.Bytes, 0, 0));
             }
+            finally
+            {
+                foreach (var staging in codecFiles) staging.Dispose();
+            }
             lock (progressLock)
             {
                 finished += completed.Count;
@@ -526,6 +538,7 @@ public sealed partial class BatchEngine
                 }
                 Report("Processing", finished, currentPath);
             }
+            completed.AddRange(cleanupIssues.Select(issue => new ResultRow(issue.Path, null, "Warning", issue.Reason, 0, 0, 0)));
             return completed;
         }
     }
@@ -576,7 +589,7 @@ public sealed partial class BatchEngine
     }
 
     private static async Task<Prepared> PrepareAsync(BatchPlan plan, PlanRow row, InventoryItem item, WorkerClient worker,
-        TemporaryDirectory directory, SafeFilePublisher publisher, int codecThreads, CancellationToken ct)
+        CodecTempFiles? codecFiles, int codecThreads, CancellationToken ct)
     {
         Prepared NoWrite(string outcome, string reason) => new(null, new(row.Path, null, outcome, reason, row.Bytes, 0, 0), "");
         if (row.Action is "Skip" or "Keep") return NoWrite(row.Action == "Skip" ? "Skipped" : "Kept", row.Reason);
@@ -592,17 +605,18 @@ public sealed partial class BatchEngine
         FileSnapshot? verifiedSource = null;
         if (row.Action == "Process" || (row.Action == "Transfer" && plan.Images.ContainsKey(row.Path)))
         {
-            if (CanEncode(row) && !directory.IsCreated) await publisher.CreateCodecWorkspaceAsync(item, directory, ct);
-            var evaluated = await EvaluateAsync(plan, row, item, worker, directory, false, codecThreads, ct);
+            var evaluated = await EvaluateAsync(plan, row, item, worker, null, false, codecThreads, ct, codecFiles: codecFiles);
             verifiedSource = evaluated.VerifiedSource;
             var winner = evaluated.Decision.Winner;
+            codecFiles?.DiscardExcept(winner is { Kind: not "original" } ? winner.Path : null);
             reason = Explain(evaluated, item.Snapshot!.Bytes);
             if (winner == null) return NoWrite("Skipped", reason);
             if (winner.Kind == "original" && settings.Mode == "inplace" && row.CorrectedOutput is null) return NoWrite("Kept", reason);
             if (winner.Kind != "original")
             {
                 candidate = winner.Path;
-                candidateSnapshot = await FileSnapshot.CaptureAsync(candidate, ct);
+                candidateSnapshot = await FileSnapshot.CaptureAsync(candidate, ct, digest: true, fingerprint: false);
+                codecFiles!.ConfirmOwnership(candidate, candidateSnapshot);
                 name = row.ConvertedName;
                 retain = winner.MetadataLoss && plan.Profile.PreserveMetadata && plan.Profile.MetadataLoss == "protect";
                 if (retain) reason += " The original is retained under the metadata protection policy.";
@@ -620,7 +634,7 @@ public sealed partial class BatchEngine
         if (correctExtension && row.Action != "Rename") reason += $" Correct the file extension to {Path.GetExtension(name)}.";
         var request = new PublicationRequest(item, candidate, mode, name, removal, candidateSnapshot,
             AllowExplicitCompanionOmission: settings.Mode == "copy" && plan.Profile.Privacy != "none", VerifiedSource: verifiedSource)
-        { VerifyCopyContents = plan.Profile.FullVerification, CorrectExtension = correctExtension };
+        { VerifyCopyContents = plan.Profile.FullVerification, CorrectExtension = correctExtension, DirectStage = candidate is not null };
         return new(request, null, reason);
     }
 
@@ -641,7 +655,8 @@ public sealed partial class BatchEngine
     }
 
     private static async Task<Evaluated> EvaluateAsync(BatchPlan plan, PlanRow row, InventoryItem item, WorkerClient worker,
-        TemporaryDirectory temp, bool preview, int codecThreads, CancellationToken ct, Action<string, string?>? reportPhase = null)
+        TemporaryDirectory? temp, bool preview, int codecThreads, CancellationToken ct, Action<string, string?>? reportPhase = null,
+        CodecTempFiles? codecFiles = null)
     {
         using var parent = FilePaths.GuardParent(row.Path);
         using var input = FilePaths.OpenRead(row.Path);
@@ -651,6 +666,11 @@ public sealed partial class BatchEngine
         if (!snapshot.Matches(current)) throw new IOException("Source changed after review. Scan again.");
         var reviewed = plan.Images[row.Path];
         bool encode = CanEncode(row);
+        bool originalAvailable = row.OriginalName is not null || plan.Settings.Mode == "inplace";
+        var estimateContext = encode && plan.Profile.CanEstimateResizeSavings(reviewed.Format)
+            ? new SavingsEstimateContext(originalAvailable, plan.Settings.Mode == "inplace" &&
+                plan.Profile.PreserveMetadata && plan.Profile.MetadataLoss == "protect")
+            : null;
         var evaluated = await worker.RequestAsync(encode ? "process" : "validateOriginal", row.Path, plan.Profile,
             encode || preview ? temp : null, preview, (root, directory) =>
         {
@@ -663,7 +683,7 @@ public sealed partial class BatchEngine
             var sourcePreview = ResolveOptional(root, "sourcePreview", directory!);
             var warnings = root.TryGetProperty("warnings", out var w) ? w.Deserialize<string[]>() ?? [] : Array.Empty<string>();
             var all = new List<Candidate>();
-            if (row.OriginalName != null || plan.Settings.Mode == "inplace")
+            if (originalAvailable)
                 all.Add(Decisions.Original(row.Path, row.Bytes, inspected, sourcePreview));
             var encoded = new List<Candidate>();
             if (!root.TryGetProperty("candidates", out var list) || list.ValueKind != JsonValueKind.Array)
@@ -672,14 +692,14 @@ public sealed partial class BatchEngine
             {
                 var c = entry.Deserialize<Candidate>(WorkerClient.Json) ?? throw new InvalidDataException("Invalid worker candidate.");
                 if (!encode || !c.Verified || c.Kind == "original") continue;
-                string path = TemporaryDirectory.ResolveFile(directory!, c.Path);
+                string path = codecFiles is null ? TemporaryDirectory.ResolveFile(directory!, c.Path) : codecFiles.Resolve(c.Path);
                 c = c with { Path = path, Bytes = new FileInfo(path).Length, Preview = ResolveOptional(entry, "preview", directory!) };
                 all.Add(c);
                 encoded.Add(c);
             }
             var decision = Decisions.Select(inspected, row.Bytes, plan.Profile, plan.Settings.Mode, all);
             return (Inspected: inspected, Decision: decision, Encoded: encoded, SourcePreview: sourcePreview, Warnings: warnings);
-        }, ct, codecThreads, reportPhase);
+        }, ct, codecThreads, reportPhase, codecFiles, estimateContext);
         if (!current.MatchesStamp(FilePaths.ReadStamp(input, row.Path))) throw new IOException("Source changed during processing. Scan again.");
         var winner = evaluated.Decision.Winner;
         var alternative = preview
@@ -769,6 +789,7 @@ public sealed partial class BatchEngine
                             "readSource" => "Reading and decoding the original",
                             "sourcePreview" => "Rendering the original preview",
                             "sourcePreviewReady" when originalPreview is not null => "Original preview ready",
+                            "estimatingSavings" => "Estimating JPEG XL savings",
                             "processCandidates" => "Processing output candidates",
                             "candidatePreview" => "Rendering an output preview",
                             _ => null

@@ -23,10 +23,20 @@ internal static class WorkerFaults
                 continue;
             }
             var source = root.GetProperty("source").GetString();
-            if (op == "process" && source is not null && File.Exists(source))
+            if (op is ("process" or "processToFiles") && source is not null && File.Exists(source))
             {
                 var name = Path.GetFileNameWithoutExtension(source);
                 File.WriteAllText(Path.Combine(temp, $"threads-{name}.txt"), root.GetProperty("codecThreads").GetRawText());
+                if (op == "processToFiles" && name == "abort-file")
+                {
+                    var assigned = root.GetProperty("stageFiles")[0].GetString()!;
+                    var path = Path.Combine(root.GetProperty("stage").GetString()!, assigned);
+                    using var partial = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
+                    partial.WriteByte(0xff);
+                    partial.Flush(flushToDisk: true);
+                    File.WriteAllText(Path.Combine(temp, "partial-file-written"), path);
+                    await Task.Delay(TimeSpan.FromMinutes(2));
+                }
                 if (name is "photo-1" or "large-photo-1" && File.Exists(Path.Combine(temp, "hold-until-third")))
                     while (!File.Exists(Path.Combine(temp, $"threads-{name[..^1]}3.txt"))) await Task.Delay(20);
             }
@@ -89,12 +99,38 @@ internal static class WorkerFaults
             if (await Request("healthy") != 42) throw new Exception("Worker could not restart after cancel.");
             Console.WriteLine($"Worker crash isolation, bounded retries, restart, and cancel passed ({timer.Elapsed.TotalSeconds:F1}s).");
             if (OperatingSystem.IsWindows()) await VerifyAffinity(owned.Path, worker);
+            await VerifyTemporaryCleanupOnAbortAsync(owned.Path);
         }
         finally
         {
             Environment.SetEnvironmentVariable("IMAGEREDUCER_WORKER", previous);
             Environment.SetEnvironmentVariable(Simulation, null);
         }
+    }
+
+    private static async Task VerifyTemporaryCleanupOnAbortAsync(string root)
+    {
+        var source = Path.Combine(root, "abort-file.jpg");
+        await File.WriteAllBytesAsync(source, [0xff, 0xd8, 0xff, 0xd9]);
+        var target = Path.Combine(root, "abort-while-writing");
+        var engine = new BatchEngine(Path.Combine(root, "abort-recovery"));
+        var settings = new BatchSettings { Sources = [source], OutputFolder = target, Background = true, PreventSleep = false };
+        var plan = await engine.ScanAsync(settings, new ProcessingProfile { ForceFormat = true }, null, default);
+        using var cancel = new CancellationTokenSource();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var running = engine.RunAsync(plan, true, null, cancel.Token);
+        var written = Path.Combine(root, "partial-file-written");
+        try
+        {
+            while (!File.Exists(written) && !running.IsCompleted) await Task.Delay(20, timeout.Token);
+            if (!File.Exists(written) || !Directory.GetFiles(target, ".ImgReduce-*.tmp").Any(path => new FileInfo(path).Length == 1))
+                throw new Exception("The test worker did not leave a partial output in the final folder.");
+        }
+        finally { cancel.Cancel(); }
+        var report = await running.WaitAsync(timeout.Token);
+        if (!report.Canceled || !File.Exists(source) || Directory.GetFiles(target).Length != 0)
+            throw new Exception("Cancellation left a partially written candidate in the final folder.");
+        Console.WriteLine("Abort stops the active writer before removing all of its reserved temporary files.");
     }
 
     private sealed record Scheduling(ulong Mask, ProcessPriorityClass Priority);

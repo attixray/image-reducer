@@ -41,11 +41,11 @@ class Worker:
         assert response["v"] == 1 and response["id"] == request["id"], response
         return response
 
-    def encode(self, source, *, preview=False, codec_threads=1, **profile):
+    def encode(self, source, *, preview=False, codec_threads=1, savings_context=None, **profile):
         stage = self.root / f"stage-{self.sequence}"
         stage.mkdir()
         response = self.request("process", source=source, stage=stage, profile=profile, renderPreview=preview,
-                                codecThreads=codec_threads)
+                                codecThreads=codec_threads, savingsEstimateContext=savings_context)
         assert response["ok"], response
         for candidate in response["candidates"]:
             candidate["file"] = stage / candidate["path"]
@@ -55,6 +55,36 @@ class Worker:
 
 def candidate(result, kind):
     return next((it for it in result["candidates"] if it["kind"] == kind), None)
+
+
+def check_fast_savings(worker, jpeg, jxl):
+    profile = dict(outputFormat="jxl", resolution="resize", widthLimit=48, heightLimit=48,
+                   jxlQuality=85, jxlEffort=6, originalSavings=0, fullSavings=100)
+    estimated = "Fast savings estimate skipped"
+    disabled, _ = worker.encode(jpeg, **profile)
+    expected = candidate(disabled, "resized")["file"].read_bytes()
+    skipped, stage = worker.encode(jpeg, fastSavingsEstimate=True, **profile)
+    assert [it["kind"] for it in skipped["candidates"]] == ["reversible"], skipped
+    assert len(list(stage.iterdir())) == 1 and any(estimated in warning for warning in skipped["warnings"]), skipped
+    for options in ({"jxlEffort": 5}, {"requireLimits": True}):
+        complete, _ = worker.encode(jpeg, **(profile | options | {"fastSavingsEstimate": True}))
+        assert candidate(complete, "resized") and all(estimated not in warning for warning in complete["warnings"]), complete
+
+    trial, _ = worker.encode(jpeg, **(profile | {"jxlEffort": 4}))
+    target = candidate(trial, "resized")["bytes"] * .90
+    assert target < jpeg.stat().st_size
+    margin_profile = profile | {"fastSavingsEstimate": True, "fullSavings": None,
+                                "originalSavings": 100 * (1 - target / jpeg.stat().st_size)}
+    narrow, _ = worker.encode(jpeg, savingsEstimateMargin=0, **margin_profile)
+    default_margin, _ = worker.encode(jpeg, **margin_profile)
+    assert not candidate(narrow, "resized") and any(estimated in warning for warning in narrow["warnings"]), narrow
+    assert candidate(default_margin, "resized")["file"].read_bytes() == expected, default_margin
+
+    only_resize = profile | {"fastSavingsEstimate": True, "originalSavings": 100}
+    unavailable, _ = worker.encode(jxl, **only_resize)
+    allowed, _ = worker.encode(jxl, savings_context={"originalAvailable": True}, **only_resize)
+    assert candidate(unavailable, "resized") and all(estimated not in warning for warning in unavailable["warnings"]), unavailable
+    assert not candidate(allowed, "resized") and any(estimated in warning for warning in allowed["warnings"]), allowed
 
 
 def thumbnail_exif(thumbnail):
@@ -191,6 +221,7 @@ def run(binary, root, ffmpeg=None, cmyk_icc=None):
         restore, _ = worker.encode(reversible["file"], codec_threads=3, outputFormat="jpeg", forceFormat=True)
         restored = candidate(restore, "restored")
         assert restored and restored["file"].read_bytes() == first, restore
+        check_fast_savings(worker, jpeg, reversible["file"])
 
         unprofiled = root / "mandatory-unprofiled.jpg"
         image.save(unprofiled, quality=96)
