@@ -146,12 +146,13 @@ internal sealed partial class MainWindow
         return WorkflowBox(row, _colors.Surface, new Thickness(0));
     }
 
-    private Control WorkflowTable(string columns, ListBox list, string[] headings, int rightAlignedColumns = 1)
+    private Control WorkflowTable(string columns, ListBox list, string[] headings, int rightAlignedColumns = 1, bool hasActions = false)
     {
+        var numericEnd = headings.Length - (hasActions ? 1 : 0);
         var labels = headings.Select((heading, index) =>
         {
             var label = Text(heading.ToUpper(System.Globalization.CultureInfo.CurrentCulture), 10, FontWeight.SemiBold, muted: true);
-            if (index >= headings.Length - rightAlignedColumns) label.TextAlignment = TextAlignment.Right;
+            if (index >= numericEnd - rightAlignedColumns && index < numericEnd) label.TextAlignment = TextAlignment.Right;
             return (Control)label;
         }).ToArray();
         var header = new Border

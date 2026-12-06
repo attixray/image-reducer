@@ -11,6 +11,7 @@ using Avalonia.Media;
 using Avalonia.Platform.Storage;
 using Avalonia.Styling;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
 using ImageReducer.Batch;
 using ImageReducer.Batch.Files;
 
@@ -742,15 +743,36 @@ internal sealed partial class MainWindow
             (T("Current output"), output, T("Size of published outputs and files kept in place so far.")),
             (T("Average relative output size"), relative, T("Average of the output-to-input ratios for completed images.")));
 
-        const string activityColumns = "2.5*,1.5*,2*,82,68";
+        const string activityColumns = "2.5*,1.5*,2*,82,68,28";
         var recent = new ObservableCollection<BatchFileActivity>();
+        (ContextMenu Menu, string Source, Action<string> FollowReplacement)? openActivityMenu = null;
+        owner.Closed += (_, _) => openActivityMenu?.Menu.Close();
+
+        void OpenActivityMenu(BatchFileActivity file, Control anchor, Point? pointer = null)
+        {
+            if ((pointer ?? anchor.TranslatePoint(default, owner)) is not { } position) return;
+            openActivityMenu?.Menu.Close();
+            var source = file.Plan.Path;
+            var path = file.ReplacementPath ?? source;
+            var menu = CreateSourceFileMenu(owner, () => path);
+            menu.Placement = anchor is Button ? PlacementMode.BottomEdgeAlignedRight : PlacementMode.BottomEdgeAlignedLeft;
+            menu.PlacementRect = new Rect(position, pointer.HasValue ? new Size(1, 1) : anchor.Bounds.Size);
+
+            menu.Closed += (_, _) =>
+            {
+                if (openActivityMenu?.Menu == menu) openActivityMenu = null;
+            };
+            openActivityMenu = (menu, source, replacement => path = replacement);
+            // Virtualized rows can be detached while the menu is open.
+            menu.Open(owner);
+        }
+
         var sourceFiles = new Dictionary<string, SourceFile>(PathComparer);
         foreach (var file in _inventory)
             if (file.Included) sourceFiles.TryAdd(file.Path, file);
-        var activity = VirtualRows(recent, (file, container) =>
+        var activity = VirtualRows(recent, (file, _) =>
         {
             var plan = file.Plan;
-            container.ContextMenu = CreateSourceFileMenu(owner, file.ReplacementPath ?? plan.Path);
             var source = sourceFiles.GetValueOrDefault(plan.Path);
             var state = StatusBadge(OutcomeLabel(file.State), file.State switch
             {
@@ -764,8 +786,17 @@ internal sealed partial class MainWindow
             var sizePercent = FormatSizePercent(plan.Bytes, file.OutputBytes);
             return WorkflowColumns(activityColumns,
                 WorkflowFile(plan.Path, source?.Relative ?? plan.RelativePath, source?.ExtensionKind is not null),
-                state, Text(ActionLabel(plan.Action), 12), WorkflowBytes(FormatBytes(plan.Bytes)), WorkflowBytes(sizePercent));
+                state, Text(ActionLabel(plan.Action), 12), WorkflowBytes(FormatBytes(plan.Bytes)), WorkflowBytes(sizePercent),
+                SourceFileActionsButton(button => OpenActivityMenu(file, button)));
         });
+        activity.ContextRequested += (sender, args) =>
+        {
+            if (args.Source is not Visual source ||
+                source.FindAncestorOfType<ListBoxItem>(includeSelf: true) is not { Content: BatchFileActivity file } item)
+                return;
+            OpenActivityMenu(file, item, args.TryGetPosition(owner, out var point) ? point : null);
+            args.Handled = true;
+        };
         var activityNote = Hint(T(fullVerification ? "Full output verification on" : "Full output verification off"));
         activityNote.TextAlignment = TextAlignment.Right;
         SetHelp(activityNote, T("Recent files reported by the converter"));
@@ -774,7 +805,8 @@ internal sealed partial class MainWindow
         Put(body, metrics, 0, 1);
         Put(body, Across(Text(T("File activity"), 16, FontWeight.SemiBold), activityNote, "*,2*"), 0, 2);
         Put(body, WorkflowTable(activityColumns, activity,
-            [T("Source file"), T("State"), T("Planned action"), T("Input size"), T("Size %")], rightAlignedColumns: 2), 0, 3);
+            [T("Source file"), T("State"), T("Planned action"), T("Input size"), T("Size %"), ""],
+            rightAlignedColumns: 2, hasActions: true), 0, 3);
 
         render = update =>
         {
@@ -811,6 +843,9 @@ internal sealed partial class MainWindow
             }
             if (update.FileActivity is { } file && (recent.Count == 0 || recent[0] != file))
             {
+                if (openActivityMenu is { } menu && file.ReplacementPath is { } replacement &&
+                    PathComparer.Equals(menu.Source, file.Plan.Path))
+                    menu.FollowReplacement(replacement);
                 var previous = recent.FirstOrDefault(entry => PathComparer.Equals(entry.Plan.Path, file.Plan.Path));
                 if (previous is not null) recent.Remove(previous);
                 recent.Insert(0, file);

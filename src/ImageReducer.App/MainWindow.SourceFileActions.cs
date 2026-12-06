@@ -16,34 +16,47 @@ internal sealed partial class MainWindow
     {
         var menu = CreateSourceFileMenu(owner, path, delete);
         row.ContextMenu = menu;
+        return SourceFileActionsButton(_ => menu.Open(row));
+    }
 
+    private Button SourceFileActionsButton(Action<Button> open)
+    {
         var label = T("Source file actions");
         var button = ActionButton(label, subtle: true);
         button.Content = LineIcon("more", size: 15, inheritForeground: true);
         button.HorizontalAlignment = HorizontalAlignment.Stretch;
         button.MinHeight = 25;
         button.Padding = new Thickness(4, 1);
-        button.Click += (_, _) => menu.Open(row);
+        button.Click += (_, _) => open(button);
         SetHelp(button, label);
         return button;
     }
 
-    private ContextMenu CreateSourceFileMenu(Window owner, string path, Func<Task>? delete = null)
+    private ContextMenu CreateSourceFileMenu(Window owner, string path, Func<Task>? delete = null) =>
+        CreateSourceFileMenu(owner, () => path, delete);
+
+    private ContextMenu CreateSourceFileMenu(Window owner, Func<string> getPath, Func<Task>? delete = null)
     {
         var revealLabel = T(OperatingSystem.IsWindows() ? "Reveal in File Explorer" : "Open containing folder");
         return new ContextMenu
         {
             Items =
             {
-                Item(T("Open"), () => OpenSourceFileAsync(owner, path, reveal: false)),
-                Item(revealLabel, () => OpenSourceFileAsync(owner, path, reveal: true)),
+                Item(T("Open"), () => OpenSourceFileAsync(owner, getPath(), reveal: false)),
+                Item(revealLabel, () => OpenSourceFileAsync(owner, getPath(), reveal: true)),
                 Item(T("Delete"), delete),
                 new Separator(),
-                Item(T("Copy"), () => CopySourceToClipboardAsync(owner, path, text: null)),
-                Item(T("Copy file name"), () => CopySourceToClipboardAsync(owner, path, DisplayName(path))),
-                Item(T("Copy Full Path"), () => CopySourceToClipboardAsync(owner, path, path))
+                Item(T("Copy"), () => CopySourceToClipboardAsync(owner, getPath(), text: null)),
+                Item(T("Copy file name"), () => CopyPath(DisplayName)),
+                Item(T("Copy Full Path"), () => CopyPath(path => path))
             }
         };
+
+        Task CopyPath(Func<string, string> getText)
+        {
+            var path = getPath();
+            return CopySourceToClipboardAsync(owner, path, getText(path));
+        }
 
         static MenuItem Item(string title, Func<Task>? action)
         {
