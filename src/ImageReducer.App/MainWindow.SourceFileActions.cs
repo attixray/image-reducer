@@ -12,23 +12,9 @@ internal sealed partial class MainWindow
 {
     private bool _deletingSource;
 
-    private Button AttachSourceFileMenu(Border row, SourceFile file)
+    private Button AttachSourceFileMenu(Border row, Window owner, string path, Func<Task>? delete = null)
     {
-        var path = file.Path;
-        var revealLabel = T(OperatingSystem.IsWindows() ? "Reveal in File Explorer" : "Open containing folder");
-        var menu = new ContextMenu
-        {
-            Items =
-            {
-                Item(T("Open"), () => OpenSourceFileAsync(this, path, reveal: false)),
-                Item(revealLabel, () => OpenSourceFileAsync(this, path, reveal: true)),
-                Item(T("Delete"), () => DeleteSourceFileAsync(file)),
-                new Separator(),
-                Item(T("Copy"), () => CopySourceToClipboardAsync(path, text: null)),
-                Item(T("Copy file name"), () => CopySourceToClipboardAsync(path, DisplayName(path))),
-                Item(T("Copy Full Path"), () => CopySourceToClipboardAsync(path, path))
-            }
-        };
+        var menu = CreateSourceFileMenu(owner, path, delete);
         row.ContextMenu = menu;
 
         var label = T("Source file actions");
@@ -40,23 +26,41 @@ internal sealed partial class MainWindow
         button.Click += (_, _) => menu.Open(row);
         SetHelp(button, label);
         return button;
+    }
 
-        static MenuItem Item(string title, Func<Task> action)
+    private ContextMenu CreateSourceFileMenu(Window owner, string path, Func<Task>? delete = null)
+    {
+        var revealLabel = T(OperatingSystem.IsWindows() ? "Reveal in File Explorer" : "Open containing folder");
+        return new ContextMenu
         {
-            var item = new MenuItem { Header = title };
-            item.Click += async (_, _) => await action();
+            Items =
+            {
+                Item(T("Open"), () => OpenSourceFileAsync(owner, path, reveal: false)),
+                Item(revealLabel, () => OpenSourceFileAsync(owner, path, reveal: true)),
+                Item(T("Delete"), delete),
+                new Separator(),
+                Item(T("Copy"), () => CopySourceToClipboardAsync(owner, path, text: null)),
+                Item(T("Copy file name"), () => CopySourceToClipboardAsync(owner, path, DisplayName(path))),
+                Item(T("Copy Full Path"), () => CopySourceToClipboardAsync(owner, path, path))
+            }
+        };
+
+        static MenuItem Item(string title, Func<Task>? action)
+        {
+            var item = new MenuItem { Header = title, IsEnabled = action is not null };
+            if (action is not null) item.Click += async (_, _) => await action();
             return item;
         }
     }
 
-    private async Task CopySourceToClipboardAsync(string path, string? text)
+    private async Task CopySourceToClipboardAsync(Window owner, string path, string? text)
     {
         try
         {
-            if (Clipboard is not { } clipboard) throw new InvalidOperationException(T("The clipboard is unavailable."));
+            if (owner.Clipboard is not { } clipboard) throw new InvalidOperationException(T("The clipboard is unavailable."));
             if (text is null)
             {
-                using var file = await StorageProvider.TryGetFileFromPathAsync(path) ??
+                using var file = await owner.StorageProvider.TryGetFileFromPathAsync(path) ??
                     throw new FileNotFoundException(T("The source file is no longer available."));
                 await clipboard.SetFileAsync(file);
                 await clipboard.FlushAsync();
@@ -65,7 +69,7 @@ internal sealed partial class MainWindow
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or ExternalException)
         {
-            await ShowMessageAsync(T("Image Reducer"), F("Could not copy to the clipboard. {0}", ex.Message));
+            await ShowMessageAsync(T("Image Reducer"), F("Could not copy to the clipboard. {0}", ex.Message), owner);
         }
     }
 

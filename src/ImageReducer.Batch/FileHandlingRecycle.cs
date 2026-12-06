@@ -6,7 +6,7 @@ using Microsoft.Win32;
 
 namespace ImageReducer.Batch.Files;
 
-internal sealed record RecycleResult(bool Confirmed, string? Reason = null);
+internal sealed record RecycleResult(bool Confirmed, string? Reason = null, bool Recycled = false);
 internal enum RecycleAvailability { Available, Disabled, Unsupported }
 
 internal sealed record DestinationRecycler(Func<string, RecycleAvailability> Availability, Func<string, FileSnapshot, Task<RecycleResult>> SendAsync)
@@ -28,14 +28,6 @@ internal static class WindowsRecycle
     }
 
     internal static string? UnavailableReason(string path) => UnavailableReason(Availability(path));
-
-    internal static string? MoveUnavailableReason(string path) =>
-        Availability(path) == RecycleAvailability.Unsupported
-            ? "The source does not support recycling. Choose Permanently delete in Move mode, or use Copy to keep the original."
-            : null;
-
-    internal static SourceDisposition DefaultDisposition(RecycleAvailability availability) =>
-        availability == RecycleAvailability.Disabled ? SourceDisposition.DeletePermanently : SourceDisposition.Recycle;
 
     internal static string? UnavailableReason(RecycleAvailability availability) => availability switch
     {
@@ -70,30 +62,38 @@ internal static class WindowsRecycle
         catch (Exception ex) when (ex is SecurityException or UnauthorizedAccessException or IOException) { return false; }
     }
 
-    internal static Task<RecycleResult> SendAsync(string path, FileSnapshot approved)
+    internal static Task<RecycleResult> SendAsync(string path, FileSnapshot approved) =>
+        DeleteAsync(path, approved, recycleOnly: true);
+
+    internal static Task<RecycleResult> DeleteAsync(string path, FileSnapshot approved) =>
+        DeleteAsync(path, approved, recycleOnly: false);
+
+    private static Task<RecycleResult> DeleteAsync(string path, FileSnapshot approved, bool recycleOnly)
     {
-        if (!OperatingSystem.IsWindows() || path.StartsWith(@"\\", StringComparison.Ordinal))
-            return Task.FromResult(new RecycleResult(false, "Recycling requires a supported local Windows volume."));
+        if (!OperatingSystem.IsWindows())
+            return Task.FromResult(new RecycleResult(false, "Windows Shell deletion is unavailable."));
         var result = new TaskCompletionSource<RecycleResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         var thread = new Thread(() =>
         {
-            try { result.TrySetResult(OperatingSystem.IsWindows() ? Send(path, approved) : new RecycleResult(false, "Windows Shell recycling is unavailable.")); }
+            try { result.TrySetResult(OperatingSystem.IsWindows() ? Delete(path, approved, recycleOnly) : new RecycleResult(false, "Windows Shell deletion is unavailable.")); }
             catch (Exception ex) when (FilePaths.Recoverable(ex) || ex is COMException) { result.TrySetResult(new RecycleResult(false, ex.Message)); }
             catch (Exception ex) { result.TrySetException(ex); }
-        }) { IsBackground = true, Name = "Image Reducer Recycle Bin" };
+        }) { IsBackground = true, Name = "Image Reducer Shell deletion" };
         thread.SetApartmentState(ApartmentState.STA);
         thread.Start();
         return result.Task;
     }
 
     [SupportedOSPlatform("windows")]
-    private static RecycleResult Send(string path, FileSnapshot approved)
+    private static RecycleResult Delete(string path, FileSnapshot approved, bool recycleOnly)
     {
-        if (UnavailableReason(path) is { } reason) return new RecycleResult(false, reason);
-        var root = Path.GetPathRoot(path)!;
-        var info = new RecycleBinInfo { Size = Marshal.SizeOf<RecycleBinInfo>() };
-        var query = SHQueryRecycleBinW(root, ref info);
-        if (query != 0) return ShellFailure("Querying the Recycle Bin", query);
+        if (recycleOnly)
+        {
+            if (UnavailableReason(path) is { } reason) return new RecycleResult(false, reason);
+            var info = new RecycleBinInfo { Size = Marshal.SizeOf<RecycleBinInfo>() };
+            var query = SHQueryRecycleBinW(Path.GetPathRoot(path)!, ref info);
+            if (query != 0) return ShellFailure("Querying the Recycle Bin", query);
+        }
         var iid = typeof(IShellItem).GUID;
         var parsed = SHCreateItemFromParsingName(path, IntPtr.Zero, ref iid, out var item);
         if (parsed != 0 || item is null) return ShellFailure("Resolving the file in the Windows Shell", parsed);
@@ -103,18 +103,20 @@ internal static class WindowsRecycle
             var type = Type.GetTypeFromCLSID(new Guid("3AD05575-8857-4850-9277-11B85BDB8E09"), throwOnError: true)!;
             operation = (IFileOperation)Activator.CreateInstance(type)!;
             const uint quiet = 0x0004, noErrorUi = 0x0400, earlyFailure = 0x00100000, recycle = 0x00080000, noConfirmation = 0x0010, allowUndo = 0x0040;
-            var flags = operation.SetOperationFlags(quiet | noErrorUi | earlyFailure | recycle | noConfirmation | allowUndo);
-            if (flags != 0) return ShellFailure("Requesting Shell recycling", flags);
-            var sink = new DeleteSink(path, approved);
+            // Allow undo when Windows supports it. Only explicit recycle-only requests force recycling.
+            var flags = operation.SetOperationFlags(quiet | noErrorUi | earlyFailure | noConfirmation | allowUndo |
+                (recycleOnly ? recycle : 0));
+            if (flags != 0) return ShellFailure("Configuring the Windows Shell delete operation", flags);
+            var sink = new DeleteSink(path, approved, recycleOnly);
             var queued = operation.DeleteItem(item, sink);
-            if (queued != 0) return ShellFailure("Queueing the Shell recycle operation", queued);
+            if (queued != 0) return ShellFailure("Queueing the Windows Shell delete operation", queued);
             var performed = operation.PerformOperations();
             if (sink.Failure is not null) return new RecycleResult(false, sink.Failure);
-            if (performed != 0) return ShellFailure("Performing the Shell recycle operation", performed);
+            if (performed != 0) return ShellFailure("Performing the Windows Shell delete operation", performed);
             var abortCheck = operation.GetAnyOperationsAborted(out var aborted);
-            if (abortCheck != 0) return ShellFailure("Checking Shell recycle completion", abortCheck);
-            if (aborted || !sink.Confirmed) return new RecycleResult(false, "The Windows Shell did not return a Recycle Bin item.");
-            return new RecycleResult(true);
+            if (abortCheck != 0) return ShellFailure("Checking Windows Shell delete completion", abortCheck);
+            if (aborted || !sink.Confirmed) return new RecycleResult(false, "Windows did not confirm the source deletion.");
+            return new RecycleResult(true, Recycled: sink.Recycled);
         }
         finally
         {
@@ -127,19 +129,20 @@ internal static class WindowsRecycle
 
     [ComVisible(true)]
     [ClassInterface(ClassInterfaceType.None)]
-    private sealed class DeleteSink(string path, FileSnapshot approved) : IProgressSink
+    private sealed class DeleteSink(string path, FileSnapshot approved, bool recycleOnly) : IProgressSink
     {
         private const int Abort = unchecked((int)0x80004004);
         private bool validated;
         internal bool Confirmed { get; private set; }
+        internal bool Recycled { get; private set; }
         internal string? Failure { get; private set; }
 
         public int PreDeleteItem(uint flags, IntPtr item)
         {
             const uint recycleIfPossible = 0x80;
-            if ((flags & recycleIfPossible) == 0 || item == IntPtr.Zero || validated)
+            if (item == IntPtr.Zero || validated || (recycleOnly && (flags & recycleIfPossible) == 0))
             {
-                Failure = $"The Windows Shell did not identify the operation as recycling (0x{flags:X8}).";
+                Failure = $"The Windows Shell requested an unexpected deletion (0x{flags:X8}).";
                 return Abort;
             }
             try
@@ -148,7 +151,7 @@ internal static class WindowsRecycle
                 var actual = approved.ReadComparableAsync(file, path)
                     .GetAwaiter().GetResult();
                 validated = approved.Matches(actual);
-                if (!validated) Failure = "The file changed before the Windows Shell could recycle it.";
+                if (!validated) Failure = "The file changed before the Windows Shell could delete it.";
                 return validated ? 0 : Abort;
             }
             catch (Exception ex) when (FilePaths.Recoverable(ex)) { Failure = ex.Message; return Abort; }
@@ -156,8 +159,9 @@ internal static class WindowsRecycle
 
         public int PostDeleteItem(uint flags, IntPtr item, int result, IntPtr newItem)
         {
-            Confirmed = validated && result >= 0 && item != IntPtr.Zero && newItem != IntPtr.Zero;
-            if (!Confirmed) Failure ??= $"The Windows Shell returned 0x{result:X8} without confirming a Recycle Bin item.";
+            Recycled = newItem != IntPtr.Zero;
+            Confirmed = validated && result >= 0 && item != IntPtr.Zero && (!recycleOnly || Recycled);
+            if (!Confirmed) Failure ??= $"The Windows Shell returned 0x{result:X8} without confirming the source deletion.";
             return Confirmed ? 0 : Abort;
         }
 

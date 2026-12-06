@@ -59,6 +59,7 @@ internal sealed class AppState
     public bool RememberFileHandlingPanelState { get; set; } = true;
     public bool SourcesPanelExpanded { get; set; } = true;
     public bool FileHandlingPanelExpanded { get; set; } = true;
+    public bool FixMismatchedExtensions { get; set; }
     public string? FixedInputFolder { get; set; }
     public string? FixedOutputFolder { get; set; }
     public string LastMode { get; set; } = "copy";

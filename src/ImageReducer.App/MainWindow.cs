@@ -17,6 +17,7 @@ namespace ImageReducer.App;
 internal sealed partial class MainWindow : Window
 {
     private const double BodyFontSize = 12;
+    private const double WorkspaceInset = 14;
 
     private readonly BatchEngine _engine = new();
     private readonly HashSet<string> _excluded = new(PathComparer);
@@ -32,7 +33,6 @@ internal sealed partial class MainWindow : Window
     private string _mode = "copy";
     private string? _output;
     private bool _outputSelected;
-    private bool _permanent;
     private bool _removeFolders;
     private bool _fixMismatchedExtensions;
     private bool _sourcesExpanded;
@@ -70,6 +70,7 @@ internal sealed partial class MainWindow : Window
         _state = AppState.Load(out _notice);
         _sourcesExpanded = !_state.RememberSourcesPanelState || _state.SourcesPanelExpanded;
         _fileHandlingExpanded = !_state.RememberFileHandlingPanelState || _state.FileHandlingPanelExpanded;
+        _fixMismatchedExtensions = _state.RememberFileHandlingPanelState && _state.FixMismatchedExtensions;
         _mode = _state.LastMode is "move" or "inplace" ? _state.LastMode : "copy";
         _output = DefaultOutputFolder;
         _saved = AllProfiles.FirstOrDefault(item => SameName(item.Rules.Name, _state.ActiveProfile)) ?? AllProfiles.First();
@@ -88,7 +89,7 @@ internal sealed partial class MainWindow : Window
             Bind(PaddingProperty, this.GetObservable(OffScreenMarginProperty));
         }
         WindowsWindowBehavior.FollowTitleBarTheme(this);
-        ActualThemeVariantChanged += (_, _) => RenderWorkspace();
+        ActualThemeVariantChanged += (_, _) => ApplyAccentTheme();
         Closed += (_, _) =>
         {
             _inventoryCancel?.Cancel();
@@ -108,7 +109,7 @@ internal sealed partial class MainWindow : Window
 
     private void ApplyTheme()
     {
-        RequestedThemeVariant = _state.Theme switch
+        RequestedThemeVariant = Appearance.Mode switch
         {
             "light" => ThemeVariant.Light,
             "dark" => ThemeVariant.Dark,
@@ -124,13 +125,13 @@ internal sealed partial class MainWindow : Window
         Background = _colors.Canvas;
         Foreground = _colors.Text;
 
-        _noticeHost = new ContentControl { Margin = new Thickness(22, 0, 22, 10), HorizontalContentAlignment = HorizontalAlignment.Stretch };
+        _noticeHost = new ContentControl { Margin = new Thickness(WorkspaceInset, 0, WorkspaceInset, 10), HorizontalContentAlignment = HorizontalAlignment.Stretch };
         RefreshNotice();
 
         _visibleSummary = Text(null, 12);
         _visibleSummary.Foreground = _colors.BandMuted;
         var setup = BuildSetup();
-        setup.Margin = new Thickness(22, 14, 22, 16);
+        setup.Margin = new Thickness(WorkspaceInset, WorkspaceInset, WorkspaceInset, 16);
         _mainScroll = new ScrollViewer { Content = setup, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
         if (offset.Y > 0)
         {
@@ -168,7 +169,7 @@ internal sealed partial class MainWindow : Window
         footerRow.ColumnSpacing = 10;
         var footer = new Border
         {
-            Child = footerRow, Padding = new Thickness(22, 12), Background = _colors.Band
+            Child = footerRow, Padding = new Thickness(WorkspaceInset, 12), Background = _colors.Band
         };
         var workspace = new Grid { RowDefinitions = new RowDefinitions("Auto,Auto,*,Auto"), Background = _colors.Canvas };
         Put(workspace, BuildWorkspaceTitleBar());
@@ -562,8 +563,9 @@ internal sealed partial class MainWindow : Window
         public IBrush Band { get; }
         public IBrush OnBand { get; }
         public IBrush BandMuted { get; }
-        public IBrush BandTrack { get; }
-        public IBrush Lime { get; }
+        public SolidColorBrush BandTrack { get; }
+        public SolidColorBrush CompareFrame { get; } = new();
+        public SolidColorBrush Lime { get; }
         public IBrush OnLime { get; }
         public IBrush LimeHover { get; }
         public IBrush LimePressed { get; }
@@ -622,6 +624,8 @@ internal sealed partial class MainWindow : Window
                 if (!entry.Semantic) color = WithIntensity(color, intensity);
                 if (entry.Brush.Color != color) entry.Brush.Color = color;
             }
+            // Accent the frame while keeping the area behind the image neutral.
+            CompareFrame.Color = Blend(BandTrack.Color, Lime.Color, .14);
         }
     }
 }

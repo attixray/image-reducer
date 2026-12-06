@@ -226,7 +226,7 @@ public sealed class SafeFilePublisher : IAsyncDisposable
             foreach (var member in work)
             {
                 ct.ThrowIfCancellationRequested();
-                if (member.Disposition == SourceDisposition.Recycle)
+                if (member.Disposition is SourceDisposition.Recycle or SourceDisposition.SystemDefault)
                 {
                     if (RecordSourceFolder(member.SourcePath, folderTimes)) Checkpoint(JournalPhase.Preparing);
                     member.RecoveryReadGuard = await BackUpAsync(member.SourcePath, member.Source, member.OriginalTimes, member.Recovery!, snapshot =>
@@ -308,13 +308,15 @@ public sealed class SafeFilePublisher : IAsyncDisposable
                 {
                     if (!OperatingSystem.IsWindows()) throw new IOException("Source disposition requires verified Windows filesystem support.");
                     ConfirmCompanionsUnchanged(work);
-                    if (member.Disposition == SourceDisposition.Recycle)
+                    if (member.Disposition is SourceDisposition.Recycle or SourceDisposition.SystemDefault)
                     {
                         await ConfirmSourceUnchangedAsync(member, CancellationToken.None).ConfigureAwait(false);
-                        var recycled = await WindowsRecycle.SendAsync(member.SourcePath, member.Source).ConfigureAwait(false);
-                        if (!recycled.Confirmed || FilePaths.Attributes(member.SourcePath) is not null)
-                            throw new IOException(recycled.Reason ?? "The Recycle Bin could not confirm removal of the source.");
-                        member.RecycledBytes = member.Source.Bytes;
+                        var deleted = member.Disposition == SourceDisposition.Recycle
+                            ? await WindowsRecycle.SendAsync(member.SourcePath, member.Source).ConfigureAwait(false)
+                            : await WindowsRecycle.DeleteAsync(member.SourcePath, member.Source).ConfigureAwait(false);
+                        if (!deleted.Confirmed || FilePaths.Attributes(member.SourcePath) is not null)
+                            throw new IOException(deleted.Reason ?? "Windows could not confirm removal of the source.");
+                        member.SourceRecycled = deleted.Recycled;
                     }
                     else
                     {
@@ -325,8 +327,6 @@ public sealed class SafeFilePublisher : IAsyncDisposable
                         var current = await FileSnapshot.CaptureAsync(source, member.SourcePath, true, CancellationToken.None)
                             .ConfigureAwait(false);
                         if (!member.Source.Matches(current)) throw ChangedSource();
-                        if (member.Request.RequireDisabledSourceBin && WindowsRecycle.Availability(member.SourcePath) != RecycleAvailability.Disabled)
-                            throw new IOException("The source drive’s Recycle Bin setting changed before removal.");
                         FilePaths.RenameHandle(source.SafeFileHandle, member.Recovery!);
                     }
                     member.DispositionConfirmed = true;
@@ -864,7 +864,7 @@ public sealed class SafeFilePublisher : IAsyncDisposable
         internal bool DispositionConfirmed { get; set; }
         internal bool Published { get; set; }
         internal bool NeedsRecovery { get; set; }
-        internal long RecycledBytes { get; set; }
+        internal bool SourceRecycled { get; set; }
         internal bool DestinationBackupRemoved { get; set; }
         internal List<string> Notes { get; } = [];
 
@@ -884,7 +884,7 @@ public sealed class SafeFilePublisher : IAsyncDisposable
                 : Request.Mode == PublicationMode.RenameOriginal ? "The verified original was renamed in place."
                 : StageSnapshot?.Sha256 is null ? "Output published." : "Output published and verified.");
             if (Published && DispositionConfirmed && failure is null)
-                result += Disposition == SourceDisposition.Recycle ? " The original was sent to the Recycle Bin."
+                result += SourceRecycled ? " The original was sent to the Recycle Bin."
                     : " The original was permanently removed from its source path.";
             var recycledDestination = Published && ReplacedDestination is { Recycled: true } previous ? previous.Previous.Bytes : 0;
             if (Published && ReplacedDestination is { Recycled: true }) result += " The previous destination was sent to the Recycle Bin.";
@@ -895,7 +895,7 @@ public sealed class SafeFilePublisher : IAsyncDisposable
                     : " The previous destination was set aside for recovery.";
             if (Notes.Count > 0) result += " " + string.Join(" ", Notes);
             return new PublicationResult(Request.Item, status, Published ? Target : null, result, Published ? StageSnapshot!.Bytes : 0,
-                RecycledBytes, NeedsRecovery ? Recovery : null)
+                SourceRecycled ? Source.Bytes : 0, NeedsRecovery ? Recovery : null)
                 { DestinationRecycledBytes = recycledDestination, DestinationDeletedBytes = deletedDestination };
         }
     }

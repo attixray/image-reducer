@@ -1,14 +1,6 @@
 using ImageReducer.Batch;
-using ImageReducer.Batch.Files;
 
 if (WorkerFaults.IsChild) { await WorkerFaults.Simulate(); return; }
-foreach (var availability in Enum.GetValues<RecycleAvailability>())
-{
-    var expected = availability == RecycleAvailability.Disabled ? SourceDisposition.DeletePermanently : SourceDisposition.Recycle;
-    if (WindowsRecycle.DefaultDisposition(availability) != expected)
-        throw new Exception($"Unexpected original disposition for {availability}.");
-}
-
 var p = new ProcessingProfile { WidthLimit = 1920, HeightLimit = 1920, MegapixelLimit = null };
 var image = new ImageInspection { Format = "jpeg", Width = 4000, Height = 3000 };
 const long mb = 1_000_000;

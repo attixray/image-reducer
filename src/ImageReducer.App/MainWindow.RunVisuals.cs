@@ -146,12 +146,12 @@ internal sealed partial class MainWindow
         return WorkflowBox(row, _colors.Surface, new Thickness(0));
     }
 
-    private Control WorkflowTable(string columns, ListBox list, string[] headings, bool lastRight = true)
+    private Control WorkflowTable(string columns, ListBox list, string[] headings, int rightAlignedColumns = 1)
     {
         var labels = headings.Select((heading, index) =>
         {
             var label = Text(heading.ToUpper(System.Globalization.CultureInfo.CurrentCulture), 10, FontWeight.SemiBold, muted: true);
-            if (lastRight && index == headings.Length - 1) label.TextAlignment = TextAlignment.Right;
+            if (index >= headings.Length - rightAlignedColumns) label.TextAlignment = TextAlignment.Right;
             return (Control)label;
         }).ToArray();
         var header = new Border
@@ -173,6 +173,9 @@ internal sealed partial class MainWindow
         for (var index = 0; index < cells.Length; index++) Put(row, cells[index], index);
         return row;
     }
+
+    private static string FormatSizePercent(long inputBytes, long? outputBytes) =>
+        inputBytes > 0 && outputBytes is long bytes ? F("{0:P1}", (double)bytes / inputBytes) : "—";
 
     private TextBlock WorkflowBytes(string value)
     {

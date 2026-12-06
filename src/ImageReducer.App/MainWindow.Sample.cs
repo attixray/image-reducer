@@ -183,7 +183,11 @@ internal sealed partial class MainWindow
         zoom.Foreground = _colors.Lime;
         zoom.Resources["SliderTrackFill"] = _colors.BandMuted;
         zoom.Resources["SliderTrackValueFill"] = _colors.Lime;
+        zoom.Resources["SliderTrackValueFillPointerOver"] = _colors.LimeHover;
+        zoom.Resources["SliderTrackValueFillPressed"] = _colors.LimePressed;
         zoom.Resources["SliderThumbBackground"] = _colors.Lime;
+        zoom.Resources["SliderThumbBackgroundPointerOver"] = _colors.LimeHover;
+        zoom.Resources["SliderThumbBackgroundPressed"] = _colors.LimePressed;
         zoom.SmallChange = 0.25;
         zoom.LargeChange = 1;
         var zoomHelp = T("Magnification of the original image, from 1x to 20x.");
@@ -614,7 +618,7 @@ internal sealed partial class MainWindow
     {
         StyleActionButton(button);
         var foreground = active ? _colors.OnLime : _colors.OnBand;
-        var background = active ? _colors.Lime : CompareCardFill;
+        var background = active ? _colors.Lime : _colors.CompareFrame;
         button.BorderBrush = _colors.BandTrack;
         button.Foreground = foreground;
         button.Background = background;
@@ -633,9 +637,6 @@ internal sealed partial class MainWindow
         button.Resources["ToggleButtonForegroundCheckedPressed"] = foreground;
     }
 
-    private static readonly IBrush CompareCardFill = Brush.Parse("#27352C");
-    private static readonly IBrush CompareImageFill = Brush.Parse("#151E18");
-
     private Control PreviewCard(TextBlock title, Control tag, Control zoom, TextBlock facts, MatchedPreview visual,
         Control placeholder, Control activity, Control? actions = null)
     {
@@ -648,7 +649,7 @@ internal sealed partial class MainWindow
         metrics.ColumnSpacing = 6;
         var content = new Grid { RowDefinitions = new RowDefinitions("Auto,*,Auto") };
         Put(content, new Border { Child = heading, Padding = new Thickness(10, 3), MinHeight = 31 });
-        var crop = new Grid { Background = CompareImageFill, Children = { visual, placeholder, activity } };
+        var crop = new Grid { Background = _colors.Band, Children = { visual, placeholder, activity } };
         foreach (var overlay in new[] { placeholder, activity })
         {
             overlay.HorizontalAlignment = HorizontalAlignment.Center;
@@ -660,7 +661,7 @@ internal sealed partial class MainWindow
         Put(content, new Border { Child = metrics, Padding = new Thickness(10, 4), MinHeight = 33 }, 0, 2);
         return new Border
         {
-            Child = content, Background = CompareCardFill, BorderBrush = _colors.BandTrack,
+            Child = content, Background = _colors.CompareFrame, BorderBrush = _colors.BandTrack,
             BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(7), ClipToBounds = true
         };
     }

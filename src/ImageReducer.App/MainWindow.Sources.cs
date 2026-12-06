@@ -278,7 +278,7 @@ internal sealed partial class MainWindow
                 Child = columns, Height = SourceRowHeight, Padding = new Thickness(8, 0),
                 Background = Brushes.Transparent, BorderBrush = _colors.Line, BorderThickness = new Thickness(0, 0, 0, 1)
             };
-            Put(columns, AttachSourceFileMenu(row, file), 5);
+            Put(columns, AttachSourceFileMenu(row, this, file.Path, () => DeleteSourceFileAsync(file)), 5);
             return row;
         });
         var applyingFilter = false;

@@ -28,7 +28,7 @@ internal sealed partial class MainWindow
         var rememberSources = PreferenceSwitch(sourcesLabel, _state.RememberSourcesPanelState);
         var rememberFileHandling = PreferenceSwitch(fileHandlingLabel, _state.RememberFileHandlingPanelState);
         SetHelp(rememberSources, T("Restore the Sources panel when the app opens. If disabled, the panel starts expanded."));
-        SetHelp(rememberFileHandling, T("Restore the Destination panel when the app opens. If disabled, the panel starts expanded."));
+        SetHelp(rememberFileHandling, T("Restore the Destination panel and the Fix mismatched file extensions setting when the app opens. If disabled, the panel starts expanded with extension correction off."));
         var preventSleep = _state.PreventSleep;
         var background = _state.Background;
         var backgroundLabel = T("Background mode");
@@ -82,16 +82,26 @@ internal sealed partial class MainWindow
             preventSleep != _state.PreventSleep || background != _state.Background ||
             (limit.IsChecked == true) != _state.LimitCpuCores || DraftMaxCpuCores() != _state.MaxCpuCores;
 
+        void PreviewAppearance()
+        {
+            _appearancePreview = (theme, accentTheme, intensity);
+            ApplyTheme();
+        }
+
         var accentSelection = Hint("");
-        var accentPicker = BuildAccentPreference(accentTheme, accentSelection, value => accentTheme = value);
+        var (accentPicker, refreshSwatches) = BuildAccentPreference(accentTheme, accentSelection, value =>
+        {
+            accentTheme = value;
+            PreviewAppearance();
+        });
         var workspace = Stack(0,
             PreferenceHeading(T("Appearance"), first: true),
-            PreferenceRow(T("Appearance mode"), null, AppearanceOptions(T("Appearance mode"), theme, value => theme = value,
+            PreferenceRow(T("Appearance mode"), null, AppearanceOptions(T("Appearance mode"), theme, value => { theme = value; PreviewAppearance(); },
                 ("system", T("System")), ("light", T("Light")), ("dark", T("Dark"))), minimumHeight: 36),
             Divider(),
             PreferenceRowWithHint(T("Accent color"), accentSelection, accentPicker, minimumHeight: 36),
             Divider(),
-            PreferenceRow(T("Color intensity"), null, AppearanceOptions(T("Color intensity"), intensity, value => intensity = value,
+            PreferenceRow(T("Color intensity"), null, AppearanceOptions(T("Color intensity"), intensity, value => { intensity = value; PreviewAppearance(); },
                 ("high", T("High")), ("mid", T("Mid")), ("low", T("Low"))), minimumHeight: 36),
             Divider(),
             PreferenceHeading(T("Folder locations")),
@@ -102,7 +112,7 @@ internal sealed partial class MainWindow
             PreferenceHeading(T("Panel state")),
             PreferenceRow(sourcesLabel, panelDescription, rememberSources),
             Divider(),
-            PreferenceRow(fileHandlingLabel, panelDescription, rememberFileHandling));
+            PreferenceRow(fileHandlingLabel, T("Restore the expanded or collapsed panel and the Fix mismatched file extensions setting."), rememberFileHandling));
         var preventSleepLabel = T("Prevent idle sleep during conversion");
         var performance = Stack(0,
             PreferenceHeading(T("Performance"), first: true),
@@ -179,6 +189,7 @@ internal sealed partial class MainWindow
             _state.RememberFileHandlingPanelState = rememberFileHandling.IsChecked == true;
             _state.SourcesPanelExpanded = !_state.RememberSourcesPanelState || _sourcesExpanded;
             _state.FileHandlingPanelExpanded = !_state.RememberFileHandlingPanelState || _fileHandlingExpanded;
+            _state.FixMismatchedExtensions = _state.RememberFileHandlingPanelState && _fixMismatchedExtensions;
             _state.FixedInputFolder = inputFolder;
             _state.FixedOutputFolder = outputFolder;
             if (!_state.RememberInputFolder) _state.LastSource = null;
@@ -188,7 +199,6 @@ internal sealed partial class MainWindow
             _state.LimitCpuCores = limit.IsChecked == true;
             _state.MaxCpuCores = DraftMaxCpuCores();
             window.Close();
-            ApplyTheme();
             await PersistAsync();
             if (outputPreferenceModified) await ApplyPreferredOutputAsync();
         }, primary: true);
@@ -251,7 +261,14 @@ internal sealed partial class MainWindow
         window.SizeChanged += (_, args) => UpdateNavigation(args.NewSize.Width);
         UpdateNavigation(window.Width);
         window.Content = layout;
-        await window.ShowDialog(this);
+        AppearancePaletteChanged += refreshSwatches;
+        try { await window.ShowDialog(this); }
+        finally
+        {
+            AppearancePaletteChanged -= refreshSwatches;
+            _appearancePreview = null;
+            ApplyTheme();
+        }
     }
 
     private Control PreferenceHeading(string label, bool first = false)
@@ -333,7 +350,7 @@ internal sealed partial class MainWindow
         };
     }
 
-    private Control BuildAccentPreference(string selected, TextBlock selection, Action<string> change)
+    private (Control Picker, Action RefreshSwatches) BuildAccentPreference(string selected, TextBlock selection, Action<string> change)
     {
         var options = new[]
         {
@@ -343,6 +360,7 @@ internal sealed partial class MainWindow
         };
         var swatches = Row(4);
         var buttons = new List<Button>();
+        var swatchBrushes = new List<(string Key, SolidColorBrush Brush)>();
         foreach (var (key, caption) in options)
         {
             var button = ActionButton(caption, () =>
@@ -358,9 +376,11 @@ internal sealed partial class MainWindow
             button.HorizontalContentAlignment = HorizontalAlignment.Center;
             button.VerticalContentAlignment = VerticalAlignment.Center;
             var swatchSize = system ? 11 : 17;
+            var brush = new SolidColorBrush(AccentPreview(key));
+            swatchBrushes.Add((key, brush));
             var swatch = new Border
             {
-                Width = swatchSize, Height = swatchSize, Background = new SolidColorBrush(AccentPreview(key)),
+                Width = swatchSize, Height = swatchSize, Background = brush,
                 CornerRadius = new CornerRadius(system ? 3 : 9)
             };
             if (system)
@@ -398,12 +418,18 @@ internal sealed partial class MainWindow
             }
         }
 
+        void RefreshSwatches()
+        {
+            foreach (var (key, brush) in swatchBrushes)
+                brush.Color = AccentPreview(key);
+        }
+
         UpdateSelection();
-        return new Border
+        return (new Border
         {
             Child = swatches, Background = _colors.Subtle, BorderBrush = _colors.Line,
             BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(6), Padding = new Thickness(2)
-        };
+        }, RefreshSwatches);
     }
 
     private Border WorkspaceDialogFooter(Control content) => new()

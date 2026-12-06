@@ -11,28 +11,6 @@ namespace ImageReducer.App;
 
 internal sealed partial class MainWindow
 {
-    private Control ReviewFileActions(Window owner, string path)
-    {
-        var open = new MenuItem { Header = T("Open source file") };
-        open.Click += async (_, _) => await OpenSourceFileAsync(owner, path, reveal: false);
-        var reveal = new MenuItem
-        {
-            Header = T(OperatingSystem.IsWindows() ? "Reveal in File Explorer" : "Open containing folder")
-        };
-        reveal.Click += async (_, _) => await OpenSourceFileAsync(owner, path, reveal: true);
-
-        var label = T("Source file actions");
-        var menu = new ContextMenu { Items = { open, reveal } };
-        Button button = ActionButton(label, subtle: true);
-        button.Content = LineIcon("more", size: 15, inheritForeground: true);
-        button.MinHeight = 24;
-        button.Padding = new Thickness(4);
-        button.ContextMenu = menu;
-        button.Click += (_, _) => menu.Open(button);
-        SetHelp(button, label);
-        return button;
-    }
-
     private readonly SemaphoreSlim _visibleReviewThumbnailLimit = new(1);
 
     private void AttachVisibleReviewThumbnail(Border icon, PlanRow row)

@@ -241,20 +241,24 @@ async Task NamedStreamsAsync()
 async Task InPlaceAsync()
 {
     if (!OperatingSystem.IsWindows()) return;
-    var source = NewFolder("in-place");
-    var jpg = Path.Combine(source, "image.jpg");
     var candidate = Path.Combine(run, "candidate-file");
-    await File.WriteAllBytesAsync(jpg, [0xFF, 0xD8, 0xFF, 0xEF]);
     await File.WriteAllBytesAsync(candidate, [0xFF, 0xD8, 0xFF, 0xED, 0x00, 0x10]);
-    var inventory = await ScanAsync([source], null);
     var snapshot = await FileSnapshot.CaptureAsync(candidate);
-    var item = inventory.Items.Single();
-    await using var publisher = Publisher(inventory);
-    var missingVerification = await publisher.PublishAsync(new(item, candidate, PublicationMode.InPlace, item.RelativePath, SourceDisposition.DeletePermanently));
-    Expect(missingVerification.Status == PublicationStatus.Failed && File.Exists(jpg), missingVerification.Reason);
-    var result = await publisher.PublishAsync(new(item, candidate, PublicationMode.InPlace, item.RelativePath, SourceDisposition.DeletePermanently, snapshot));
-    Expect(result.Status == PublicationStatus.Published && result.DestinationPath == jpg, result.Reason);
-    Expect(File.ReadAllBytes(jpg).SequenceEqual(File.ReadAllBytes(candidate)) && Directory.EnumerateFiles(source).Count() == 1, "same-path replacement keeps only verified replacement after the journal completes");
+    foreach (var disposition in new[] { SourceDisposition.DeletePermanently, SourceDisposition.SystemDefault })
+    {
+        var source = NewFolder($"in-place-{disposition}");
+        var jpg = Path.Combine(source, "image.jpg");
+        await File.WriteAllBytesAsync(jpg, [0xFF, 0xD8, 0xFF, 0xEF]);
+        var inventory = await ScanAsync([source], null);
+        var item = inventory.Items.Single();
+        await using var publisher = Publisher(inventory);
+        var missingVerification = await publisher.PublishAsync(new(item, candidate, PublicationMode.InPlace, item.RelativePath, disposition));
+        Expect(missingVerification.Status == PublicationStatus.Failed && File.Exists(jpg), missingVerification.Reason);
+        var result = await publisher.PublishAsync(new(item, candidate, PublicationMode.InPlace, item.RelativePath, disposition, snapshot));
+        Expect(result.Status == PublicationStatus.Published && result.DestinationPath == jpg, result.Reason);
+        Expect(File.ReadAllBytes(jpg).SequenceEqual(File.ReadAllBytes(candidate)) && Directory.EnumerateFiles(source).Count() == 1,
+            $"{disposition} same-path replacement keeps only the verified replacement after the journal completes");
+    }
 }
 
 async Task LongPathAsync()

@@ -510,9 +510,6 @@
   <data name="Permanently delete" xml:space="preserve">
     <value>Permanently delete</value>
   </data>
-  <data name="Permanently delete eligible originals after verified publication" xml:space="preserve">
-    <value>Permanently delete eligible originals after verified publication</value>
-  </data>
   <data name="Photo Library Optimization" xml:space="preserve">
     <value>Photo Library Optimization</value>
   </data>
@@ -557,9 +554,6 @@
   </data>
   <data name="Processable images" xml:space="preserve">
     <value>Processable images</value>
-  </data>
-  <data name="Processed originals" xml:space="preserve">
-    <value>Processed originals</value>
   </data>
   <data name="Processing" xml:space="preserve">
     <value>Processing</value>
@@ -1669,6 +1663,9 @@
   <data name="Input size" xml:space="preserve">
     <value>Input size</value>
   </data>
+  <data name="Size %" xml:space="preserve">
+    <value>Size %</value>
+  </data>
   <data name="JPEG XL  ·  {0}  ·  Effort {1}" xml:space="preserve">
     <value>JPEG XL  ·  {0}  ·  Effort {1}</value>
   </data>
@@ -1770,15 +1767,6 @@
   </data>
   <data name=" · {0:N0} skipped" xml:space="preserve">
     <value> · {0:N0} skipped</value>
-  </data>
-  <data name="Move removes originals after their output has been verified." xml:space="preserve">
-    <value>Move removes originals after their output has been verified.</value>
-  </data>
-  <data name="For Move from a network share, choose Permanently delete or use Copy to keep the originals." xml:space="preserve">
-    <value>For Move from a network share, choose Permanently delete or use Copy to keep the originals.</value>
-  </data>
-  <data name="The source does not support recycling. Choose Permanently delete in Move mode, or use Copy to keep the original." xml:space="preserve">
-    <value>The source does not support recycling. Choose Permanently delete in Move mode, or use Copy to keep the original.</value>
   </data>
   <data name="Resized {0}" xml:space="preserve">
     <value>Resized {0}</value>
@@ -1933,8 +1921,8 @@
   <data name="Low" xml:space="preserve">
     <value>Low</value>
   </data>
-  <data name="Windows recycles verified originals, or permanently deletes them if the Recycle Bin is disabled on their drive." xml:space="preserve">
-    <value>Windows recycles verified originals, or permanently deletes them if the Recycle Bin is disabled on their drive.</value>
+  <data name="Windows removes verified originals using its default delete behavior. Originals may be permanently deleted." xml:space="preserve">
+    <value>Windows removes verified originals using its default delete behavior. Originals may be permanently deleted.</value>
   </data>
   <data name="Verified originals may be removed" xml:space="preserve">
     <value>Verified originals may be removed</value>
@@ -1945,8 +1933,11 @@
   <data name="Remember Destination state" xml:space="preserve">
     <value>Remember Destination state</value>
   </data>
-  <data name="Restore the Destination panel when the app opens. If disabled, the panel starts expanded." xml:space="preserve">
-    <value>Restore the Destination panel when the app opens. If disabled, the panel starts expanded.</value>
+  <data name="Restore the expanded or collapsed panel and the Fix mismatched file extensions setting." xml:space="preserve">
+    <value>Restore the expanded or collapsed panel and the Fix mismatched file extensions setting.</value>
+  </data>
+  <data name="Restore the Destination panel and the Fix mismatched file extensions setting when the app opens. If disabled, the panel starts expanded with extension correction off." xml:space="preserve">
+    <value>Restore the Destination panel and the Fix mismatched file extensions setting when the app opens. If disabled, the panel starts expanded with extension correction off.</value>
   </data>
   <data name="JPEG, WebP, PNG, JPEG XL, HEIC / HEIF and AVIF can be processed. Other files follow the rules under Destination." xml:space="preserve">
     <value>JPEG, WebP, PNG, JPEG XL, HEIC / HEIF and AVIF can be processed. Other files follow the rules under Destination.</value>

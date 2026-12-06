@@ -73,15 +73,6 @@ public sealed partial class BatchEngine
         int discovered = 0;
         bool skipVideos = !forSample && (settings.Mode == "inplace" ? !settings.RecycleOtherFiles :
             !profile.TransferOtherFiles || profile.Privacy != "none");
-        var recycleBlocks = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
-        string? MoveRecycleBlock(string path)
-        {
-            if (forSample || settings.Mode != "move" || settings.PermanentDelete) return null;
-            var directory = Path.GetDirectoryName(path) ?? path;
-            if (!recycleBlocks.TryGetValue(directory, out var reason))
-                recycleBlocks[directory] = reason = WindowsRecycle.MoveUnavailableReason(path);
-            return reason;
-        }
         var excluded = settings.ExcludedPaths.ToHashSet(StringComparer.Ordinal);
         var approvedPaths = settings.IncludedPaths?.ToHashSet(StringComparer.Ordinal);
         bool PathExcluded(string file)
@@ -93,7 +84,7 @@ public sealed partial class BatchEngine
         }
         var discoveredProgress = new InlineProgress<int>(n => { discovered = n; progress?.Report(new("Discovering", n, 0, folder)); });
         var folderProgress = new InlineProgress<string>(path => { folder = path; progress?.Report(new("Discovering", discovered, 0, folder)); });
-        bool MayRemoveSource(string path) => !forSample && settings.Mode != "copy" && MoveRecycleBlock(path) is null;
+        bool MayRemoveSource(string _) => !forSample && settings.Mode != "copy";
         Func<string, bool>? excludePath = excluded.Count == 0 ? null : PathExcluded;
         bool Excluded(InventoryItem item) => (approvedPaths is not null && !approvedPaths.Contains(item.FilePath)) || PathExcluded(item.FilePath);
         await using var worker = new WorkerClient(settings.Background, cpuLimit: cpuLimit);
@@ -102,7 +93,7 @@ public sealed partial class BatchEngine
         {
             var inventory = await FileInventory.ScanForReviewAsync(settings.Sources, settings.OutputFolder, settings.Recursive,
                 discoveredProgress, ct, folderProgress, MayRemoveSource, skipVideos, approvedPaths, excludePath);
-            var (complete, _) = await PlanInventoryAsync(settings, profile, inventory, worker, destinationPaths, Excluded, MoveRecycleBlock,
+            var complete = await PlanInventoryAsync(settings, profile, inventory, worker, destinationPaths, Excluded,
                 progress, 0, inventory.Items.Count, ct);
             progress?.Report(new("Review ready", complete.Rows.Count, complete.Rows.Count, ""));
             return complete;
@@ -113,29 +104,26 @@ public sealed partial class BatchEngine
         var images = new Dictionary<string, ImageInspection>(StringComparer.Ordinal);
         var issues = new List<InventoryIssue>();
         InventorySnapshot? first = null;
-        int moveBlocked = 0;
         await FileInventory.ScanCheckedBatchesAsync(settings.Sources, settings.OutputFolder, settings.Recursive, discoveredProgress,
             folderProgress, MayRemoveSource, skipVideos, approvedPaths!, excludePath, review.BeforeInspectionAsync, async inventory =>
             {
-                var (part, blocked) = await PlanInventoryAsync(settings, profile, inventory, worker, destinationPaths, Excluded, MoveRecycleBlock,
+                var part = await PlanInventoryAsync(settings, profile, inventory, worker, destinationPaths, Excluded,
                     progress, items.Count, Math.Max(approvedPaths!.Count, items.Count + inventory.Items.Count), ct, buildReviewDetails: false);
                 first ??= part.Inventory;
                 items.AddRange(part.Inventory.Items);
                 rows.AddRange(part.Rows.Take(part.Inventory.Items.Count));
                 foreach (var image in part.Images) images.Add(image.Key, image.Value);
                 issues.AddRange(part.Inventory.Issues);
-                moveBlocked += blocked;
                 review.Deliver(part);
             }, ct);
         rows.AddRange(issues.Select(i => new PlanRow(i.Path, i.Path, "uncertain", "Skip", i.Reason, 0)));
         progress?.Report(new("Review ready", rows.Count, rows.Count, ""));
         var merged = first! with { Items = items.AsReadOnly(), Issues = issues.AsReadOnly(), UninspectedNameOwners = [] };
-        return new(settings, profile, merged, images, rows, Risks(settings, profile, rows, images, moveBlocked)) { OwnedByReview = true };
+        return new(settings, profile, merged, images, rows, Risks(settings, profile, rows, images)) { OwnedByReview = true };
     }
 
-    private static async Task<(BatchPlan Plan, int MoveBlocked)> PlanInventoryAsync(BatchSettings settings, ProcessingProfile profile,
+    private static async Task<BatchPlan> PlanInventoryAsync(BatchSettings settings, ProcessingProfile profile,
         InventorySnapshot inventory, WorkerClient worker, FileInventory.DestinationPaths paths, Func<InventoryItem, bool> excluded,
-        Func<string, string?> moveRecycleBlock,
         IProgress<BatchProgress>? progress, int inspected, int total, CancellationToken ct, bool buildReviewDetails = true)
     {
         var scanned = inventory.Items;
@@ -159,7 +147,7 @@ public sealed partial class BatchEngine
             .ToArray(), nameOwners, settings.FixMismatchedExtensions ? originalReservations : null, paths).ToDictionary(x => x.FilePath);
         var images = new Dictionary<string, ImageInspection>(StringComparer.Ordinal);
         var rows = new List<PlanRow>(inventory.Items.Count);
-        int index = 0, moveBlocked = 0;
+        int index = 0;
         foreach (var item in inventory.Items)
         {
             ct.ThrowIfCancellationRequested();
@@ -180,12 +168,6 @@ public sealed partial class BatchEngine
                 reason = item.Reason ?? "The file could not be identified safely.";
             else if (item.CompanionStatus == CompanionStatus.Ambiguous)
                 reason = "The companion association is ambiguous. Retain the group.";
-            else if ((transferUnchanged || FileInventory.IsConvertible(item.Kind) && (original != null || converted != null)) &&
-                moveRecycleBlock(item.FilePath) is { } blocked)
-            {
-                reason = blocked;
-                moveBlocked++;
-            }
             else if (FileInventory.IsConvertible(item.Kind))
             {
                 try
@@ -283,18 +265,15 @@ public sealed partial class BatchEngine
                 }
         }
         rows.AddRange(inventory.Issues.Select(i => new PlanRow(i.Path, i.Path, "uncertain", "Skip", i.Reason, 0)));
-        var risks = buildReviewDetails ? Risks(settings, profile, rows, images, moveBlocked) : [];
-        return (new BatchPlan(settings, profile, inventory, images, rows, risks, buildRiskGroups: buildReviewDetails)
-            { RetriedSources = images.Keys.Where(worker.Retried).ToArray() }, moveBlocked);
+        var risks = buildReviewDetails ? Risks(settings, profile, rows, images) : [];
+        return new BatchPlan(settings, profile, inventory, images, rows, risks, buildRiskGroups: buildReviewDetails)
+            { RetriedSources = images.Keys.Where(worker.Retried).ToArray() };
     }
 
     private static List<string> Risks(BatchSettings s, ProcessingProfile p, List<PlanRow> rows,
-        IReadOnlyDictionary<string, ImageInspection> images, int moveBlocked)
+        IReadOnlyDictionary<string, ImageInspection> images)
     {
         var risks = new List<string>();
-        if (moveBlocked > 0)
-            risks.Add($"Move will skip {moveBlocked:N0} of the reviewed files because the Recycle Bin is unavailable at their source. " +
-                "Under Destination, choose Copy to convert and keep the originals, or choose Permanently delete in Move mode to remove them after verification.");
         var process = rows.Where(r => r.Action == "Process").ToList();
         int lossyPng = process.Count(r => r.ConvertedName is not null && images.TryGetValue(r.Path, out var png) && p.CanCompareLossyPng(png));
         if (lossyPng > 0) risks.Add($"{lossyPng:N0} PNG images may use full-resolution lossy JPEG XL below {p.PngLossyJxlPercent}% of the lossless JPEG XL size.");
@@ -320,7 +299,7 @@ public sealed partial class BatchEngine
         if (!p.PreserveFileTimes || !p.PreserveFolderTimes) risks.Add("The profile disables preservation of some file or folder dates.");
         int removals = rows.Count(r => r.Action == "Process" || (s.Mode == "move" && r.Action == "Transfer"));
         if (s.Mode != "copy" && removals > 0)
-            risks.Add($"{removals:N0} originals may be {(s.PermanentDelete ? "permanently deleted" : "recycled, or permanently deleted if recycling is disabled on their drive")} after verified publication.");
+            risks.Add($"{removals:N0} originals may be {(s.PermanentDelete ? "permanently deleted" : "sent to the Recycle Bin or permanently deleted, according to Windows")} after verified publication.");
         int misc = rows.Count(r => r.Action == "Recycle");
         if (misc > 0) risks.Add($"{misc:N0} unrelated files will be sent to the Recycle Bin.");
         if ((s.Mode != "copy" && !s.PermanentDelete && removals > 0) || misc > 0)

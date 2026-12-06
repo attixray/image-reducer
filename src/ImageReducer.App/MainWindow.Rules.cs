@@ -34,7 +34,7 @@ internal sealed partial class MainWindow
         Control? location = null;
         var modeRow = Across(modeField, Hint(_mode switch
         {
-            "move" => T("Move removes originals after their output has been verified."),
+            "move" => T("Windows removes verified originals using its default delete behavior. Originals may be permanently deleted."),
             "inplace" => T("Validated replacements are written next to their originals."),
             _ => ""
         }), "Auto,*");
@@ -95,19 +95,19 @@ internal sealed partial class MainWindow
             Children = { CompactField(T("Other image formats"), otherImages), CompactField(T("Other files"), otherFiles) }
         };
         content.Children.Add(policies);
-        var fixExtensions = Check(T("Fix mismatched file extensions"), _fixMismatchedExtensions, value => _fixMismatchedExtensions = value);
+        var fixExtensions = Check(T("Fix mismatched file extensions"), _fixMismatchedExtensions, value =>
+        {
+            _fixMismatchedExtensions = value;
+            if (!_state.RememberFileHandlingPanelState) return;
+            _state.FixMismatchedExtensions = value;
+            _ = PersistAsync();
+        });
         SetHelp(fixExtensions, T("Use the detected extension when keeping a JPEG, PNG, WebP or JPEG XL image in its original format."));
         var options = new WrapPanel { ItemSpacing = 20, LineSpacing = 4, Children = { fixExtensions } };
         content.Children.Add(options);
 
         if (_mode != "copy")
-        {
-            var originals = Select(T("Processed originals"), _permanent ? "delete" : "recycle", value =>
-                _permanent = value == "delete", ("recycle", T("Move to Recycle Bin")), ("delete", T("Permanently delete")));
-            SetHelp(originals, T("For Move from a network share, choose Permanently delete or use Copy to keep the originals."));
-            policies.Children.Add(CompactField(T("Processed originals"), originals));
             options.Children.Add(Check(T("Remove folders emptied by the run"), _removeFolders, value => _removeFolders = value));
-        }
 
         var panel = WorkspacePanel(T("Destination"), "folder", content, _fileHandlingExpanded, expanded =>
         {

@@ -1,6 +1,6 @@
 # Build verification and operating limits
 
-The release target is Windows 10 22H2 x64 and Windows 11 x64. The desktop and installer checks have been exercised on Windows 10 22H2 x64. Clean Windows 11 installations, non-NTFS recovery fallback and the full Windows Shell recycling and restore path need separate qualification. UNC source recycling depends on the source volume and the Windows Shell. A successful Copy run on a network share does not establish that source recycling works there.
+The release target is Windows 10 22H2 x64 and Windows 11 x64. The desktop and installer checks have been exercised on Windows 10 22H2 x64. Clean Windows 11 installations, non-NTFS recovery fallback and the full Windows Shell recycling and restore path need separate qualification. A Move can process UNC sources. The Windows Shell and share permissions determine whether verified originals can be removed.
 
 ## Test coverage
 
@@ -21,7 +21,7 @@ See the [build verification commands](../README.md#verify-the-build), [native re
 ## Operating limits
 
 - Codec processing is limited to 160 million pixels and 768 MiB of compressed input per image. The worker caps header inspection separately. Unsupported HDR, floating-point, animation or secondary-payload transformations can make an input eligible only for unchanged transfer or reversible archival output.
-- Windows extended-length filesystem paths and Shell recycling are separate operations. A long path can support regular file I/O while the Shell rejects recycling. The app requires positive per-item Shell evidence to report a file as recycled. A failure keeps or recovers the original.
+- Windows extended-length filesystem paths and Shell deletion have separate path constraints. A long path can support regular file I/O while the Shell rejects deletion. The app requires per-item Shell evidence to confirm removal or recycling. A failure keeps or recovers the original.
 - Permanent same-name replacement uses journaled renames. The original name can be briefly absent during the swap. Recovery preserves a verified copy or detached original if an unrelated file has claimed that name.
 - With privacy filtering, the app verifies the finished output. GPS removal may omit the entire descriptive block when the worker cannot safely isolate its location data.
 - The free-space summary estimates from confirmed file sizes and dispositions. Recycled bytes occupy storage until the Bin is emptied, and actual disk allocation depends on the filesystem.

@@ -10,6 +10,10 @@ namespace ImageReducer.App;
 internal sealed partial class MainWindow
 {
     private IPlatformSettings? _accentPlatformSettings;
+    private (string Mode, string Accent, string Intensity)? _appearancePreview;
+    private (string Mode, string Accent, string Intensity) Appearance =>
+        _appearancePreview ?? (_state.Theme, _state.AccentTheme, _state.ColorIntensity);
+    private event Action? AppearancePaletteChanged;
     private (bool Dark, string Theme, Color? SystemSeed, string Intensity)? _appliedPalette;
 
     private sealed record AccentTone(
@@ -66,7 +70,7 @@ internal sealed partial class MainWindow
     {
         void ApplyIfFollowing()
         {
-            if (_accentPlatformSettings is not null && _state.AccentTheme == "system") ApplyAccentTheme();
+            if (_accentPlatformSettings is not null && Appearance.Accent == "system") ApplyAccentTheme();
         }
         if (Dispatcher.UIThread.CheckAccess()) ApplyIfFollowing();
         else Dispatcher.UIThread.Post(ApplyIfFollowing);
@@ -77,19 +81,19 @@ internal sealed partial class MainWindow
     private Color AccentPreview(string accentKey)
     {
         bool dark = ActualThemeVariant == ThemeVariant.Dark;
-        if (CuratedSchemes.TryGetValue(accentKey, out var scheme))
-            return Color.Parse(dark ? scheme.Dark.Accent : scheme.Light.Accent);
-        if (accentKey == "system" && SystemAccentSeed() is { } seed)
-            return PrimaryAccent(new HslColor(seed), dark);
-        return dark ? DarkAccent : LightAccent;
+        var color = CuratedSchemes.TryGetValue(accentKey, out var scheme)
+            ? Color.Parse(dark ? scheme.Dark.Accent : scheme.Light.Accent)
+            : accentKey == "system" && SystemAccentSeed() is { } seed
+                ? PrimaryAccent(new HslColor(seed), dark)
+                : dark ? DarkAccent : LightAccent;
+        return WithIntensity(color, Appearance.Intensity);
     }
 
     private void ApplyAccentTheme()
     {
         bool dark = ActualThemeVariant == ThemeVariant.Dark;
-        var theme = _state.AccentTheme;
+        var (_, theme, intensity) = Appearance;
         var systemSeed = theme == "system" ? SystemAccentSeed() : null;
-        var intensity = _state.ColorIntensity;
         if (_appliedPalette == (dark, theme, systemSeed, intensity)) return;
         bool updateFluentPalette = _appliedPalette is not { } previous || previous.Theme != theme || previous.SystemSeed != systemSeed || previous.Intensity != intensity;
         _appliedPalette = (dark, theme, systemSeed, intensity);
@@ -108,6 +112,7 @@ internal sealed partial class MainWindow
                 SetFluentAccent(fluent, ThemeVariant.Dark, WithIntensity(darkAccent, intensity));
             }
         }
+        AppearancePaletteChanged?.Invoke();
     }
 
     private static void SetFluentAccent(FluentTheme fluent, ThemeVariant variant, Color color)

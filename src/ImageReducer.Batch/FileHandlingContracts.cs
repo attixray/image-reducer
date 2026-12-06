@@ -3,7 +3,7 @@ namespace ImageReducer.Batch.Files;
 public enum ImageKind { Jpeg, WebP, Jxl, OtherImage, OtherFile, Companion, Uncertain, Png, Heif, Avif }
 public enum CompanionStatus { None, Confirmed, Ambiguous, Unmatched }
 public enum PublicationMode { CopyOriginal, MoveOriginal, EncodedCopy, EncodedMove, InPlace, RecycleOnly, RenameOriginal }
-public enum SourceDisposition { Keep, Recycle, DeletePermanently }
+public enum SourceDisposition { Keep, Recycle, DeletePermanently, SystemDefault }
 public enum PublicationStatus { Published, PublishedSourceRetained, Recycled, Skipped, Failed, RecoveryRequired }
 public enum DestinationCollisionChoice { SkipThis, SkipAll, OverwriteThis, OverwriteAll, AbortConversion }
 internal enum DestinationReplacement { Recycle, PermanentlyDelete }
@@ -61,7 +61,6 @@ public sealed record PublicationRequest(
     internal DestinationApproval? ApprovedDestination { get; init; }
     internal bool VerifyCopyContents { get; init; } = true;
     internal bool CorrectExtension { get; init; }
-    internal bool RequireDisabledSourceBin { get; init; }
     internal bool DirectStage { get; init; }
 }
 

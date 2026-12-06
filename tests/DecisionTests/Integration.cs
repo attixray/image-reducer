@@ -21,7 +21,7 @@ internal static class Integration
         var copy = new BatchSettings { Mode = "copy", Sources = [file], OutputFolder = Path.Combine(fixture.Path, "output"),
             PreventSleep = false, MaxCpuCores = maxCpuCores };
         var archive = Presets.All.Single(x => x.Name == "Lossless JXL Archive") with { ForceFormat = true, JxlEffort = 3 };
-        await VerifyUnavailableMoveReviewAsync(fixture.Path, engine, archive);
+        await VerifySystemDefaultMoveAsync(fixture.Path, engine, archive);
         await VerifyUnchangedGroupAsync(fixture.Path, engine, archive with { ForceFormat = false });
         await VerifyCheckedSourcesAsync(fixture.Path, engine, archive);
         await VerifyStreamingReviewAsync(fixture.Path, engine, archive);
@@ -213,6 +213,11 @@ internal static class Integration
             sizes.OutputBytes == publishedRows.Sum(r => r.OutputBytes) &&
             sizes.AverageRelativeOutputSize is { } relative && Math.Abs(relative - average) < 1e-10,
             "The final live totals or the per-image mean do not match the published files.");
+        var activity = runningProgress.Updates.Select(update => update.FileActivity)
+            .OfType<BatchFileActivity>().Where(file => file.State == "Published").ToLookup(file => file.Plan.Path);
+        Check(publishedRows.All(row => activity[row.Path].Any(file => file.OutputBytes == row.OutputBytes &&
+            file.Plan.Bytes == row.SourceBytes && file.ReplacementPath is null)),
+            "Every published Copy result must report its actual output bytes and preserve the source menu path.");
 
         var abortFolder = Path.Combine(fixture.Path, "abort");
         var abortPlan = await engine.ScanAsync(mixedSettings with { OutputFolder = abortFolder }, mixedProfile, null, default);
@@ -233,6 +238,9 @@ internal static class Integration
         var kept = (await engine.RunAsync(keepPlan, true, keepProgress, default)).Rows.Single();
         Check(kept.Outcome == "Kept" && keepProgress.Updates.Last().Sizes == new BatchSizeStatistics(kept.SourceBytes, kept.SourceBytes, 1),
             "An unchanged in-place image should count as a full-size output.");
+        Check(keepProgress.Updates.Last().FileActivity is { State: "Kept" } keptActivity &&
+            keptActivity.OutputBytes == kept.SourceBytes && keptActivity.ReplacementPath is null,
+            "An unchanged in-place item must report its original size for the Size % display.");
         var bin = Directory.CreateDirectory(Path.Combine(fixture.Path, "simulated-recycle-bin")).FullName;
         var simulatedRecycle = new DestinationRecycler(_ => RecycleAvailability.Available, async (path, previous) =>
         {
@@ -402,7 +410,7 @@ internal static class Integration
             }
         });
         var settings = new BatchSettings { Sources = [source], IncludedPaths = inputs, OutputFolder = output,
-            Mode = move ? "move" : "copy", PermanentDelete = move, Background = true, PreventSleep = false };
+            Mode = move ? "move" : "copy", Background = true, PreventSleep = false };
         var review = engine.BeginReview(settings, profile with { TransferOtherFiles = false }, scanProgress, timeout.Token);
         var runProgress = new ProgressRecorder(update =>
         {
@@ -456,6 +464,11 @@ internal static class Integration
             File.Exists(Path.Combine(output, "collection.twin.jpg.jxl")) && File.Exists(Path.Combine(output, "collection.twin.jpeg.jxl")) &&
             File.Exists(Path.Combine(output, "collection.later.jxl")) &&
             !File.Exists(Path.Combine(output, "collection.twin.jxl")), "The streamed batch lost outputs or assigned overlapping names.");
+        var readyActivity = runProgress.Updates.Select(update => update.FileActivity)
+            .Last(file => file?.Plan.Path == inputs[0] && file.State == "Published")!;
+        Check(readyActivity.OutputBytes == new FileInfo(readyOutput).Length &&
+            readyActivity.ReplacementPath == (move ? readyOutput : null),
+            "The activity row should report its delivered size and follow the replacement only when Move disposed of the original.");
         Check(!runProgress.Updates.Any(update => update.Stage is "Discovering" or "Inspecting") &&
             runProgress.Updates.Last() is { ScanInProgress: false } final && final.TotalInputBytes == plan.TotalInputBytes,
             "Running conversion showed discovery or lost the final input size.");
@@ -679,46 +692,33 @@ internal static class Integration
         Console.WriteLine("Direct staging used the nested target, discarded alternatives, retained unrelated files and renamed the verified winner.");
     }
 
-    private static async Task VerifyUnavailableMoveReviewAsync(string root, BatchEngine engine, ProcessingProfile profile)
+    private static async Task VerifySystemDefaultMoveAsync(string root, BatchEngine engine, ProcessingProfile profile)
     {
-        if (WindowsRecycle.MoveUnavailableReason(root) is not { } unavailable) return;
-        var source = Directory.CreateDirectory(Path.Combine(root, "move-recycle-source")).FullName;
+        if (!OperatingSystem.IsWindows()) return;
+        var source = Directory.CreateDirectory(Path.Combine(root, "system-delete-source")).FullName;
         var inputs = new[] { Path.Combine(source, "a.jpg"), Path.Combine(source, "b.jpg") };
         foreach (var input in inputs) await File.WriteAllBytesAsync(input, Jpeg);
-        await File.WriteAllTextAsync(Path.Combine(source, "notes.txt"), "No transfer requested.");
-        var settings = new BatchSettings { Sources = [source], OutputFolder = Path.Combine(root, "move-recycle-output"),
+        var notes = Path.Combine(source, "notes.txt");
+        await File.WriteAllTextAsync(notes, "No transfer requested.");
+        var settings = new BatchSettings { Sources = [source], OutputFolder = Path.Combine(root, "system-delete-output"),
             Mode = "move", PreventSleep = false };
         profile = profile with { TransferOtherFiles = false };
 
-        var blocked = await engine.ScanAsync(settings, profile, null, default);
-        Check(blocked.Rows.Count == 3 && blocked.Rows.All(row => row.Action == "Skip") && blocked.Images.Count == 0 &&
-            blocked.Rows.Where(row => inputs.Contains(row.Path)).All(row => row.Reason == unavailable && row.ProposedOutput is null),
-            "Review must show that otherwise eligible JPEGs will be skipped before encoding when Move cannot recycle them.");
-        Check(blocked.Risks.Any(risk => risk.Contains("Move will skip 2") && risk.Contains("choose Copy")) &&
-            !blocked.RiskGroups.Any(group => group.Title == "Possible original removal"),
-            "Review must explain the affected count and the ways to proceed.");
-        var skipped = await engine.RunAsync(blocked, true, null, default);
-        Check(skipped.Rows.All(row => row.Outcome == "Skipped" && row.Destination is null) &&
-            inputs.All(File.Exists) && !Directory.Exists(settings.OutputFolder), "Blocked Move changed the source or wrote a duplicate.");
+        var plan = await engine.ScanAsync(settings, profile, null, default);
+        Check(plan.Rows.Count == 3 && plan.Rows.Count(row => row.Action == "Process" && row.ProposedOutput is not null) == 2 &&
+            plan.Images.Count == 2, "Move must review eligible JPEGs using the default source deletion.");
+        Check(inputs.All(File.Exists) && !Directory.Exists(settings.OutputFolder), "Review touched the source or wrote output.");
 
-        var samplePlan = await engine.ScanForSampleAsync(settings with { Sources = [inputs[0]] }, profile, null, default);
-        using (var sample = await engine.SampleAsync(samplePlan, [inputs[0]], null, default))
-            Check(sample.Items.Single().OutputImage?.Format == "jxl", "A non-destructive comparison should still work in Move mode.");
-
-        var copyPlan = await engine.ScanAsync(settings with { Mode = "copy" }, profile, null, default);
-        var copied = await engine.RunAsync(copyPlan, true, null, default);
-        Check(copied.Rows.Count(row => row.Outcome == "Published" && row.Destination?.EndsWith(".jxl") == true) == 2 &&
-            inputs.All(File.Exists), "Copy should convert the same JPEGs and retain both originals.");
-
-        if (OperatingSystem.IsWindows())
-        {
-            var movePlan = await engine.ScanAsync(settings with { PermanentDelete = true,
-                OutputFolder = Path.Combine(root, "move-permanent-output") }, profile, null, default);
-            var moved = await engine.RunAsync(movePlan, true, null, default);
-            Check(moved.Rows.Count(row => row.Outcome == "Published" && row.SourceDisposed) == 2 && !inputs.Any(File.Exists),
-                "Explicit permanent removal should move the verified conversions.");
-        }
-        Console.WriteLine("Unavailable source recycling is shown in Review, while Compare, Copy and an explicitly approved permanent Move still work.");
+        var moved = await engine.RunAsync(plan, true, null, default);
+        var published = moved.Rows.Where(row => row.Outcome == "Published").ToArray();
+        Check(published.Length == 2 && published.All(row => row.SourceDisposed && row.Destination?.EndsWith(".jxl") == true &&
+            File.Exists(row.Destination)) && !inputs.Any(File.Exists) && File.Exists(notes),
+            "Move did not publish both verified outputs, remove their sources and keep the skipped file: " +
+            string.Join(" | ", moved.Rows.Select(row => row.Reason)));
+        Check(published.All(row => row.Reason.Contains("sent to the Recycle Bin")
+            ? row.RecycledBytes == row.SourceBytes : row.RecycledBytes == 0 && row.Reason.Contains("permanently removed")),
+            "Source bytes in the Recycle Bin must be attributed using the Shell result.");
+        Console.WriteLine($"System-default Move published, removed its verified originals and counted {published.Sum(row => row.RecycledBytes)} recycled bytes.");
     }
 
     private static async Task VerifyDeferredOverwriteAsync(string root, BatchEngine engine, ProcessingProfile profile)

@@ -156,19 +156,10 @@ public sealed partial class BatchEngine
             finally { collisionGate.Release(); }
         }
 
-        Task<EarlyConflict?> CheckBeforeProcessingAsync(ScheduledGroup group)
-        {
-            if (settings.Mode == "move" && !settings.PermanentDelete)
-            {
-                foreach (var file in group.Members)
-                    if (group.Rows[file.FilePath].Action is "Process" or "Transfer" &&
-                        WindowsRecycle.MoveUnavailableReason(file.FilePath) is { } reason)
-                        return Task.FromResult<EarlyConflict?>(new(file.FilePath, null, reason + " Nothing was written."));
-            }
-            return group.Members.Length == 1
+        Task<EarlyConflict?> CheckBeforeProcessingAsync(ScheduledGroup group) =>
+            group.Members.Length == 1
                 ? CheckBeforeEncodingAsync(group.Plan, group.Members[0], group.Rows[group.Members[0].FilePath])
                 : Task.FromResult<EarlyConflict?>(null);
-        }
 
         async Task<EarlyConflict?> CheckBeforeEncodingAsync(BatchPlan plan, InventoryItem item, PlanRow row)
         {
@@ -525,26 +516,33 @@ public sealed partial class BatchEngine
             }
             lock (progressLock)
             {
-                finished += completed.Count;
                 foreach (var result in completed)
                 {
+                    var row = selected[result.Path];
+                    finished++;
                     if (result.Outcome == "Skipped") skipped++;
-                    long bytes;
-                    if (result.Outcome == "Kept" && plan.Settings.Mode == "inplace") bytes = result.SourceBytes;
-                    else if (result.Destination is not null && result.Outcome is "Published" or "PublishedSourceRetained") bytes = result.OutputBytes;
-                    else continue;
-
-                    processedInputBytes += result.SourceBytes;
-                    outputBytes += bytes;
-                    if (result.SourceBytes > 0 && selected[result.Path].Kind is "jpeg" or "webp" or "jxl" or "png" or "heif" or "avif" or "otherImage")
+                    long? countedOutput = result.Outcome switch
                     {
-                        relativeSizeSum += (double)bytes / result.SourceBytes;
-                        imageCount++;
+                        "Kept" when plan.Settings.Mode == "inplace" => result.SourceBytes,
+                        "Published" or "PublishedSourceRetained" when result.Destination is not null => result.OutputBytes,
+                        _ => null
+                    };
+                    if (countedOutput is long bytes)
+                    {
+                        processedInputBytes += result.SourceBytes;
+                        outputBytes += bytes;
+                        if (result.SourceBytes > 0 && row.Kind is "jpeg" or "webp" or "jxl" or "png" or "heif" or "avif" or "otherImage")
+                        {
+                            relativeSizeSum += (double)bytes / result.SourceBytes;
+                            imageCount++;
+                        }
                     }
+                    Report(inspecting ? "Checking files…" : "Processing", finished, new(row, result.Outcome, result.Reason)
+                    {
+                        OutputBytes = countedOutput,
+                        ReplacementPath = result.SourceDisposed ? result.Destination : null
+                    });
                 }
-                var latest = completed.LastOrDefault();
-                if (latest is not null)
-                    Report(inspecting ? "Checking files…" : "Processing", finished, new(selected[latest.Path], latest.Outcome, latest.Reason));
             }
             completed.AddRange(cleanupIssues.Select(issue => new ResultRow(issue.Path, null, "Warning", issue.Reason, 0, 0, 0)));
             return completed;
@@ -604,7 +602,7 @@ public sealed partial class BatchEngine
         if (row.Action == "Recycle") return new(new(item, null, PublicationMode.RecycleOnly, item.RelativePath, SourceDisposition.Recycle), null, row.Reason);
         var settings = plan.Settings;
         var removal = settings.Mode == "copy" ? SourceDisposition.Keep :
-            settings.PermanentDelete ? SourceDisposition.DeletePermanently : WindowsRecycle.DefaultDisposition(WindowsRecycle.Availability(item.FilePath));
+            settings.PermanentDelete ? SourceDisposition.DeletePermanently : SourceDisposition.SystemDefault;
         string? candidate = null;
         string? name = row.OriginalName;
         string reason = row.Reason;
@@ -642,8 +640,7 @@ public sealed partial class BatchEngine
         if (correctExtension && row.Action != "Rename") reason += $" Correct the file extension to {Path.GetExtension(name)}.";
         var request = new PublicationRequest(item, candidate, mode, name, removal, candidateSnapshot,
             AllowExplicitCompanionOmission: settings.Mode == "copy" && plan.Profile.Privacy != "none", VerifiedSource: verifiedSource)
-        { RequireDisabledSourceBin = !settings.PermanentDelete && removal == SourceDisposition.DeletePermanently,
-            VerifyCopyContents = plan.Profile.FullVerification, CorrectExtension = correctExtension, DirectStage = candidate is not null };
+        { VerifyCopyContents = plan.Profile.FullVerification, CorrectExtension = correctExtension, DirectStage = candidate is not null };
         return new(request, null, reason);
     }
 
