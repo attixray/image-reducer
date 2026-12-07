@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <iosfwd>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -26,13 +27,15 @@ struct Dimensions {
     unsigned height = 0;
     friend bool operator==(Dimensions, Dimensions) = default;
 };
+struct PixelDensity { std::uint32_t x, y; };
 struct Metadata {
     Bytes exif, xmp, iptc, icc;
+    std::optional<PixelDensity> pixelsPerMetre;
     std::vector<std::string> warnings;
     bool vendor = false, maker = false, thumbnail = false, gps = false;
     bool uncertain = false, secondary = false, independentSecondary = false, motion = false, reconstructable = false;
     bool hasDescriptive() const {
-        return !exif.empty() || !xmp.empty() || !iptc.empty() || vendor || uncertain || motion || secondary;
+        return !exif.empty() || !xmp.empty() || !iptc.empty() || pixelsPerMetre.has_value() || vendor || uncertain || motion || secondary;
     }
 };
 struct Info {
@@ -93,6 +96,7 @@ Metadata readMetadata(ByteView data, const std::string& format, std::uint64_t to
                       std::size_t* loneDqtPadding = nullptr);
 void inspectMetadata(Metadata& metadata);
 unsigned exifOrientation(ByteView exif);
+bool preserveExifDensity(Bytes& exif, PixelDensity density, bool swapAxes);
 bool adjustMetadata(Metadata& metadata, Dimensions size, bool preserveThumbnail, ByteView thumbnail);
 
 Dimensions limitedDimensions(Dimensions source, unsigned width, unsigned height, double megapixels);

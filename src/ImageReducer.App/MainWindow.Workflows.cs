@@ -265,6 +265,8 @@ internal sealed partial class MainWindow
         if (profile.Resolution == "resize")
             yield return T(profile.RequireLimits ? "Eligible images may be downscaled to the mandatory limits. Images that cannot meet them are skipped." :
                 "Eligible images may be downscaled when the savings goals are met.");
+        if (profile.EffectiveMinimumPixelReduction is int pixelReduction)
+            yield return F("Optional resizing requires a pixel count reduction greater than {0}%.", pixelReduction);
         if (profile.CanEstimateResizeSavings("jxl"))
             yield return F("Fast savings estimate may keep a full-resolution result based on an Effort 4 trial with a {0:0.##}% margin.",
                 profile.SavingsEstimateMargin);

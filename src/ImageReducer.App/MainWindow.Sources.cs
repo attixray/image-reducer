@@ -11,6 +11,7 @@ using Avalonia.Media;
 using Avalonia.Platform.Storage;
 using Avalonia.Styling;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
 using System.ComponentModel;
 using ImageReducer.Batch.Files;
 
@@ -279,6 +280,12 @@ internal sealed partial class MainWindow
                 Background = Brushes.Transparent, BorderBrush = _colors.Line, BorderThickness = new Thickness(0, 0, 0, 1)
             };
             Put(columns, AttachSourceFileMenu(row, this, file.Path, () => DeleteSourceFileAsync(file)), 5);
+            row.DoubleTapped += async (_, args) =>
+            {
+                if (args.Source is Visual source && source.FindAncestorOfType<Button>(includeSelf: true) is not null) return;
+                args.Handled = true;
+                await PreviewOutputAsync(file);
+            };
             return row;
         });
         var applyingFilter = false;

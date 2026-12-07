@@ -221,7 +221,8 @@ struct Settings {
     std::string resolution, format, privacy, filter;
     unsigned width, height;
     double megapixel;
-    bool requireLimits, force, lossy, pngLossy, preserve, strict, thumbnail, archive, fullVerification, fastSavingsEstimate;
+    int minimumPixelReduction;
+    bool requireLimits, minimumPixelReductionEnabled, force, lossy, pngLossy, preserve, strict, thumbnail, archive, fullVerification, fastSavingsEstimate;
     double originalSavings, savingsEstimateMargin;
     std::optional<double> fullSavings;
     Encoding encoding;
@@ -229,7 +230,8 @@ struct Settings {
         : resolution(p.value("resolution",std::string("keep"))), format(p.value("outputFormat",std::string("original"))),
           privacy(p.value("privacy",std::string("none"))), filter(p.value("filter",std::string("lanczos3"))),
           width(limit<unsigned>(p,"widthLimit")), height(limit<unsigned>(p,"heightLimit")), megapixel(limit<double>(p,"megapixelLimit")),
-          requireLimits(p.value("requireLimits",false)), force(p.value("forceFormat",false)),
+          minimumPixelReduction(p.value("minimumPixelReduction",20)), requireLimits(p.value("requireLimits",false)),
+          minimumPixelReductionEnabled(p.value("minimumPixelReductionEnabled",false)), force(p.value("forceFormat",false)),
           lossy(p.value("allowLossyFullJxl",false)), pngLossy(p.value("allowLossyPngJxl",false)), preserve(p.value("preserveMetadata",true)),
           strict(p.value("coverage",std::string("strict")) == "strict"), thumbnail(p.value("preserveThumbnail",true)),
           archive(p.value("archiveMotion",false)), fullVerification(p.value("fullVerification",true)),
@@ -240,6 +242,7 @@ struct Settings {
           encoding{p.value("jpegQuality",92),p.value("webpQuality",90),p.value("jxlQuality",90),
           p.value("jxlEffort",7),p.value("progressive",false),p.value("optimizeHuffman",true),p.value("subsampling",std::string("444")) == "420"} {
         require(resolution == "keep" || resolution == "resize","Unknown resolution setting");
+        require(minimumPixelReduction >= 0 && minimumPixelReduction <= 100,"Invalid pixel count reduction percentage");
         require(format == "original" || format == "jpeg" || format == "jxl","Unknown output format");
         require(privacy == "none" || privacy == "gps" || privacy == "all","Unknown metadata privacy setting");
         require(filter == "lanczos3" || filter == "bilinear" || filter == "box","Unknown resampling filter");
@@ -248,6 +251,10 @@ struct Settings {
     }
     Dimensions target(Dimensions source) const {
         return resolution == "resize" ? limitedDimensions(source,width,height,megapixel) : source;
+    }
+    bool meetsPixelReduction(Dimensions source, Dimensions resized) const {
+        return requireLimits || !minimumPixelReductionEnabled ||
+            std::uint64_t(resized.width) * resized.height * 100 < std::uint64_t(source.width) * source.height * (100 - minimumPixelReduction);
     }
 private:
     static double percentage(const Json& p,const char* key,double fallback) {
@@ -301,7 +308,7 @@ Json inspection(const Info& info,const Settings& settings) {
         {"warnings",std::move(warnings)}};
 }
 
-struct PreparedMetadata { Metadata metadata; bool loss = false; };
+struct PreparedMetadata { Metadata metadata; bool loss = false; bool densityPreserved = true; };
 PreparedMetadata outputMetadata(const Info& original,const Image& image,const std::string& target,const Settings& settings,const Stop& stop) {
     if (!settings.preserve) return {};
     if (settings.privacy != "none") {
@@ -327,7 +334,9 @@ PreparedMetadata outputMetadata(const Info& original,const Image& image,const st
         catch (const std::exception&) { loss = true; }
     }
     loss |= adjustMetadata(m,image.size,settings.thumbnail,thumb);
-    return {std::move(m),loss};
+    const bool densityPreserved = !m.pixelsPerMetre ||
+        preserveExifDensity(m.exif,*m.pixelsPerMetre,original.orientation >= 5 && original.orientation <= 8);
+    return {std::move(m),loss || !densityPreserved,densityPreserved};
 }
 bool metadataSame(const Metadata& expected,const Metadata& actual) {
     return expected.exif == actual.exif && expected.xmp == actual.xmp && expected.iptc == actual.iptc && !actual.uncertain;
@@ -514,6 +523,9 @@ public:
                 }
                 const auto& processed = transformed ? *transformed : input;
                 auto prepared = outputMetadata(info,processed,format,settings_,stop_);
+                constexpr auto densityWarning = "PNG pixel density could not be preserved in the EXIF resolution fields.";
+                if (!prepared.densityPreserved && std::ranges::find(warnings_,densityWarning) == warnings_.end())
+                    warnings_.emplace_back(densityWarning);
                 if (resized && format == "jxl" && skipEstimatedResize(info,original.size(),processed,prepared.metadata))
                     return;
                 auto bytes = encode(processed,format,settings_.encoding,lossless,prepared.metadata,stop_);
@@ -562,7 +574,11 @@ public:
         }
         const bool comparePng = info.format == "png" && settings_.pngLossy && !info.pngLosslessOnly() &&
             fullResolutionEligible && !candidates_.empty(); // The verified full-resolution lossless result is the baseline.
-        if (needsResize && !info.pngLosslessOnly()) emit("resized",false,true);
+        if (needsResize && !info.pngLosslessOnly()) {
+            if (settings_.meetsPixelReduction(display,target)) emit("resized",false,true);
+            else warnings_.push_back("Resizing skipped because the pixel count would not drop by more than " +
+                std::to_string(settings_.minimumPixelReduction) + "%.");
+        }
         const bool compareOther = info.format != "png" && settings_.lossy && settings_.resolution == "keep";
         if ((comparePng || compareOther) && format == "jxl" && settings_.encoding.jxlQuality < 100)
             emit("fullLossy",false,false);

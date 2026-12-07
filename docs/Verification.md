@@ -6,9 +6,9 @@ The release target is Windows 10 22H2 x64 and Windows 11 x64. The desktop and in
 
 | Check | Coverage |
 |---|---|
-| Managed decisions | Exact savings boundaries, independently enabled savings goals, older profiles, required formats and resolution, metadata loss policy, Motion Photo archives, and separate full-resolution JPEG XL and PNG lossy permissions. |
-| Windows desktop UI | Light and dark themes, accent controls, source selection under filtering, resize warnings, compact rule controls, review approval and cancellation, and the bundled license viewer. |
-| Managed worker integration | Real codec candidates, read-only Review and Compare, early approval for the checked selection, file status and statistics, worker CPU limits, cancellation and staging cleanup. |
+| Managed decisions | Exact savings boundaries, independently enabled savings goals, the strict pixel count threshold, required limits overriding that threshold, older profiles, required formats, metadata loss policy, Motion Photo archives, and separate full-resolution JPEG XL and PNG lossy permissions. |
+| Windows desktop UI | Light and dark themes, accent controls, source selection under filtering, double-click Compare, lossless and rejection labels, pixel threshold control states, resize warnings, compact rule controls, review approval and cancellation, and the bundled license viewer. |
+| Managed worker integration | Real codec candidates, read-only Review and Compare, consistent pixel threshold decisions through publication, exact PNG density readback in JPEG XL EXIF, protection when EXIF and PNG densities conflict, early approval for checked files, file status and statistics, worker CPU limits, cancellation and staging cleanup. |
 | Worker fault injection | Isolated retry, repeated failure, continuation on healthy files and cancellation of an unresponsive worker. |
 | File safety | Unchanged copies, source identity changes, collisions and run-wide choices, companion groups, same-path replacement, direct destination staging, NTFS named-stream exclusion and startup recovery. |
 | Native codec regression | Supported still formats, animation, byte-for-byte reconstruction, transparency and precision, ICC, orientation, metadata, privacy, corruption and bounded inspection. The HEIF/AVIF suite adds container-specific alpha, metadata and sequence fixtures. |

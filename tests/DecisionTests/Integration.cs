@@ -41,6 +41,7 @@ internal static class Integration
             Check(File.Exists(it.SourcePreview) && File.Exists(it.OutputPreview), "Two sample PNGs: " + it.Decision);
             Check(it.SourceImage == new SampleImageInfo("jpeg", 64, 48) && it.OutputImage == new SampleImageInfo("jxl", 64, 48),
                 "Sample facts should describe the encoded file, including its actual format.");
+            Check(it.OutputIsLossless && !it.AlternativeIsLossless, "The verified reversible winner must be marked lossless.");
             preview = it.OutputPreview!;
             fullPreviewDigest = SHA256.HashData(File.ReadAllBytes(preview));
             sampleBytes = it.OutputBytes;
@@ -58,6 +59,8 @@ internal static class Integration
         catch (InvalidOperationException) { }
         var restore = copy with { Sources = [output.Destination!], OutputFolder = Path.Combine(fixture.Path, "restored") };
         var jpegPlan = await engine.ScanAsync(restore, archive with { OutputFormat = "jpeg" }, null, default);
+        using (var sample = await engine.SampleAsync(jpegPlan, [output.Destination!], null, default))
+            Check(sample.Items.Single().OutputIsLossless, "Verified JPEG restoration must be marked lossless.");
         var restored = (await engine.RunAsync(jpegPlan, true, null, default)).Rows.Single();
         Check(restored.Outcome == "Published" && File.ReadAllBytes(restored.Destination!).SequenceEqual(Jpeg), "Byte-exact JPEG round trip: " + restored.Reason);
         var optional = archive with { Resolution = "resize", WidthLimit = 32, HeightLimit = 32, JxlQuality = 80, OriginalSavings = 0, FullSavings = null };
@@ -71,11 +74,37 @@ internal static class Integration
             Check(it.AlternativeBytes == sampleBytes && File.Exists(it.AlternativePreview), "Full-size alternative bytes or preview missing: " + it.Decision);
             Check(it.OutputImage == new SampleImageInfo("jxl", 32, 24) && it.AlternativeImage == new SampleImageInfo("jxl", 64, 48),
                 "Sample facts must follow the selected and unresized candidates.");
+            Check(!it.OutputIsLossless && it.AlternativeIsLossless, "The lossless flag must follow the displayed candidate.");
             alternativePreview = it.AlternativePreview!;
             Check(fullPreviewDigest.SequenceEqual(SHA256.HashData(File.ReadAllBytes(alternativePreview))), "Alternative preview differs from the full-size output.");
             Check(!Directory.Exists(optionalSettings.OutputFolder), "Sample with alternative wrote to destination.");
         }
         Check(!File.Exists(alternativePreview), "The private alternative preview remained after disposal.");
+        var gatedSettings = optionalSettings with { OutputFolder = Path.Combine(fixture.Path, "pixel-threshold") };
+        var gatedResize = optional with { MinimumPixelReductionEnabled = true, MinimumPixelReduction = 75 };
+        const string pixelThresholdReason = "would not drop by more than 75%";
+        var gatedPlan = await engine.ScanAsync(gatedSettings, gatedResize, null, default);
+        Check(gatedPlan.Rows.Single() is { PlannedWidth: 64, PlannedHeight: 48 } gatedRow &&
+            gatedRow.Reason.Contains("would not reduce the pixel count by more than 75%", StringComparison.Ordinal),
+            "Review must keep full resolution when the resize exactly meets the pixel threshold.");
+        using (var sample = await engine.SampleAsync(gatedPlan, [file], null, default))
+            Check(sample.Items.Single() is { OutputImage: { Width: 64, Height: 48 }, AlternativePreview: null } gatedSample &&
+                gatedSample.Decision.Contains(pixelThresholdReason, StringComparison.Ordinal),
+                "Compare must explain the gated resize and show the full-resolution candidate.");
+        var gatedOutput = (await engine.RunAsync(gatedPlan, true, null, default)).Rows.Single();
+        Check(gatedOutput.Outcome == "Published" && gatedOutput.OutputBytes == sampleBytes &&
+            gatedOutput.Reason.Contains(pixelThresholdReason, StringComparison.Ordinal),
+            "The batch must agree with the Compare preview for the pixel threshold.");
+        foreach (var allowed in new[] { gatedResize with { MinimumPixelReduction = 74 }, gatedResize with { RequireLimits = true } })
+        {
+            var allowedPlan = await engine.ScanForSampleAsync(optionalSettings, allowed, null, default);
+            Check(allowedPlan.Rows.Single() is { PlannedWidth: 32, PlannedHeight: 24 },
+                "Review must plan a resize above the pixel threshold or with required limits.");
+            using var sample = await engine.SampleAsync(allowedPlan, [file], null, default);
+            Check(sample.Items.Single() is { OutputImage: { Width: 32, Height: 24 } } resized &&
+                !resized.Decision.Contains(pixelThresholdReason, StringComparison.Ordinal),
+                "The worker must resize above the pixel threshold or with required limits.");
+        }
         foreach (var (profile, expected) in new[]
         {
             (archive with { AllowLossyFullJxl = true, JxlQuality = 90 }, true),
@@ -306,6 +335,7 @@ internal static class Integration
             var item = sample.Items.Single();
             Check(File.Exists(item.SourcePreview) && item.OutputPreview == item.SourcePreview && item.AlternativePreview is null,
                 "Unchanged transfer preview must show the original on both sides.");
+            Check(!item.OutputIsLossless, "An unchanged original must not be labeled as a lossless conversion.");
         }
         var copied = await engine.RunAsync(plan, true, null, default);
         Check(copied.Rows.Count == 2 && copied.Rows.All(r => r.Outcome == "Published") &&

@@ -89,12 +89,6 @@ internal sealed partial class MainWindow
                     else Change(_profile with { TransferOtherFiles = value == "transfer" });
                 }, transfer, skip);
         }
-        var policies = new WrapPanel
-        {
-            ItemSpacing = 16, LineSpacing = 2,
-            Children = { CompactField(T("Other image formats"), otherImages), CompactField(T("Other files"), otherFiles) }
-        };
-        content.Children.Add(policies);
         var fixExtensions = Check(T("Fix mismatched file extensions"), _fixMismatchedExtensions, value =>
         {
             _fixMismatchedExtensions = value;
@@ -103,11 +97,15 @@ internal sealed partial class MainWindow
             _ = PersistAsync();
         });
         SetHelp(fixExtensions, T("Use the detected extension when keeping a JPEG, PNG, WebP or JPEG XL image in its original format."));
-        var options = new WrapPanel { ItemSpacing = 20, LineSpacing = 4, Children = { fixExtensions } };
-        content.Children.Add(options);
+        var policies = new WrapPanel
+        {
+            ItemSpacing = 16, LineSpacing = 2,
+            Children = { CompactField(T("Other image formats"), otherImages), CompactField(T("Other files"), otherFiles), fixExtensions }
+        };
+        content.Children.Add(policies);
 
         if (_mode != "copy")
-            options.Children.Add(Check(T("Remove folders emptied by the run"), _removeFolders, value => _removeFolders = value));
+            content.Children.Add(Check(T("Remove folders emptied by the run"), _removeFolders, value => _removeFolders = value));
 
         var panel = WorkspacePanel(T("Destination"), "folder", content, _fileHandlingExpanded, expanded =>
         {
@@ -303,9 +301,36 @@ internal sealed partial class MainWindow
         var dimensions = Across(Stack(3, Text(T("Max. width (px)"), 12, muted: true), width),
             Stack(3, Text(T("Max. height (px)"), 12, muted: true), height), "*,*");
         dimensions.ColumnSpacing = 10;
-        var require = Check(T("Require these resolution limits"), _profile.RequireLimits, value => Change(_profile with { RequireLimits = value }));
+        var minimum = Number(T("Minimum pixel count reduction (%)"), _profile.MinimumPixelReduction, 0, 100, value =>
+            Change(_profile with { MinimumPixelReduction = (int)value }));
+        minimum.Width = 58;
+        var reduction = Check(T("Only if pixel count drops by more than"), _profile.MinimumPixelReductionEnabled, enabled =>
+        {
+            minimum.IsEnabled = enabled && !_profile.RequireLimits;
+            Change(_profile with { MinimumPixelReductionEnabled = enabled });
+        });
+
+        void UpdateReductionAvailability(bool required)
+        {
+            reduction.IsEnabled = !required;
+            minimum.IsEnabled = !required && reduction.IsChecked == true;
+            var help = T(required ? "Required resolution limits take precedence over the pixel count threshold." :
+                "Compare total pixels before and after the planned resize. At 20%, the result must have fewer than 80% of the original pixels.");
+            SetHelp(reduction, help, showOnDisabled: true);
+            SetHelp(minimum, help, showOnDisabled: true);
+        }
+
+        var require = Check(T("Require these resolution limits"), _profile.RequireLimits, value =>
+        {
+            UpdateReductionAvailability(value);
+            Change(_profile with { RequireLimits = value });
+        });
+        UpdateReductionAvailability(_profile.RequireLimits);
         SetHelp(require, T("An eligible output must fit the limits even if it misses the size savings goals. If none fits, the file is skipped."));
-        return Stack(2, boundingBox, dimensions, Row(7, megapixelLimit, pixels, Text("MP", 12, muted: true)), require);
+        var threshold = Across(reduction, Row(6, minimum, Text("%", 12, muted: true)));
+        threshold.ColumnSpacing = 7;
+        threshold.HorizontalAlignment = HorizontalAlignment.Left;
+        return Stack(2, boundingBox, dimensions, Row(7, megapixelLimit, pixels, Text("MP", 12, muted: true)), require, threshold);
     }
 
     private Control BuildJxlQuality(Action updateLossyAvailability)
@@ -575,6 +600,7 @@ internal sealed partial class MainWindow
             if (_profile.MegapixelLimit is double mp) resolution.Add(F("{0:0.###} MP", mp));
             if (resolution.Count == 0) resolution.Add(T("Choose a resize limit"));
             else if (_profile.RequireLimits) resolution.Add(T("Required"));
+            else if (_profile.EffectiveMinimumPixelReduction is int minimum) resolution.Add(F("Pixel reduction >{0}%", minimum));
         }
         var policy = _profile.MetadataLoss switch
         {

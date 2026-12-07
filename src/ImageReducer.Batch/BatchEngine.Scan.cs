@@ -211,6 +211,9 @@ public sealed partial class BatchEngine
                         if (png && profile.OutputFormat != "jxl") reason += " Select JPEG XL to convert a PNG.";
                         if (!byteOnly && converted != null && profile.CanCompareLossyPng(inspection))
                             reason += $" Full-resolution lossy JPEG XL is eligible below {profile.PngLossyJxlPercent}% of the lossless JPEG XL size.";
+                        if (!byteOnly && !inspection.PngLosslessOnly && profile.EffectiveMinimumPixelReduction is int pixelReduction &&
+                            width == plannedWidth && height == plannedHeight && !Decisions.Fits(width, height, profile))
+                            reason += $" Resizing would not reduce the pixel count by more than {pixelReduction}%.";
                         if (inspection.Alpha && profile.OutputFormat == "jpeg") reason += " JPEG requires fully opaque pixels.";
                         if (inspection.Motion && profile.ArchiveMotion) reason += " Motion playback from JXL requires JPEG reconstruction.";
                         if (inspection.Warnings.Length > 0) reason += " " + string.Join(" ", inspection.Warnings);

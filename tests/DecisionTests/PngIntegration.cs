@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using ImageReducer.Batch;
 using ImageReducer.Batch.Files;
 
@@ -84,7 +85,8 @@ internal static class PngIntegration
             Check(rejected.Outcome == "Failed" && File.Exists(late) && !File.Exists(Path.ChangeExtension(late, ".png")),
                 "A late companion must stop an approved rename.");
         }
-        Console.WriteLine("PNG conversion, Review, extension correction, collision decisions and companion protection passed.");
+        await VerifyDensityAsync(root, engine, encode);
+        Console.WriteLine("PNG conversion, DPI preservation, Review, extension correction, collision decisions and companion protection passed.");
 
         async Task<string> Fixture(string name)
         {
@@ -95,6 +97,76 @@ internal static class PngIntegration
 
         async Task<BatchReport> Run(BatchSettings settings) =>
             await engine.RunAsync(await engine.ScanAsync(settings, unchanged, null, default), true, null, default);
+    }
+
+    private static async Task VerifyDensityAsync(string root, BatchEngine engine, ProcessingProfile profile)
+    {
+        const string density = "000000097048597300000ec300002e2301a15c1d68"; // 3779 × 11811 pixels/metre
+        const string rotatedArtist = "000000326558496649492a000800000002001201030001000000060000003b0102000c00000026000000000000004450492066697874757265007fe1e437";
+        const string conflictingExif = "000000426558496649492a000800000003001a01050001000000320000001b010500010000003a00000028010300010000000200000000000000480000000100000048000000010000005b8e9f63";
+        var rotated = await WritePng("density.png", density + rotatedArtist);
+        var settings = new BatchSettings { Mode = "inplace", Sources = [rotated], PreventSleep = false };
+        var plan = await engine.ScanAsync(settings, profile, null, default);
+        using (var sample = await engine.SampleAsync(plan, [rotated], null, default))
+            Check(sample.Items.Single() is { OutputIsLossless: true, OutputImage: { Width: 48, Height: 64 } },
+                "PNG density and an existing EXIF directory must survive strict in-place conversion.");
+
+        if (OperatingSystem.IsWindows())
+        {
+            var converted = (await engine.RunAsync(plan, true, null, default)).Rows.Single();
+            Check(converted is { Outcome: "Published", SourceDisposed: true, Destination: not null } && !File.Exists(rotated),
+                "A verified DPI-preserving replacement must publish in place: " + converted.Reason);
+            CheckDensityExif(File.ReadAllBytes(converted.Destination!));
+        }
+
+        var conflict = await WritePng("conflicting-density.png", density + conflictingExif);
+        var conflictPlan = await engine.ScanForSampleAsync(settings with { Sources = [conflict] }, profile, null, default);
+        using (var sample = await engine.SampleAsync(conflictPlan, [conflict], null, default))
+            Check(sample.Items.Single() is { OutputBytes: 0 } rejected &&
+                rejected.Decision.Contains("PNG pixel density could not be preserved", StringComparison.Ordinal),
+                "Strict conversion must report conflicting resolution values and reject replacement.");
+
+        async Task<string> WritePng(string name, string chunks)
+        {
+            var path = Path.Combine(root, name);
+            await File.WriteAllBytesAsync(path, [.. Pixels[..33], .. Convert.FromHexString(chunks), .. Pixels[33..]]);
+            return path;
+        }
+    }
+
+    private static void CheckDensityExif(byte[] jxl)
+    {
+        byte[]? exif = null;
+        for (int offset = 0; offset + 8 <= jxl.Length;)
+        {
+            int length = BinaryPrimitives.ReadInt32BigEndian(jxl.AsSpan(offset));
+            if (length < 8 || length > jxl.Length - offset) break;
+            if (jxl.AsSpan(offset + 4, 4).SequenceEqual("Exif"u8))
+            {
+                int tiffOffset = BinaryPrimitives.ReadInt32BigEndian(jxl.AsSpan(offset + 8));
+                exif = jxl.AsSpan(offset + 12 + tiffOffset, length - 12 - tiffOffset).ToArray();
+                break;
+            }
+            offset += length;
+        }
+        Check(exif is not null && exif.AsSpan(0, 4).SequenceEqual("II*\0"u8), "JPEG XL must contain the EXIF TIFF payload.");
+        int ifd = Long(4);
+        var entries = Enumerable.Range(0, Short(ifd)).Select(index => ifd + 2 + index * 12)
+            .ToDictionary(Short, entry => entry);
+        Check(Short(entries[0x0112] + 8) == 1 && Short(entries[0x0128] + 8) == 3, "Expected normalized orientation and pixels per centimetre.");
+        var artist = entries[0x013b];
+        Check(exif!.AsSpan(Long(artist + 8), Long(artist + 4)).SequenceEqual("DPI fixture\0"u8), "The existing EXIF artist field was lost.");
+        Check(Rational(0x011a) == (11811, 100) && Rational(0x011b) == (3779, 100), "EXIF pixel densities must be exact and follow the rotated axes.");
+
+        ushort Short(int offset) => BinaryPrimitives.ReadUInt16LittleEndian(exif.AsSpan(offset));
+        int Long(int offset) => BinaryPrimitives.ReadInt32LittleEndian(exif.AsSpan(offset));
+        (int Numerator, int Denominator) Rational(ushort tag)
+        {
+            var entry = entries[tag];
+            Check(Short(entry + 2) == 5 && Long(entry + 4) == 1, "EXIF density must be stored as one rational.");
+            var offset = Long(entry + 8);
+            return (Long(offset), Long(offset + 4));
+        }
     }
 
     private static void Check(bool condition, string message)

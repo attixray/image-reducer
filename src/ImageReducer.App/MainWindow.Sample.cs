@@ -14,12 +14,16 @@ internal sealed partial class MainWindow
 {
     private bool _previewOpen;
 
-    private string? PreviewSource => !_inventoryLoading && !_recovering && !_deletingSource &&
-        _focusedSourceFile is { } file && IsConvertible(file) ? file.Path : null;
+    private string? PreviewSource => PreviewPath(_focusedSourceFile);
 
-    private async Task PreviewSelectedOutputAsync()
+    private string? PreviewPath(SourceFile? file) => !_inventoryLoading && !_recovering && !_deletingSource &&
+        file is not null && IsConvertible(file) ? file.Path : null;
+
+    private Task PreviewSelectedOutputAsync() => PreviewOutputAsync(_focusedSourceFile);
+
+    private async Task PreviewOutputAsync(SourceFile? file)
     {
-        if (_previewOpen || PreviewSource is not { } path) return;
+        if (_previewOpen || PreviewPath(file) is not { } path) return;
         _previewOpen = true;
         try
         {
@@ -86,14 +90,18 @@ internal sealed partial class MainWindow
                 samples = await _engine.SampleAsync(plan, [path], progress, cancel.Token);
                 if (!closed && !cancel.IsCancellationRequested)
                 {
-                    if (samples.Items.Count == 0) view.ShowIssue(T("This file has no eligible output under the current rules."));
+                    if (samples.Items.Count == 0)
+                    {
+                        var reason = plan.Rows.FirstOrDefault(row => PathComparer.Equals(row.Path, path))?.Reason;
+                        view.ShowIssue(T("No eligible output"), T(reason ?? "This file has no eligible output under the current rules."));
+                    }
                     else view.Complete(samples.Items.Single());
                 }
             }
             catch (OperationCanceledException) when (cancel.IsCancellationRequested) { }
             catch (Exception exception)
             {
-                if (!closed && !cancel.IsCancellationRequested) view.ShowIssue(F("Preview failed. {0}", exception.Message));
+                if (!closed && !cancel.IsCancellationRequested) view.ShowIssue(T("Preview unavailable"), F("Preview failed. {0}", exception.Message));
             }
             loading = false;
             if (!closed && cancel.IsCancellationRequested)
@@ -114,7 +122,7 @@ internal sealed partial class MainWindow
         }
     }
 
-    private (Action<BatchProgress> Report, Action Cancel, Action<SampleItem> Complete, Action<string> ShowIssue, Action Release)
+    private (Action<BatchProgress> Report, Action Cancel, Action<SampleItem> Complete, Action<string, string> ShowIssue, Action Release)
         BuildSampleView(Window window, Button cancel, string path, string profileName)
     {
         SampleItem? item = null;
@@ -147,7 +155,8 @@ internal sealed partial class MainWindow
             Background = _colors.Lime, Padding = new Thickness(7, 3), CornerRadius = new CornerRadius(4),
             Child = badgeLabel, MaxWidth = 142, VerticalAlignment = VerticalAlignment.Center, IsVisible = false
         };
-        var outputBadgeSlot = new Panel { Children = { outputBadge } };
+        (SampleImageInfo Image, bool Lossless)? displayedOutput = null;
+        double compareWidth = window.Width;
         var sourceZoom = PreviewText("", 12);
         var resultZoom = PreviewText("", 12);
         foreach (var label in new[] { sourceZoom, resultZoom })
@@ -155,7 +164,14 @@ internal sealed partial class MainWindow
         var sourceFacts = PreviewText("—", 12, muted: true);
         var resultFacts = PreviewText("—", 12, muted: true);
         var sourceStatus = PreviewText(T("Preview unavailable"), 12, muted: true, wrap: true);
-        var resultStatus = PreviewText(T("Waiting for the original…"), 12, muted: true, wrap: true);
+        var resultStatus = PreviewText(T("Waiting for the original…"), 14, FontWeight.SemiBold, wrap: true);
+        var resultDetail = PreviewText("", 12, muted: true, wrap: true);
+        resultStatus.TextAlignment = resultDetail.TextAlignment = TextAlignment.Center;
+        resultDetail.IsVisible = false;
+        var resultNotice = Scroll(Stack(6, resultStatus, resultDetail));
+        resultNotice.MaxWidth = 460;
+        resultNotice.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
+        resultNotice.AllowAutoHide = false;
         var sourceStage = PreviewText(T("Scanning sources"), 12, muted: true, wrap: true);
         var resultStage = PreviewText(T("Processing output candidates"), 12, muted: true, wrap: true);
         var sourceBusy = PreviewActivity(sourceStage);
@@ -323,6 +339,23 @@ internal sealed partial class MainWindow
         source.WheelZoomRequested += WheelZoom;
         result.WheelZoomRequested += WheelZoom;
 
+        void UpdateOutputBadge()
+        {
+            bool compact = compareWidth < 480;
+            if (displayedOutput is not { } output || (compact && !output.Lossless))
+            {
+                outputBadge.IsVisible = false;
+                return;
+            }
+
+            var format = ImageFormatName(output.Image.Format);
+            var caption = IsResizedPreview(item?.SourceImage, output.Image) ? F("Resized {0}", format) : format;
+            if (output.Lossless) caption = compact ? T("Lossless") : F("Lossless {0}", format);
+            badgeLabel.Text = caption.ToUpper(System.Globalization.CultureInfo.CurrentCulture);
+            ToolTip.SetTip(outputBadge, badgeLabel.Text);
+            outputBadge.IsVisible = true;
+        }
+
         void ShowResult(bool showAlternative)
         {
             if (item is null) return;
@@ -330,25 +363,13 @@ internal sealed partial class MainWindow
             ToolTip.SetTip(resultTitle, resultTitle.Text);
             var bytes = showAlternative ? item.AlternativeBytes.GetValueOrDefault() : item.OutputBytes;
             var image = showAlternative ? item.AlternativeImage : item.OutputImage;
-            outputBadge.IsVisible = bytes > 0 && image is not null;
-            if (image is not null)
-            {
-                var format = ImageFormatName(image.Format);
-                badgeLabel.Text = (IsResizedPreview(item.SourceImage, image) ? F("Resized {0}", format) : format)
-                    .ToUpper(System.Globalization.CultureInfo.CurrentCulture);
-                ToolTip.SetTip(outputBadge, badgeLabel.Text);
-            }
-            if (bytes > 0)
-                SetPreviewFacts(resultFacts, image, bytes,
-                    Difference(item.SourceBytes, bytes));
-            else
-            {
-                resultFacts.Text = T("No eligible output");
-                ToolTip.SetTip(resultFacts, resultFacts.Text);
-            }
+            displayedOutput = bytes > 0 && image is not null
+                ? (image, showAlternative ? item.AlternativeIsLossless : item.OutputIsLossless) : null;
+            UpdateOutputBadge();
+            SetPreviewFacts(resultFacts, image, bytes, Difference(item.SourceBytes, bytes));
             var bitmap = showAlternative ? alternativeBitmap : outputBitmap;
             result.SetBitmap(bitmap);
-            resultStatus.IsVisible = bitmap is null;
+            resultNotice.IsVisible = bitmap is null;
             resultActual.IsEnabled = bitmap is not null;
             UpdateZoom();
         }
@@ -386,7 +407,7 @@ internal sealed partial class MainWindow
 
         var compare = Across(
             PreviewCard(sourceTitle, sourceName, Row(7, sourceZoom, sourceActual), sourceFacts, source, sourceStatus, sourceBusy, sourceActions),
-            PreviewCard(resultTitle, outputBadgeSlot, Row(7, resultZoom, resultActual), resultFacts, result, resultStatus, resultBusy), "*,*");
+            PreviewCard(resultTitle, outputBadge, Row(7, resultZoom, resultActual), resultFacts, result, resultNotice, resultBusy), "*,*");
         var frame = new Grid { RowDefinitions = new RowDefinitions("Auto,*") };
         Put(frame, toolbar);
         Put(frame, compare, 0, 1);
@@ -398,6 +419,8 @@ internal sealed partial class MainWindow
         AutomationProperties.SetHeadingLevel(decisionTitle, 2);
         var note = Hint("");
         var notes = Scroll(note);
+        notes.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
+        notes.AllowAutoHide = false;
         var decision = Stack(1, decisionTitle, notes);
         decision.VerticalAlignment = VerticalAlignment.Center;
         decision.IsVisible = false;
@@ -437,12 +460,13 @@ internal sealed partial class MainWindow
             bool narrow = width < 670;
             compareHints.IsVisible = !narrow;
             openCaption.IsVisible = revealCaption.IsVisible = width >= 900;
-            outputBadgeSlot.IsVisible = width >= 480;
-            outputBadge.MaxWidth = narrow ? 92 : 142;
-            frameBand.Padding = narrow ? new Thickness(12, 3.5, 12, 9) : new Thickness(18, 4, 18, 10);
+            compareWidth = width;
+            outputBadge.MaxWidth = narrow ? 116 : 142;
+            UpdateOutputBadge();
+            frameBand.Padding = new Thickness(WorkspaceInset, narrow ? 3.5 : 4, WorkspaceInset, narrow ? 9 : 10);
             frame.RowSpacing = narrow ? 3 : 4.5;
             compare.ColumnSpacing = narrow ? 8 : 12;
-            footerBand.Padding = narrow ? new Thickness(12, 4) : new Thickness(18, 7);
+            footerBand.Padding = new Thickness(WorkspaceInset, narrow ? 4 : 7);
             inspect.MaxWidth = narrow ? Math.Clamp(width - 194, 160, 320) : 320;
 
             Grid.SetRow(decision, narrow ? 1 : 0);
@@ -454,7 +478,7 @@ internal sealed partial class MainWindow
             Grid.SetColumnSpan(footerAction, narrow ? 2 : 1);
             decision.Margin = narrow ? new Thickness(0, 4, 0, 0) : default;
             metric.Margin = narrow ? new Thickness(0, 4, 0, 0) : default;
-            notes.MaxHeight = height < 540 ? 29 : 43;
+            notes.MaxHeight = height / 4;
         }
 
         window.SizeChanged += (_, args) => UpdateDensity(args.NewSize.Width, args.NewSize.Height);
@@ -465,7 +489,7 @@ internal sealed partial class MainWindow
         window.Closing += CloseInspection;
         window.Content = root;
         UpdateZoom();
-        return (Report, () => SetDecisionNote(T("Canceling…")), Complete, Finish, ReleasePreviews);
+        return (Report, () => SetDecisionNote(T("Canceling…")), Complete, ShowIssue, ReleasePreviews);
 
         void SetDecisionNote(string message)
         {
@@ -491,7 +515,7 @@ internal sealed partial class MainWindow
             sourceBusy.IsVisible = false;
             sourceStatus.Text = T("Preview unavailable");
             sourceStatus.IsVisible = sourceBitmap is null;
-            resultStatus.IsVisible = false;
+            resultNotice.IsVisible = false;
             resultStage.Text = T(stage);
             resultBusy.IsVisible = true;
         }
@@ -524,15 +548,22 @@ internal sealed partial class MainWindow
             }
         }
 
-        void Finish(string message)
+        void Finish()
         {
             sourceBusy.IsVisible = resultBusy.IsVisible = false;
-            sourceStatus.Text = resultStatus.Text = T("Preview unavailable");
+            sourceStatus.Text = T("Preview unavailable");
             sourceStatus.IsVisible = sourceBitmap is null;
-            resultStatus.IsVisible = outputBitmap is null;
-            SetDecisionNote(message);
             cancel.IsVisible = false;
             close.IsVisible = true;
+        }
+
+        void ShowIssue(string title, string message)
+        {
+            resultStatus.Text = title;
+            resultDetail.Text = message;
+            resultDetail.IsVisible = true;
+            resultNotice.IsVisible = true;
+            Finish();
         }
 
         void Complete(SampleItem completed)
@@ -540,13 +571,18 @@ internal sealed partial class MainWindow
             item = completed;
             SetOriginal(item.SourcePreview);
             SetPreviewFacts(sourceFacts, item.SourceImage, item.SourceBytes);
-            decisionTitle.Text = T(item.OutputBytes <= 0 ? "No eligible output" :
-                IsResizedPreview(item.SourceImage, item.OutputImage) ? "Resized output selected" :
+            if (item.OutputBytes <= 0)
+            {
+                ShowIssue(T("No eligible output"), T(item.Decision));
+                return;
+            }
+
+            decisionTitle.Text = T(IsResizedPreview(item.SourceImage, item.OutputImage) ? "Resized output selected" :
                 PathComparer.Equals(item.SourcePreview, item.OutputPreview) && item.SourcePreview is not null
                     ? "Original selected" : "Full-resolution output selected");
             decisionTitle.IsVisible = true;
             var savings = item.SourceBytes - item.OutputBytes;
-            metric.IsVisible = item.OutputBytes > 0 && savings > 0;
+            metric.IsVisible = savings > 0;
             if (metric.IsVisible) metricValue.Text = FormatBytes(savings);
             outputBitmap = PathComparer.Equals(item.OutputPreview, item.SourcePreview) ? sourceBitmap : LoadPreview(item.OutputPreview);
             // Decode the alternative before enabling the hold button so pointer and key releases stay immediate.
@@ -560,8 +596,10 @@ internal sealed partial class MainWindow
             ToolTip.SetTip(inspect, help);
             AutomationProperties.SetHelpText(inspect, help);
 
+            resultStatus.Text = T("Preview unavailable");
             ShowResult(false);
-            Finish(item.Decision);
+            SetDecisionNote(item.Decision);
+            Finish();
         }
 
         void ReleasePreviews()
@@ -655,7 +693,7 @@ internal sealed partial class MainWindow
             overlay.HorizontalAlignment = HorizontalAlignment.Center;
             overlay.VerticalAlignment = VerticalAlignment.Center;
             overlay.Margin = new Thickness(12);
-            overlay.IsHitTestVisible = false;
+            overlay.IsHitTestVisible = overlay is ScrollViewer;
         }
         Put(content, crop, 0, 1);
         Put(content, new Border { Child = metrics, Padding = new Thickness(10, 4), MinHeight = 33 }, 0, 2);

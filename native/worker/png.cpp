@@ -161,7 +161,7 @@ Info inspectPng(ByteView data, std::uint64_t totalBytes) {
         (bitDepth == 8 || (bitDepth == 16 && !info.pngIndexed) || (lowDepth && (colorType == 0 || info.pngIndexed))) &&
         data[26] == 0 && data[27] == 0 && data[28] <= 1,"Unsupported PNG IHDR values");
     auto& metadata = info.metadata;
-    bool imageData = false, ended = false, srgb = false, haveChroma = false, haveIcc = false, unsupportedColor = false;
+    bool imageData = false, ended = false, srgb = false, haveChroma = false, haveIcc = false, haveDensity = false, unsupportedColor = false;
     std::optional<double> gamma;
     std::array<double,8> chroma{0.3127,0.3290,0.6400,0.3300,0.3000,0.6000,0.1500,0.0600};
     for (std::size_t offset = 8; offset + 8 <= data.size();) {
@@ -211,7 +211,12 @@ Info inspectPng(ByteView data, std::uint64_t totalBytes) {
                 if (payload.empty() || payload.size() > metadataLimit || !metadata.exif.empty()) metadata.uncertain = true;
                 else metadata.exif.assign(payload.begin(),payload.end());
             } else if (type == "iTXt") readPngText(payload,metadata);
-            else if (type == "tEXt" || type == "zTXt" || type == "pHYs" || type == "tIME" || type == "sBIT" || type == "bKGD")
+            else if (type == "pHYs") {
+                if (haveDensity || imageData || payload.size() != 9 || payload[8] != 1 || !be32(payload,0) || !be32(payload,4))
+                    metadata.uncertain = true;
+                else metadata.pixelsPerMetre = PixelDensity{be32(payload,0),be32(payload,4)};
+                haveDensity = true;
+            } else if (type == "tEXt" || type == "zTXt" || type == "tIME" || type == "sBIT" || type == "bKGD")
                 metadata.uncertain = true;
             else if (type != "IHDR" && type != "PLTE") metadata.vendor = true;
         }

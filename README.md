@@ -4,7 +4,7 @@ Image Reducer is an open-source Windows app for resizing and converting batches 
 
 **[Download Image Reducer for Windows x64](https://github.com/attixray/image-reducer/releases/latest)** · [Build from source](#build-from-source)
 
-![The Image Reducer workspace with a photo batch, the destination folder, and the active processing rules](docs/images/batch-setup.png)
+![The Image Reducer workspace with a photo batch, destination controls, and an optional pixel count threshold](docs/images/batch-setup.png)
 
 ## Install
 
@@ -19,13 +19,13 @@ Both distributions include the .NET runtime. Public downloads and in-app updates
 
 1. Under **Sources**, use **Add files** or **Add folders** and choose whether to **Include subfolders**. Filter by filename and format. Use **Select all** or **Deselect all** under **Listed** for the matches or under **Not listed** for the remaining files.
 2. Pick a profile under **Processing rules**. Select **Copy** and a destination folder to keep the originals while you try the app.
-3. Select a photo and choose **Compare output quality**. The preview uses the current profile and shows the measured sizes and dimensions for both files. Choose **Fit** for the full images, use **1:1** for pixel inspection, or scroll to zoom and drag to pan. Hold the comparison button beneath the output to see a full-resolution encode when one is available.
+3. Double-click a photo in **Sources** or select it and choose **Compare output quality**. The preview uses the current profile and shows the measured sizes and dimensions for both files. The output pane labels verified lossless conversions and shows the reason when the current rules rule out all outputs. Choose **Fit** for the full images, use **1:1** for pixel inspection, or scroll to zoom and drag to pan. Hold the comparison button beneath the output to see a full-resolution encode when one is available.
 4. Choose **Review and convert…** to open **Review changes** while the selected files are scanned. Review the possible effects and choose **Accept and start conversion** at any time. Approval covers the full checked selection. Already checked files enter conversion first. The remaining files are checked just before conversion in batches of up to 64, keeping related files together.
 5. During the run, you can pause and resume. At the end, open the output folder with **Reveal results in File Explorer** or export a CSV of per-file outcomes, sizes, and reasons.
 
 ### Compare the output
 
-![Compare output quality with linked framing for the original and resized JPEG XL, plus measured sizes and savings](docs/images/compare-output.png)
+![Compare output quality with linked framing, a verified lossless JPEG XL, and measured savings](docs/images/compare-output.png)
 
 ### Review the batch
 
@@ -45,6 +45,8 @@ Both distributions include the .NET runtime. Public downloads and in-app updates
 
 For the default profile, suppose a **1,000 kB JPEG** can become an **820 kB reversible JPEG XL** at full resolution or a **780 kB resized file**. Resizing saves 22% against the original and about 4.9% against the full-resolution option. With both thresholds set to 10%, Image Reducer selects the **820 kB full-resolution file**. The resize would need to be 738 kB or smaller to qualify. If you turn on **Require these resolution limits**, an eligible resize that fits can be selected regardless of savings.
 
+Under **Resolution**, enable **Only if pixel count drops by more than** to gate optional resizing by total pixels. At 20%, the resized image must have fewer than 80% of the original pixels. Required resolution limits override this setting.
+
 You can turn each savings goal on or off, edit its percentage, choose a bounding box or megapixel limit, and save your settings as a profile. **Save as…** starts with the current name and asks before replacing a changed saved profile. For a clean saved or built-in profile, use **… → Duplicate** to start from the first available numbered name. Saving the copy makes it active. Built-in profiles are read-only. Use **… → Reset changes** or reselect the active profile to restore its saved rules after confirmation.
 
 **Fast estimate margin** in **Size savings goals** is off by default. For optional JPEG XL resizing at Effort 6–9, it tries Effort 4 with the same quality and dimensions. If the estimated size exceeds the savings limit plus the margin (15% by default), Image Reducer can keep an eligible full-resolution output. A larger margin gives more candidates a chance at the selected effort. Mandatory resize limits always use the selected effort.
@@ -53,7 +55,7 @@ Resolution and output format are independent. With **Force output format** off, 
 
 Image Reducer reads **JPEG** (`.jpg`, `.jpeg`, `.jpe`, `.jfif`), **JPEG XL** (`.jxl`), **WebP** (`.webp`), **PNG** (`.png`, `.apng`), **HEIC / HEIF** (`.heic`, `.heif`, `.hif`), and **AVIF** (`.avif`). With **Source format**, eligible JPEG, JPEG XL and WebP files can be resized in their existing format. **Resolution** warns if the selection includes image formats that cannot be resized in this mode. A reversible JPEG XL can restore the original JPEG byte for byte. Recognized formats such as camera RAW can be transferred unchanged.
 
-Select **JPEG XL** to convert static PNGs. **Photo Library Optimization** compares a lossy full-resolution encode with the verified lossless JXL and requires it to be strictly smaller than 30% of that file, as well as meeting the profile's savings goals. Indexed, transparent and 16-bit PNGs qualify only for full-resolution lossless output. APNG remains eligible for unchanged transfer, subject to mandatory constraints.
+Select **JPEG XL** to convert static PNGs. With metadata preservation enabled, the app carries valid PNG DPI values into JPEG XL EXIF and verifies them after encoding. **Photo Library Optimization** compares a lossy full-resolution encode with the verified lossless JXL and requires it to be strictly smaller than 30% of that file, as well as meeting the profile's savings goals. Indexed, transparent and 16-bit PNGs qualify only for full-resolution lossless output. APNG remains eligible for unchanged transfer, subject to mandatory constraints.
 
 Static HEIC/HEIF and AVIF can be converted to JPEG XL, with alpha and compatible color profiles preserved. Opaque 8-bit inputs are also eligible for JPEG. Embedded EXIF and XMP follow the active metadata policy. Image sequences, HDR, and files with protected auxiliary images such as depth maps stay in their original format or are skipped when the profile requires an incompatible transformation.
 
@@ -67,7 +69,7 @@ Static HEIC/HEIF and AVIF can be converted to JPEG XL, with alpha and compatible
 
 Copy and Move preserve the relative folder structure. The review includes protected companions such as XMP sidecars and Live Photo videos. Windows chooses whether to recycle or permanently delete verified originals, including when the source is on a network share. If Windows cannot confirm removal, Image Reducer keeps or recovers the source and records the reason. When the Recycle Bin is disabled on a destination drive, overwriting existing outputs requires a separate confirmation once per run. Results distinguish file-size savings from estimated free space, since files in the Recycle Bin still occupy space.
 
-Enable **Destination → Fix mismatched file extensions** to use the detected extension when a supported image stays in its original format. Copy and Move use the corrected name at the destination. In place renames the verified original in its folder. Review lists the possible corrections, and companion groups keep their paired names. **Remember Destination state** in Preferences saves this option for the next launch.
+In **Destination**, enable **Fix mismatched file extensions** beside the file handling choices to use the detected extension when a supported image stays in its original format. Copy and Move use the corrected name at the destination. In place renames the verified original in its folder. Review lists the possible corrections, and companion groups keep their paired names. **Remember Destination state** in Preferences saves this option for the next launch.
 
 Under **Preferences → Workspace**, choose **Appearance mode** (System, Light or Dark) and **Accent color**. Choose **Orange** (the default), Green, Blue, Teal, Purple, Rose, Gray for neutral controls, or **System** to follow the Windows accent color. **Color intensity** offers **High**, **Mid** (the default), and **Low**. Appearance changes preview immediately in Preferences and the workspace. Select **OK** to save them, or close Preferences to restore the saved appearance.
 

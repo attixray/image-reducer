@@ -36,6 +36,7 @@ internal sealed record Candidate
     public bool PrivacyClear { get; init; }
     public string? Preview { get; init; }
     public long Bytes { get; init; }
+    public bool IsLosslessConversion => Verified && Kind is ("reversible" or "restored" or "pixelLossless");
 }
 
 internal sealed record Decision(Candidate? Winner, string Reason);
@@ -57,17 +58,23 @@ internal static class Decisions
             Math.Max(1, (int)Math.Round(i.Width * factor, MidpointRounding.AwayFromZero)),
             Math.Max(1, (int)Math.Round(i.Height * factor, MidpointRounding.AwayFromZero)));
         var best = Quantize(scale);
-        if (Fits(best.Width, best.Height, p)) return best;
-        double low = 0, high = scale;
-        for (int n = 0; n < 52; n++)
+        if (!Fits(best.Width, best.Height, p))
         {
-            double mid = (low + high) / 2;
-            var next = Quantize(mid);
-            if (Fits(next.Width, next.Height, p)) { best = next; low = mid; }
-            else high = mid;
+            double low = 0, high = scale;
+            for (int n = 0; n < 52; n++)
+            {
+                double mid = (low + high) / 2;
+                var next = Quantize(mid);
+                if (Fits(next.Width, next.Height, p)) { best = next; low = mid; }
+                else high = mid;
+            }
         }
-        return best;
+        return MeetsPixelReduction(i, best.Width, best.Height, p) ? best : (i.Width, i.Height);
     }
+
+    private static bool MeetsPixelReduction(ImageInspection source, int width, int height, ProcessingProfile profile) =>
+        profile.EffectiveMinimumPixelReduction is not int percent ||
+        (decimal)width * height * 100 < (decimal)source.Width * source.Height * (100 - percent);
 
     internal static Candidate Original(string path, long size, ImageInspection i, string? preview = null) =>
         new() { Path = path, Format = i.Format, Width = i.Width, Height = i.Height, Kind = "original",
@@ -158,6 +165,8 @@ internal static class Decisions
         if (c.Width > s.Width || c.Height > s.Height) return "Upscaling is disabled.";
         if (c.Kind == "resized" && (p.Resolution != "resize" || Fits(s.Width, s.Height, p) || !Fits(c.Width, c.Height, p)))
             return "The resized candidate does not satisfy the selected limits.";
+        if (c.Kind == "resized" && !MeetsPixelReduction(s, c.Width, c.Height, p))
+            return "The resized candidate does not meet the minimum pixel count reduction.";
         if (c.Kind != "resized" && (c.Width != s.Width || c.Height != s.Height)) return "The full-resolution dimensions changed.";
         if (c.Kind == "fullLossy" && !(target == "jpeg" && p.ForceFormat) &&
             !(s.Format == "png" ? p.CanCompareLossyPng(s) : p.AllowLossyFullJxl && p.CanEncodeLossyFullResolutionJxl(s.Format)))

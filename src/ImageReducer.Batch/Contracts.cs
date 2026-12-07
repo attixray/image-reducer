@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using System.Text.Json.Serialization;
 using ImageReducer.Batch.Files;
 
 namespace ImageReducer.Batch;
@@ -14,6 +15,8 @@ public sealed record ProcessingProfile
     public int? HeightLimit { get; init; } = 1920;
     public double? MegapixelLimit { get; init; } = 2;
     public bool RequireLimits { get; init; }
+    public bool MinimumPixelReductionEnabled { get; init; }
+    public int MinimumPixelReduction { get; init; } = 20;
     public bool AllowLossyFullJxl { get; init; }
     public bool AllowLossyPngJxl { get; init; }
     public int PngLossyJxlPercent { get; init; } = 30;
@@ -70,9 +73,15 @@ public sealed record ProcessingProfile
             throw new ArgumentException("Quality must be between 0 and 100 and effort between 1 and 9.");
         if (!ValidSavings(OriginalSavings) || (FullSavings.HasValue && !ValidSavings(FullSavings.Value)) || !ValidSavings(SavingsEstimateMargin))
             throw new ArgumentException("Savings must be a percentage from 0 to 100.");
+        if (MinimumPixelReduction is < 0 or > 100)
+            throw new ArgumentException("The pixel count reduction must be a percentage from 0 to 100.");
         if (PngLossyJxlPercent is < 1 or > 100)
             throw new ArgumentException("The PNG lossy output size threshold must be between 1 and 100 percent.");
     }
+
+    [JsonIgnore]
+    public int? EffectiveMinimumPixelReduction => Resolution == "resize" && !RequireLimits && MinimumPixelReductionEnabled
+        ? MinimumPixelReduction : null;
 
     internal double EffectiveOriginalSavings => OriginalSavingsEnabled ? OriginalSavings : 0;
     internal double? EffectiveFullSavings => FullSavingsEnabled ? FullSavings : null;
@@ -300,6 +309,8 @@ public sealed record SampleItem(string Path, string? SourcePreview, string? Outp
     public SampleImageInfo? SourceImage { get; internal init; }
     public SampleImageInfo? OutputImage { get; internal init; }
     public SampleImageInfo? AlternativeImage { get; internal init; }
+    public bool OutputIsLossless { get; internal init; }
+    public bool AlternativeIsLossless { get; internal init; }
 }
 
 public sealed record SampleImageInfo(string Format, int Width, int Height);

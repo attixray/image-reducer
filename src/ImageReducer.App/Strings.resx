@@ -669,6 +669,24 @@
   <data name="Require these resolution limits" xml:space="preserve">
     <value>Require these resolution limits</value>
   </data>
+  <data name="Only if pixel count drops by more than" xml:space="preserve">
+    <value>Only if pixel count drops by more than</value>
+  </data>
+  <data name="Minimum pixel count reduction (%)" xml:space="preserve">
+    <value>Minimum pixel count reduction (%)</value>
+  </data>
+  <data name="Required resolution limits take precedence over the pixel count threshold." xml:space="preserve">
+    <value>Required resolution limits take precedence over the pixel count threshold.</value>
+  </data>
+  <data name="Compare total pixels before and after the planned resize. At 20%, the result must have fewer than 80% of the original pixels." xml:space="preserve">
+    <value>Compare total pixels before and after the planned resize. At 20%, the result must have fewer than 80% of the original pixels.</value>
+  </data>
+  <data name="Pixel reduction &gt;{0}%" xml:space="preserve">
+    <value>Pixel reduction &gt;{0}%</value>
+  </data>
+  <data name="Optional resizing requires a pixel count reduction greater than {0}%." xml:space="preserve">
+    <value>Optional resizing requires a pixel count reduction greater than {0}%.</value>
+  </data>
   <data name="Resampling filter" xml:space="preserve">
     <value>Resampling filter</value>
   </data>
@@ -1767,6 +1785,12 @@
   </data>
   <data name=" · {0:N0} skipped" xml:space="preserve">
     <value> · {0:N0} skipped</value>
+  </data>
+  <data name="Lossless" xml:space="preserve">
+    <value>Lossless</value>
+  </data>
+  <data name="Lossless {0}" xml:space="preserve">
+    <value>Lossless {0}</value>
   </data>
   <data name="Resized {0}" xml:space="preserve">
     <value>Resized {0}</value>

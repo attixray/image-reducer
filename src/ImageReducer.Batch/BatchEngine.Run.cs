@@ -819,7 +819,9 @@ public sealed partial class BatchEngine
                         {
                             SourceImage = sourceImage,
                             OutputImage = winner is null ? null : new(winner.Format, winner.Width, winner.Height),
-                            AlternativeImage = e.Alternative is { } alternate ? new(alternate.Format, alternate.Width, alternate.Height) : null
+                            AlternativeImage = e.Alternative is { } alternate ? new(alternate.Format, alternate.Width, alternate.Height) : null,
+                            OutputIsLossless = winner?.IsLosslessConversion == true,
+                            AlternativeIsLossless = e.Alternative?.IsLosslessConversion == true
                         });
                     }
                     catch (Exception ex) when (FileError(ex))

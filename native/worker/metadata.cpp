@@ -4,6 +4,7 @@
 #include <brotli/decode.h>
 #include <cstring>
 #include <memory>
+#include <numeric>
 #include <regex>
 #include <string_view>
 
@@ -269,6 +270,87 @@ unsigned exifOrientation(ByteView exif) {
         });
         return orientation >= 1 && orientation <= 8 ? orientation : 1;
     } catch (const std::exception&) { return 1; }
+}
+
+bool preserveExifDensity(Bytes& exif, PixelDensity density, bool swapAxes) {
+    constexpr unsigned xTag = 0x011a, yTag = 0x011b, unitTag = 0x0128;
+    constexpr unsigned inch = 2, centimetre = 3;
+    constexpr std::array<Byte,14> emptyExif{'I','I',42,0,8,0,0,0,0,0,0,0,0,0};
+    try {
+        Tiff t(exif.empty() ? ByteView(emptyExif) : ByteView(exif));
+        const auto root = t.get(4,4);
+        std::optional<Tiff::Entry> x, y, unit;
+        std::vector<std::pair<unsigned,std::size_t>> entries;
+        const auto nextField = t.walk(root, [&](Tiff::Entry e) {
+            entries.emplace_back(e.tag,e.value - 8);
+            auto* field = e.tag == xTag ? &x : e.tag == yTag ? &y : e.tag == unitTag ? &unit : nullptr;
+            if (!field) return;
+            require(!*field,"Duplicate EXIF resolution field");
+            *field = e;
+        });
+
+        if (x || y || unit) {
+            require(x && y && (!unit || (unit->type == 3 && unit->count == 1)), "Incomplete EXIF resolution");
+            const auto units = unit ? t.get(unit->value,2) : inch;
+            require(units == inch || units == centimetre, "Unsupported EXIF resolution unit");
+            const auto matches = [&](Tiff::Entry field,std::uint32_t perMetre) {
+                require(field.type == 5 && field.count == 1, "Invalid EXIF resolution");
+                const std::size_t offset = t.get(field.value,4);
+                const std::uint64_t numerator = t.get(offset,4), denominator = t.get(offset+4,4);
+                const std::uint64_t targetNumerator = std::uint64_t(perMetre) * (units == inch ? 127 : 1);
+                const std::uint64_t targetDenominator = units == inch ? 5000 : 100;
+                if (!numerator || !denominator) return false;
+                const auto actualDivisor = std::gcd(numerator,denominator);
+                const auto targetDivisor = std::gcd(targetNumerator,targetDenominator);
+                return numerator / actualDivisor == targetNumerator / targetDivisor &&
+                    denominator / actualDivisor == targetDenominator / targetDivisor;
+            };
+            if (!matches(*x,density.x) || !matches(*y,density.y)) return false;
+            if (swapAxes) {
+                const auto xOffset = t.get(x->value,4), yOffset = t.get(y->value,4);
+                t.put(exif,x->value,4,yOffset);
+                t.put(exif,y->value,4,xOffset);
+            }
+            return true;
+        }
+
+        // Append IFD0 so existing EXIF values and subordinate directories keep their offsets.
+        if (swapAxes) std::swap(density.x,density.y);
+        entries.emplace_back(xTag,0);
+        entries.emplace_back(yTag,0);
+        entries.emplace_back(unitTag,0);
+        std::sort(entries.begin(),entries.end());
+        const auto newRoot = exif.empty() ? std::size_t(8) : ((exif.size() + 1) & ~std::size_t(1));
+        const auto next = newRoot + 2 + 12 * entries.size();
+        const auto values = next + 4;
+        require(entries.size() <= 65535 && values + 16 <= maxMetadata, "EXIF resolution exceeds metadata limits");
+        Bytes updated(t.data.begin(),t.data.end());
+        updated.resize(values + 16);
+        t.put(updated,4,4,static_cast<unsigned>(newRoot));
+        t.put(updated,newRoot,2,static_cast<unsigned>(entries.size()));
+        t.put(updated,next,4,t.get(nextField,4));
+        auto dest = newRoot + 2;
+        for (const auto& [tag,source] : entries) {
+            if (source) std::copy_n(t.data.begin() + source,12,updated.begin() + dest);
+            else {
+                const bool isUnit = tag == unitTag;
+                const auto value = values + (tag == yTag ? 8 : 0);
+                t.put(updated,dest,2,tag);
+                t.put(updated,dest+2,2,isUnit ? 3 : 5);
+                t.put(updated,dest+4,4,1);
+                t.put(updated,dest+8,4,0);
+                if (isUnit) t.put(updated,dest+8,2,centimetre);
+                else {
+                    t.put(updated,dest+8,4,static_cast<unsigned>(value));
+                    t.put(updated,value,4,tag == xTag ? density.x : density.y);
+                    t.put(updated,value+4,4,100);
+                }
+            }
+            dest += 12;
+        }
+        exif = std::move(updated);
+        return true;
+    } catch (const std::exception&) { return false; }
 }
 
 bool adjustMetadata(Metadata& m, Dimensions size, bool keepThumb, ByteView thumbnail) {
