@@ -34,6 +34,7 @@ public sealed class BatchReview
     }
 
     public Task<BatchPlan> Plan { get; }
+    public int SelectedFileCount => Settings.IncludedPaths!.Count;
     internal ChannelReader<BatchPlan?> Ready => _ready.Reader;
     internal BatchSettings Settings { get; }
     internal ProcessingProfile Profile { get; }

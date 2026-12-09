@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(ImageReducerWorker VERSION 1.0.24 LANGUAGES CXX)
+project(ImageReducerWorker VERSION 1.0.25 LANGUAGES CXX)
 
 find_package(JPEG REQUIRED)
 find_package(libjpeg-turbo CONFIG REQUIRED)

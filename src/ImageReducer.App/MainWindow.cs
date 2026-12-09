@@ -271,7 +271,7 @@ internal sealed partial class MainWindow : Window
             _inventoryLoading ? T("Listing source files…") : _deletingSource ? T("Deleting a source file…") : null;
         if (_reviewButton is not null)
         {
-            _reviewButton.IsEnabled = busy is null && !_reviewing && _sources.Count > 0;
+            _reviewButton.IsEnabled = busy is null && !_reviewing;
             SetHelp(_reviewButton, busy ?? (_sources.Count == 0 ? T("Add a source folder or file first.") :
                 T("Open Review changes and approve the conversion while the selected files are scanned.")), showOnDisabled: true);
         }

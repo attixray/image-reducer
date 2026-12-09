@@ -1582,9 +1582,6 @@
   <data name="Average relative output size" xml:space="preserve">
     <value>Average relative output size</value>
   </data>
-  <data name="BATCH PROGRESS" xml:space="preserve">
-    <value>BATCH PROGRESS</value>
-  </data>
   <data name="Changes selection for every file that matches the current filename and format filters." xml:space="preserve">
     <value>Changes selection for every file that matches the current filename and format filters.</value>
   </data>
@@ -1663,11 +1660,11 @@
   <data name="Format" xml:space="preserve">
     <value>Format</value>
   </data>
-  <data name="Full output verification off" xml:space="preserve">
-    <value>Full output verification off</value>
+  <data name="Full output verification" xml:space="preserve">
+    <value>Full output verification</value>
   </data>
-  <data name="Full output verification on" xml:space="preserve">
-    <value>Full output verification on</value>
+  <data name="Applies to files that start after you change this setting. Required safety checks still run." xml:space="preserve">
+    <value>Applies to files that start after you change this setting. Required safety checks still run.</value>
   </data>
   <data name="I understand that verified originals may be moved to the Recycle Bin." xml:space="preserve">
     <value>I understand that verified originals may be moved to the Recycle Bin.</value>
@@ -1713,6 +1710,24 @@
   </data>
   <data name="No files selected" xml:space="preserve">
     <value>No files selected</value>
+  </data>
+  <data name="The added sources contain no files to review." xml:space="preserve">
+    <value>The added sources contain no files to review.</value>
+  </data>
+  <data name="Check at least one file in Sources before starting the review." xml:space="preserve">
+    <value>Check at least one file in Sources before starting the review.</value>
+  </data>
+  <data name="No changes to make" xml:space="preserve">
+    <value>No changes to make</value>
+  </data>
+  <data name="The selected files could not be included in the conversion plan." xml:space="preserve">
+    <value>The selected files could not be included in the conversion plan.</value>
+  </data>
+  <data name="See the Reason column in Planned operations to find out why each file would be skipped or kept." xml:space="preserve">
+    <value>See the Reason column in Planned operations to find out why each file would be skipped or kept.</value>
+  </data>
+  <data name="No changes completed" xml:space="preserve">
+    <value>No changes completed</value>
   </data>
   <data name="No image selected" xml:space="preserve">
     <value>No image selected</value>
@@ -1855,8 +1870,8 @@
   <data name="Written to destination" xml:space="preserve">
     <value>Written to destination</value>
   </data>
-  <data name="files processed" xml:space="preserve">
-    <value>files processed</value>
+  <data name="{0:N0} / {1:N0} files processed" xml:space="preserve">
+    <value>{0:N0} / {1:N0} files processed</value>
   </data>
   <data name="saved" xml:space="preserve">
     <value>saved</value>

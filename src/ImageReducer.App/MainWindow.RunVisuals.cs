@@ -1,85 +1,49 @@
 using Avalonia;
-using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
-using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Media;
-using Avalonia.Platform;
 using ImageReducer.Batch;
 
 namespace ImageReducer.App;
 
 internal sealed partial class MainWindow
 {
-    private void SetWorkflowContent(Window window, string title, BatchSettings settings, Control body, Control footer,
-        Action? minimize = null)
+    private void SetWorkflowContent(Window window, BatchSettings settings, Control body, Control footer, bool compact = false)
     {
-        if (OperatingSystem.IsWindows())
-        {
-            window.ExtendClientAreaChromeHints = ExtendClientAreaChromeHints.NoChrome;
-            window.ExtendClientAreaTitleBarHeightHint = 0;
-            window.ExtendClientAreaToDecorationsHint = true;
-            window.Bind(PaddingProperty, window.GetObservable(OffScreenMarginProperty));
-        }
         window.Background = _colors.Canvas;
+        window.CanMinimize = true;
         window.MinWidth = Math.Min(window.Width, 500);
-        window.MinHeight = Math.Min(window.Height, 460);
-
-        Button CaptionButton(string name, string icon, Action action)
-        {
-            var button = ActionButton(name, () => { action(); return Task.CompletedTask; });
-            button.Content = LineIcon(icon, size: 15, inheritForeground: true);
-            button.Width = 34;
-            button.Padding = new Thickness(0);
-            SetHelp(button, name);
-            return button;
-        }
+        window.MinHeight = Math.Min(window.Height, compact ? 335 : 460);
 
         var source = settings.Sources.Count == 1 ? DisplayName(settings.Sources[0]) : F("{0:N0} sources", settings.Sources.Count);
         var context = Row(7, LineIcon("folder", size: 14), Hint(source), Hint("/"), Hint(ModeLabel(settings.Mode)));
         if (settings.Sources.Count == 1) ToolTip.SetTip(context, settings.Sources[0]);
-        var titleText = Text(title, 30, FontWeight.SemiBold, wrap: true);
-        var heading = new Border
-        {
-            Child = Stack(5, context, titleText),
-            Background = Brushes.Transparent
-        };
-        if (OperatingSystem.IsWindows())
-        {
-            heading.PointerPressed += (_, args) =>
-            {
-                if (args.GetCurrentPoint(heading).Properties.IsLeftButtonPressed) window.BeginMoveDrag(args);
-            };
-        }
-        var close = CaptionButton(T("Close window"), "cross", window.Close);
-        var caption = minimize is null ? (Control)close :
-            Row(6, CaptionButton(T("Minimize window"), "minimize", minimize), close);
-
+        var header = new Border { Child = context };
         var layout = new Grid { RowDefinitions = new RowDefinitions("Auto,*,Auto") };
-        var header = new Border { Child = Across(heading, caption), Padding = new Thickness(24, 19, 24, 13) };
-        var content = new Border { Child = Scroll(body), Padding = new Thickness(24, 0, 24, 15) };
+        var content = new Border { Child = Scroll(body) };
         var actions = new Border
         {
-            Child = footer, Padding = new Thickness(24, 10), Background = _colors.Surface,
-            BorderBrush = _colors.Line, BorderThickness = new Thickness(0, 1, 0, 0)
+            Child = footer, Background = _colors.Surface, BorderBrush = _colors.Line,
+            BorderThickness = new Thickness(0, 1, 0, 0)
         };
+        void SetInsets(double width)
+        {
+            var inset = compact ? 16 : width < 600 ? 13 : 24;
+            header.Padding = new Thickness(inset, 9, inset, 8);
+            content.Padding = new Thickness(inset, 0, inset, compact ? 10 : 15);
+            actions.Padding = new Thickness(inset, compact ? 8 : 10);
+        }
+        SetInsets(window.Width);
         // Give the virtualized tables a finite viewport even when the outer content needs to scroll.
-        const double minimumBodyHeight = 425;
+        var minimumBodyHeight = compact ? 230 : 425;
         body.Height = minimumBodyHeight;
         content.SizeChanged += (_, args) =>
         {
             double height = Math.Max(minimumBodyHeight, args.NewSize.Height - content.Padding.Bottom);
             if (Math.Abs(body.Height - height) > 0.25) body.Height = height;
         };
-        layout.SizeChanged += (_, args) =>
-        {
-            var inset = args.NewSize.Width < 600 ? 13 : 24;
-            header.Padding = new Thickness(inset, 19, inset, 13);
-            content.Padding = new Thickness(inset, 0, inset, 15);
-            actions.Padding = new Thickness(inset, 10);
-            titleText.FontSize = args.NewSize.Width < 540 ? 25 : 30;
-        };
+        layout.SizeChanged += (_, args) => SetInsets(args.NewSize.Width);
         Put(layout, header);
         Put(layout, content, 0, 1);
         Put(layout, actions, 0, 2);

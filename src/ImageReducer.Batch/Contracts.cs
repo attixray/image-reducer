@@ -165,6 +165,14 @@ public sealed record PlanRiskGroup(string Title, IReadOnlyList<PlanRow> Rows);
 public sealed class BatchRunControl
 {
     private TaskCompletionSource? _resume;
+    private int _fullVerificationOverride = -1;
+
+    // Null uses the reviewed profile's setting.
+    public bool? FullVerificationOverride
+    {
+        get => Volatile.Read(ref _fullVerificationOverride) switch { 0 => false, 1 => true, _ => null };
+        set => Volatile.Write(ref _fullVerificationOverride, value switch { false => 0, true => 1, _ => -1 });
+    }
 
     public bool IsPaused => ResumeSignal is not null;
     internal Task? ResumeSignal => Volatile.Read(ref _resume)?.Task;

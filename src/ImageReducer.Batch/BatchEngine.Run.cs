@@ -101,6 +101,7 @@ public sealed partial class BatchEngine
         int finished = 0;
         int skipped = 0;
         int totalRows = 0;
+        int? selectedTotal = review?.SelectedFileCount;
         long processedInputBytes = 0, outputBytes = 0, totalInputBytes = 0;
         double relativeSizeSum = 0;
         int imageCount = 0;
@@ -111,7 +112,7 @@ public sealed partial class BatchEngine
         void Report(string stage, int done, BatchFileActivity? activity = null)
         {
             if (activity is not null) latestActivity = activity;
-            progress?.Report(new(stage, done, inputCountKnown ? totalRows : 0, activity?.Plan.Path ?? "")
+            progress?.Report(new(stage, done, selectedTotal ?? (inputCountKnown ? totalRows : 0), activity?.Plan.Path ?? "")
             {
                 Sizes = new(processedInputBytes, outputBytes, imageCount > 0 ? relativeSizeSum / imageCount : null),
                 TotalInputBytes = totalInputBytes,
@@ -422,7 +423,16 @@ public sealed partial class BatchEngine
                 new ResultRow(i.FilePath, null, "Canceled", "Canceled before publication.", i.Bytes, 0, 0)));
         }
         results.AddRange(issues.Select(i => new ResultRow(i.Path, null, "Skipped", i.Reason, 0, 0, 0)));
-        Report(canceled ? "Canceled" : "Complete", canceled ? finished : totalRows);
+        if (!canceled && selectedTotal is int selected && finished < selected)
+        {
+            // A checked path can disappear or fall outside the safe scan scope before it enters the plan.
+            var reportedPaths = results.Select(row => row.Path).ToHashSet(StringComparer.Ordinal);
+            foreach (var path in settings.IncludedPaths!)
+                if (!reportedPaths.Contains(path))
+                    results.Add(new(path, null, "Skipped", "The selected file could not be safely included in the conversion plan.", 0, 0, 0));
+            skipped += selected - finished;
+        }
+        Report(canceled ? "Canceled" : "Complete", canceled ? finished : selectedTotal ?? totalRows);
         return new(results.AsReadOnly(), canceled);
 
         async Task<List<ResultRow>> ProcessGroupAsync(CheckedGroup group, WorkerClient worker, int codecThreads, TaskCompletionSource parked)
@@ -441,6 +451,8 @@ public sealed partial class BatchEngine
                 {
                     ct.ThrowIfCancellationRequested();
                     var row = selected[item.FilePath];
+                    // Encoding, retries and publication use the same setting for this file.
+                    bool fullVerification = control?.FullVerificationOverride ?? plan.Profile.FullVerification;
                     if (progress is not null)
                     {
                         lock (progressLock)
@@ -462,7 +474,7 @@ public sealed partial class BatchEngine
                         staging = await publisher.PrepareCodecFilesAsync(item, outputName, slots, cleanupIssues.Add, ct);
                         codecFiles.Add(staging);
                     }
-                    var operation = await PrepareAsync(plan, row, item, worker, staging, codecThreads, ct);
+                    var operation = await PrepareAsync(plan, row, item, worker, staging, codecThreads, fullVerification, ct);
                     if (early?.Approval is { } approval && operation.Request is { } request &&
                         FilePaths.SamePath(early.Target, FileInventory.ResolveDestination(plan.Inventory, item, request.DestinationRelativePath)))
                         operation = operation with { Request = request with { ApprovedDestination = approval } };
@@ -595,7 +607,7 @@ public sealed partial class BatchEngine
     }
 
     private static async Task<Prepared> PrepareAsync(BatchPlan plan, PlanRow row, InventoryItem item, WorkerClient worker,
-        CodecTempFiles? codecFiles, int codecThreads, CancellationToken ct)
+        CodecTempFiles? codecFiles, int codecThreads, bool fullVerification, CancellationToken ct)
     {
         Prepared NoWrite(string outcome, string reason) => new(null, new(row.Path, null, outcome, reason, row.Bytes, 0, 0), "");
         if (row.Action is "Skip" or "Keep") return NoWrite(row.Action == "Skip" ? "Skipped" : "Kept", row.Reason);
@@ -611,7 +623,8 @@ public sealed partial class BatchEngine
         FileSnapshot? verifiedSource = null;
         if (row.Action == "Process" || (row.Action == "Transfer" && plan.Images.ContainsKey(row.Path)))
         {
-            var evaluated = await EvaluateAsync(plan, row, item, worker, null, false, codecThreads, ct, codecFiles: codecFiles);
+            var evaluated = await EvaluateAsync(plan, row, item, worker, null, false, codecThreads, ct,
+                codecFiles: codecFiles, fullVerification: fullVerification);
             verifiedSource = evaluated.VerifiedSource;
             var winner = evaluated.Decision.Winner;
             codecFiles?.DiscardExcept(winner is { Kind: not "original" } ? winner.Path : null);
@@ -640,7 +653,7 @@ public sealed partial class BatchEngine
         if (correctExtension && row.Action != "Rename") reason += $" Correct the file extension to {Path.GetExtension(name)}.";
         var request = new PublicationRequest(item, candidate, mode, name, removal, candidateSnapshot,
             AllowExplicitCompanionOmission: settings.Mode == "copy" && plan.Profile.Privacy != "none", VerifiedSource: verifiedSource)
-        { VerifyCopyContents = plan.Profile.FullVerification, CorrectExtension = correctExtension, DirectStage = candidate is not null };
+        { VerifyCopyContents = fullVerification, CorrectExtension = correctExtension, DirectStage = candidate is not null };
         return new(request, null, reason);
     }
 
@@ -662,7 +675,7 @@ public sealed partial class BatchEngine
 
     private static async Task<Evaluated> EvaluateAsync(BatchPlan plan, PlanRow row, InventoryItem item, WorkerClient worker,
         TemporaryDirectory? temp, bool preview, int codecThreads, CancellationToken ct, Action<string, string?>? reportPhase = null,
-        CodecTempFiles? codecFiles = null)
+        CodecTempFiles? codecFiles = null, bool? fullVerification = null)
     {
         using var parent = FilePaths.GuardParent(row.Path);
         using var input = FilePaths.OpenRead(row.Path);
@@ -677,7 +690,9 @@ public sealed partial class BatchEngine
             ? new SavingsEstimateContext(originalAvailable, plan.Settings.Mode == "inplace" &&
                 plan.Profile.PreserveMetadata && plan.Profile.MetadataLoss == "protect")
             : null;
-        var evaluated = await worker.RequestAsync(encode ? "process" : "validateOriginal", row.Path, plan.Profile,
+        var profile = fullVerification is bool verify && verify != plan.Profile.FullVerification
+            ? plan.Profile with { FullVerification = verify } : plan.Profile;
+        var evaluated = await worker.RequestAsync(encode ? "process" : "validateOriginal", row.Path, profile,
             encode || preview ? temp : null, preview, (root, directory) =>
         {
             var inspected = root.TryGetProperty("sourceInfo", out var complete)

@@ -60,7 +60,8 @@ public sealed partial class BatchEngine
         return settings with {
             Sources = Array.AsReadOnly(settings.Sources.Select(Path.GetFullPath).ToArray()),
             ExcludedPaths = Array.AsReadOnly(settings.ExcludedPaths.Select(Path.GetFullPath).ToArray()),
-            IncludedPaths = settings.IncludedPaths is { } included ? Array.AsReadOnly(included.Select(FilePaths.Normalize).ToArray()) : null,
+            IncludedPaths = settings.IncludedPaths is { } included
+                ? Array.AsReadOnly(included.Select(FilePaths.Normalize).Distinct(StringComparer.Ordinal).ToArray()) : null,
             OutputFolder = settings.Mode == "inplace" ? null : Path.GetFullPath(settings.OutputFolder!)
         };
     }

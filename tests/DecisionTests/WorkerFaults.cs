@@ -27,6 +27,8 @@ internal static class WorkerFaults
             {
                 var name = Path.GetFileNameWithoutExtension(source);
                 File.WriteAllText(Path.Combine(temp, $"threads-{name}.txt"), root.GetProperty("codecThreads").GetRawText());
+                if (name.StartsWith("verify-", StringComparison.Ordinal))
+                    File.WriteAllText(Path.Combine(temp, name + ".txt"), root.GetProperty("profile").GetProperty("fullVerification").GetRawText());
                 if (op == "processToFiles" && name == "abort-file")
                 {
                     var assigned = root.GetProperty("stageFiles")[0].GetString()!;
@@ -100,6 +102,7 @@ internal static class WorkerFaults
             Console.WriteLine($"Worker crash isolation, bounded retries, restart, and cancel passed ({timer.Elapsed.TotalSeconds:F1}s).");
             if (OperatingSystem.IsWindows()) await VerifyAffinity(owned.Path, worker);
             await VerifyTemporaryCleanupOnAbortAsync(owned.Path);
+            await VerifyLiveVerificationAsync(owned.Path);
         }
         finally
         {
@@ -131,6 +134,39 @@ internal static class WorkerFaults
         if (!report.Canceled || !File.Exists(source) || Directory.GetFiles(target).Length != 0)
             throw new Exception("Cancellation left a partially written candidate in the final folder.");
         Console.WriteLine("Abort stops the active writer before removing all of its reserved temporary files.");
+    }
+
+    private static async Task VerifyLiveVerificationAsync(string root)
+    {
+        var sources = Enumerable.Range(1, 3).Select(i => Path.Combine(root, $"verify-{i}.jpg")).ToArray();
+        foreach (var source in sources) await File.WriteAllBytesAsync(source, [0xff, 0xd8, 0xff, 0xd9]);
+        var engine = new BatchEngine(Path.Combine(root, "verify-recovery"));
+        var settings = new BatchSettings
+        {
+            Sources = sources, IncludedPaths = sources, OutputFolder = Path.Combine(root, "verify-output"),
+            Background = true, PreventSleep = false
+        };
+        var profile = new ProcessingProfile { FullVerification = false };
+        var control = new BatchRunControl();
+        var progress = new ProgressRecorder(update =>
+        {
+            if (update.FileActivity is not { State: "Processing" } file) return;
+            if (file.Plan.Path == sources[0]) control.FullVerificationOverride = true;
+            if (file.Plan.Path == sources[1]) control.FullVerificationOverride = false;
+        });
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var review = engine.BeginReview(settings, profile, null, timeout.Token);
+        var report = await engine.RunAsync(review, true, progress, timeout.Token, control);
+        for (int i = 0; i < sources.Length; i++)
+        {
+            var result = report.Rows.Single(row => row.Path == sources[i]);
+            bool expected = i == 1;
+            var workerValue = bool.Parse(File.ReadAllText(Path.Combine(root, $"verify-{i + 1}.txt")));
+            bool verifiedCopy = result.Reason.Contains("published and verified", StringComparison.Ordinal);
+            if (result.Outcome != "Published" || expected != workerValue || verifiedCopy != (expected || !OperatingSystem.IsWindows()))
+                throw new Exception($"The actual worker and publisher verification did not match for {sources[i]}: {result.Reason}");
+        }
+        Console.WriteLine("Live verification changed the worker and publisher settings only for files that had not started.");
     }
 
     private sealed record Scheduling(ulong Mask, ProcessPriorityClass Priority);

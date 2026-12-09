@@ -65,25 +65,33 @@ internal sealed partial class MainWindow
 
     private async Task ReviewAsync()
     {
-        if (_reviewing || _recovering || _inventoryLoading || _deletingSource || _sources.Count == 0) return;
-        if (_mode != "inplace" && !_outputSelected && _output is { } inheritedOutput && !IsExistingFolder(inheritedOutput))
-        {
-            await ApplyPreferredOutputAsync();
-            if (_reviewing || _recovering || _inventoryLoading || _deletingSource || _sources.Count == 0) return;
-        }
-        var settings = CaptureSettings();
-        var profile = CaptureProfile();
-        if (settings.Mode != "inplace" && settings.OutputFolder is null)
-        {
-            await ShowMessageAsync(T("Choose an output folder"), T("Choose an output folder under Destination before starting the batch."));
-            return;
-        }
-        if (!await ValidateRulesAsync(profile)) return;
-
+        if (_reviewing || _recovering || _inventoryLoading || _deletingSource) return;
         _reviewing = true;
         UpdateWorkspaceActions();
         try
         {
+            if (_mode != "inplace" && !_outputSelected && _output is { } inheritedOutput && !IsExistingFolder(inheritedOutput))
+            {
+                await ApplyPreferredOutputAsync();
+                if (_recovering || _inventoryLoading || _deletingSource) return;
+            }
+            var settings = CaptureSettings();
+            if (settings.IncludedPaths is not { Count: > 0 })
+            {
+                var message = settings.Sources.Count == 0 ? T("Add a source folder or file first.") :
+                    _inventory.Count == 0 ? _inventoryIssue ?? T("The added sources contain no files to review.") :
+                    T("Check at least one file in Sources before starting the review.");
+                await ShowMessageAsync(T("No files selected"), message);
+                return;
+            }
+            var profile = CaptureProfile();
+            if (settings.Mode != "inplace" && settings.OutputFolder is null)
+            {
+                await ShowMessageAsync(T("Choose an output folder"), T("Choose an output folder under Destination before starting the batch."));
+                return;
+            }
+            if (!await ValidateRulesAsync(profile)) return;
+
             using var scanCancel = new CancellationTokenSource();
             var scanProgress = new ReviewScanProgress();
             var review = _engine.BeginReview(settings, profile, scanProgress.Progress, scanCancel.Token);
@@ -127,7 +135,7 @@ internal sealed partial class MainWindow
     private async Task<bool> ShowReviewAsync(BatchSettings settings, ProcessingProfile profile, Task<BatchPlan> scan, ReviewScanProgress scanProgress)
     {
         var title = T("Review changes");
-        var window = NewDialog(title, 1120, 715);
+        var window = NewDialog(title, 1120, 685);
         var changesSources = settings.Mode != "copy";
         var profileEntry = AllProfiles.FirstOrDefault(entry => entry.Rules.Name == profile.Name);
         var destination = settings.Mode == "inplace" ? T("Alongside the originals") : settings.OutputFolder;
@@ -193,7 +201,7 @@ internal sealed partial class MainWindow
         Put(body, context);
         Put(body, planned, 0, 1);
 
-        bool canRun = settings.IncludedPaths is { Count: > 0 };
+        bool canRun = true;
         bool sourceChangesApproved = !changesSources;
         var approvalGuide = Hint("");
         var run = WorkflowButton(T("Accept and start conversion"), () =>
@@ -217,10 +225,10 @@ internal sealed partial class MainWindow
         approval.IsVisible = changesSources && canRun;
         Put(body, Stack(6, consequences, consequenceDetail, approval), 0, 2);
         SetHelp(run, T("Approve the full selection and start processing ready files."), showOnDisabled: true);
-        SetWorkflowContent(window, title, settings, body, WorkflowFooter("shield", approvalGuide,
+        SetWorkflowContent(window, settings, body, WorkflowFooter("shield", approvalGuide,
             ActionButton(T("Cancel"), () => CloseAsync(window)), run));
 
-        var displayed = window.ShowDialog<bool>(this);
+        var displayed = ShowWorkflowDialogAsync<bool>(window);
         scanProgress.Connect(showScan);
         try
         {
@@ -244,15 +252,25 @@ internal sealed partial class MainWindow
                     }
                     SetRisks(plan.Risks);
                     planned.Content = BuildPlannedOperations(window, plan);
+                    if (!canRun)
+                    {
+                        var firstReason = plan.Rows.FirstOrDefault()?.Reason;
+                        var message = firstReason is null ? T("The selected files could not be included in the conversion plan.") :
+                            plan.Rows.All(row => row.Reason == firstReason) ? T(firstReason) :
+                            T("See the Reason column in Planned operations to find out why each file would be skipped or kept.");
+                        await ShowMessageAsync(T("No changes to make"), message, window);
+                    }
                 }
                 else
                 {
                     canRun = false;
                     approval.IsVisible = false;
                     RefreshApproval();
-                    SetHelp(run, T("The scan could not be completed."), showOnDisabled: true);
-                    planned.Content = Stack(6, Text(T("The scan could not be completed."), 15, FontWeight.SemiBold),
-                        Hint(scan.Exception?.GetBaseException().Message ?? T("The scan was canceled.")));
+                    var caption = T("The scan could not be completed.");
+                    var message = scan.Exception?.GetBaseException().Message ?? T("The scan was canceled.");
+                    SetHelp(run, caption, showOnDisabled: true);
+                    planned.Content = Stack(6, Text(caption, 15, FontWeight.SemiBold), Hint(message));
+                    await ShowMessageAsync(caption, message, window);
                 }
             }
             return await displayed;
@@ -372,9 +390,11 @@ internal sealed partial class MainWindow
 
     private async Task ShowReportAsync(BatchReport report, BatchSettings settings)
     {
-        var title = report.Canceled ? T("Conversion canceled") : T("Conversion complete");
-        var window = NewDialog(title, 1160, 745);
         var rows = report.Rows;
+        var title = report.Canceled ? T("Conversion canceled") :
+            rows.Any(row => row.Outcome is "Published" or "PublishedSourceRetained" or "Recycled") ? T("Conversion complete") :
+            T("No changes completed");
+        var window = NewDialog(title, 1160, 715);
         var outcomes = rows.GroupBy(row => row.Outcome).ToDictionary(group => group.Key, group => group.ToArray(), StringComparer.Ordinal);
         var delivered = rows.Where(row => row.Destination is not null && row.OutputBytes > 0).ToArray();
         var volumes = report.Volumes;
@@ -451,8 +471,8 @@ internal sealed partial class MainWindow
         actions.Children.Add(reveal);
         var footer = Across(actions, WorkflowButton(T("Done"), () => CloseAsync(window)));
         footer.ColumnSpacing = 8;
-        SetWorkflowContent(window, title, settings, body, footer);
-        await window.ShowDialog(this);
+        SetWorkflowContent(window, settings, body, footer);
+        await ShowWorkflowDialogAsync<object?>(window);
     }
 
     private Control BuildVolumeSummary(BatchReport report, IReadOnlyList<VolumeResult> volumes)
@@ -586,9 +606,12 @@ internal sealed partial class MainWindow
     private async Task<BatchReport?> RunWithProgressAsync(BatchReview review, BatchSettings settings, bool fullVerification)
     {
         using var cancel = new CancellationTokenSource();
-        var control = new BatchRunControl();
+        var control = new BatchRunControl { FullVerificationOverride = fullVerification };
+        var verify = Check(T("Full output verification"), fullVerification, value => control.FullVerificationOverride = value);
+        SetHelp(verify, T("Applies to files that start after you change this setting. Required safety checks still run."));
         var title = T("Running conversion");
-        var window = NewDialog(title, 1000, 758);
+        var window = NewDialog(title, 900, 580);
+        window.CanMaximize = false;
         var name = BandText(T("Processing"), 12, ink: _colors.BandMuted);
         var finished = false;
         var confirming = false;
@@ -606,6 +629,7 @@ internal sealed partial class MainWindow
                 if (finished) return;
                 stop!.IsEnabled = false;
                 pause!.IsEnabled = false;
+                verify.IsEnabled = false;
                 name.Text = T("Aborting…");
                 cancel.Cancel();
             }
@@ -636,29 +660,13 @@ internal sealed partial class MainWindow
             args.Cancel = true;
             Dispatcher.UIThread.Post(async () => await RequestStopAsync());
         };
-        var body = BuildConversionProgressBody(window, name, control, fullVerification, () => !finished && !cancel.IsCancellationRequested, out var showProgress);
-        showProgress(new(review.Plan.IsCompleted ? "Processing" : "Checking files…", 0, 0, "") { ScanInProgress = !review.Plan.IsCompleted });
-        SetWorkflowContent(window, title, settings, body, WorkflowFooter("shield",
+        var body = BuildConversionProgressBody(window, name, control, verify,
+            () => !finished && !cancel.IsCancellationRequested, out var showProgress);
+        showProgress(new(review.Plan.IsCompleted ? "Processing" : "Checking files…", 0, review.SelectedFileCount, ""));
+        SetWorkflowContent(window, settings, body, WorkflowFooter("shield",
             Hint(T("Completed outputs are kept if the run is aborted.")), stop, pause),
-            minimize: () => WindowState = WindowState.Minimized);
-        var displayed = window.ShowDialog(this);
-        void ProgressStateChanged(object? sender, AvaloniaPropertyChangedEventArgs args)
-        {
-            if (args.Property == WindowStateProperty && window.WindowState == WindowState.Minimized && WindowState != WindowState.Minimized)
-                WindowState = WindowState.Minimized;
-        }
-        void OwnerStateChanged(object? sender, AvaloniaPropertyChangedEventArgs args)
-        {
-            if (args.Property != WindowStateProperty) return;
-            // Wait for the native transition before updating the owned modal chain.
-            Dispatcher.UIThread.Post(() =>
-            {
-                if (finished || !window.IsVisible) return;
-                SyncProgressDialogs(window);
-            });
-        }
-        window.PropertyChanged += ProgressStateChanged;
-        PropertyChanged += OwnerStateChanged;
+            compact: true);
+        var displayed = ShowWorkflowDialogAsync<object?>(window);
         BatchReport result;
         try
         {
@@ -670,17 +678,45 @@ internal sealed partial class MainWindow
         finally
         {
             finished = true;
-            window.PropertyChanged -= ProgressStateChanged;
-            PropertyChanged -= OwnerStateChanged;
             window.Close();
             await displayed;
         }
         return await WaitForRestoredOwnerAsync() ? result : null;
     }
 
-    private void SyncProgressDialogs(Window progress)
+    private async Task<TResult> ShowWorkflowDialogAsync<TResult>(Window window)
     {
-        var dialogs = new List<Window> { progress };
+        var restoreState = window.WindowState;
+        void DialogStateChanged(object? sender, AvaloniaPropertyChangedEventArgs args)
+        {
+            if (args.Property != WindowStateProperty) return;
+            if (window.WindowState != WindowState.Minimized) restoreState = window.WindowState;
+            else if (WindowState != WindowState.Minimized) WindowState = WindowState.Minimized;
+        }
+
+        void OwnerStateChanged(object? sender, AvaloniaPropertyChangedEventArgs args)
+        {
+            if (args.Property != WindowStateProperty) return;
+            // Wait for the native transition before updating the owned modal chain.
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (window.IsVisible) SyncWorkflowDialogs(window, restoreState);
+            });
+        }
+
+        window.PropertyChanged += DialogStateChanged;
+        PropertyChanged += OwnerStateChanged;
+        try { return await window.ShowDialog<TResult>(this); }
+        finally
+        {
+            window.PropertyChanged -= DialogStateChanged;
+            PropertyChanged -= OwnerStateChanged;
+        }
+    }
+
+    private void SyncWorkflowDialogs(Window window, WindowState restoreState)
+    {
+        var dialogs = new List<Window> { window };
         while (dialogs[^1].OwnedWindows.LastOrDefault(child => child.IsDialog && child.IsVisible) is { } child)
             dialogs.Add(child);
         if (WindowState == WindowState.Minimized)
@@ -693,7 +729,8 @@ internal sealed partial class MainWindow
         Window owner = this;
         foreach (var dialog in dialogs)
         {
-            if (dialog.WindowState == WindowState.Minimized) dialog.WindowState = WindowState.Normal;
+            if (dialog.WindowState == WindowState.Minimized)
+                dialog.WindowState = dialog == window ? restoreState : WindowState.Normal;
             WindowsWindowBehavior.KeepModalOwnerDisabled(owner);
             WindowsWindowBehavior.SetModalVisibility(dialog, visible: true);
             owner = dialog;
@@ -723,17 +760,17 @@ internal sealed partial class MainWindow
     }
 
     private Control BuildConversionProgressBody(Window owner, TextBlock stage, BatchRunControl control,
-        bool fullVerification, Func<bool> isActive, out Action<BatchProgress> render)
+        CheckBox verify, Func<bool> isActive, out Action<BatchProgress> render)
     {
-        var count = BandText("0", 44, FontWeight.SemiBold);
-        var total = BandText(T("files processed"), 20, ink: _colors.BandMuted);
-        var percentage = BandText("—", 32, FontWeight.SemiBold, _colors.Lime);
+        var count = BandText(null, 21, FontWeight.SemiBold);
+        count.TextWrapping = TextWrapping.Wrap;
+        count.TextTrimming = TextTrimming.None;
+        var percentage = BandText(null, 18, FontWeight.SemiBold, _colors.Lime);
+        var countLine = Across(count, percentage);
+        countLine.ColumnSpacing = 10;
         var bar = WorkflowProgressBar(_colors.Lime);
-        var countLine = Row(9, count, total);
-        total.VerticalAlignment = VerticalAlignment.Bottom;
-        total.Margin = new Thickness(0, 0, 0, 6);
-        var band = WorkflowBand(Stack(5, BandText(T("BATCH PROGRESS"), 10, FontWeight.Bold, _colors.BandMuted),
-            Across(countLine, percentage), bar, stage));
+        var band = WorkflowBand(Stack(6, countLine, bar, stage));
+        band.Padding = new Thickness(14, 11);
 
         var totalInput = Text("—", 20, FontWeight.SemiBold);
         var processedInput = Text(FormatBytes(0), 20, FontWeight.SemiBold);
@@ -799,16 +836,54 @@ internal sealed partial class MainWindow
             OpenActivityMenu(file, item, args.TryGetPosition(owner, out var point) ? point : null);
             args.Handled = true;
         };
-        var activityNote = Hint(T(fullVerification ? "Full output verification on" : "Full output verification off"));
-        activityNote.TextAlignment = TextAlignment.Right;
-        SetHelp(activityNote, T("Recent files reported by the converter"));
-        var body = new Grid { RowDefinitions = new RowDefinitions("Auto,Auto,Auto,*"), RowSpacing = 9 };
+        var table = WorkflowTable(activityColumns, activity,
+            [T("Source file"), T("State"), T("Planned action"), T("Input size"), T("Size %"), ""],
+            rightAlignedColumns: 2, hasActions: true);
+        var chevron = LineIcon("right", size: 14);
+        var rotation = new RotateTransform(90);
+        chevron.RenderTransform = rotation;
+        chevron.IsHitTestVisible = false;
+        var label = T("File activity");
+        var caption = Text(label, 15, FontWeight.SemiBold);
+        caption.Margin = new Thickness(11, 0, 0, 0);
+        caption.IsHitTestVisible = false;
+
+        var toggle = ActionButton(label, subtle: true);
+        toggle.HorizontalAlignment = HorizontalAlignment.Stretch;
+        toggle.Content = null;
+        Grid.SetColumnSpan(toggle, 3);
+        var heading = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto,32"), ColumnSpacing = 6 };
+        Put(heading, toggle);
+        Put(heading, caption);
+        Put(heading, verify, 1);
+        Put(heading, chevron, 2);
+        void SetToggleLabel()
+        {
+            var action = F(table.IsVisible ? "Collapse {0}" : "Expand {0}", label);
+            AutomationProperties.SetName(toggle, action);
+            SetHelp(toggle, action);
+        }
+
+        double expandedHeight = owner.Height;
+        toggle.Click += (_, _) =>
+        {
+            table.IsVisible = !table.IsVisible;
+            rotation.Angle = table.IsVisible ? 90 : 0;
+            SetToggleLabel();
+            if (table.IsVisible) owner.Height = expandedHeight;
+            else
+            {
+                expandedHeight = owner.ClientSize.Height;
+                owner.Height = owner.MinHeight;
+            }
+        };
+        SetToggleLabel();
+
+        var body = new Grid { RowDefinitions = new RowDefinitions("Auto,Auto,Auto,*"), RowSpacing = 7 };
         Put(body, band);
         Put(body, metrics, 0, 1);
-        Put(body, Across(Text(T("File activity"), 16, FontWeight.SemiBold), activityNote, "*,2*"), 0, 2);
-        Put(body, WorkflowTable(activityColumns, activity,
-            [T("Source file"), T("State"), T("Planned action"), T("Input size"), T("Size %"), ""],
-            rightAlignedColumns: 2, hasActions: true), 0, 3);
+        Put(body, heading, 0, 2);
+        Put(body, table, 0, 3);
 
         render = update =>
         {
@@ -820,21 +895,11 @@ internal sealed partial class MainWindow
                 ? F("Processing {0}", DisplayName(update.Path)) : T(displayStage);
             ToolTip.SetTip(stage, update.Path.Length > 0 ? update.Path : null);
 
-            count.Text = F("{0:N0}", update.Done);
-            bar.IsIndeterminate = update.Total <= 0;
-            if (update.Total > 0)
-            {
-                bar.Maximum = update.Total;
-                bar.Value = Math.Clamp(update.Done, 0, update.Total);
-                total.Text = F("/ {0:N0} files", update.Total);
-                percentage.Text = F("{0:P0}", bar.Value / bar.Maximum);
-            }
-            else
-            {
-                total.Text = T("files processed");
-                percentage.Text = "—";
-            }
-            if (update.Skipped > 0) total.Text += F(" · {0:N0} skipped", update.Skipped);
+            count.Text = F("{0:N0} / {1:N0} files processed", update.Done, update.Total);
+            if (update.Skipped > 0) count.Text += F(" · {0:N0} skipped", update.Skipped);
+            bar.Maximum = Math.Max(1, update.Total);
+            bar.Value = Math.Clamp(update.Done, 0, update.Total);
+            percentage.Text = F("{0:P0}", Math.Floor(bar.Value * 100 / bar.Maximum) / 100);
             if (update.TotalInputBytes is { } bytes)
                 totalInput.Text = FormatBytes(bytes);
             if (update.Sizes is { } sizes)
@@ -1051,11 +1116,23 @@ internal sealed partial class MainWindow
 
     private static ScrollViewer Scroll(Control control) => new() { Content = control, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
 
+    private Window NewMessageDialog(string caption)
+    {
+        var window = NewDialog(caption, 460, 360);
+        window.CanResize = false;
+        window.CanMinimize = false;
+        window.MinHeight = 0;
+        window.MaxHeight = window.Height;
+        window.Height = double.NaN;
+        window.SizeToContent = SizeToContent.Height;
+        return window;
+    }
+
     private async Task ShowMessageAsync(string caption, string body, Window? owner = null)
     {
         if (!await WaitForRestoredOwnerAsync()) return;
-        var window = NewDialog(caption, 560, 279);
-        window.Content = DialogLayout(caption, null, Scroll(Text(body, wrap: true)),
+        var window = NewMessageDialog(caption);
+        window.Content = DialogLayout(null, null, Scroll(Text(body, wrap: true)),
             ActionButton(T("OK"), () => CloseAsync(window), primary: true));
         await window.ShowDialog(owner ?? this);
     }
@@ -1064,10 +1141,10 @@ internal sealed partial class MainWindow
         string? dismiss = null, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
-        var window = NewDialog(caption, 510, 261);
-        SetFixedDialogContent(window, DialogLayout(caption, null, Scroll(Text(body, wrap: true)),
+        var window = NewMessageDialog(caption);
+        window.Content = DialogLayout(null, null, Scroll(Text(body, wrap: true)),
             ActionButton(dismiss ?? T("Cancel"), () => CloseAsync(window)),
-            ActionButton(confirm, () => { window.Close(true); return Task.CompletedTask; }, primary: !danger, danger: danger)));
+            ActionButton(confirm, () => { window.Close(true); return Task.CompletedTask; }, primary: !danger, danger: danger));
         using var canceled = ct.Register(() => Dispatcher.UIThread.Post(() => { if (window.IsVisible) window.Close(); }));
         return await window.ShowDialog<bool>(owner ?? this);
     }

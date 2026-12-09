@@ -395,6 +395,16 @@ internal static class Integration
         var noSelection = await engine.ScanAsync(settings with { IncludedPaths = [] }, profile, null, default);
         Check(noSelection.Rows.Count == 0 && noSelection.Inventory.Directories.Count == 0,
             "An empty explicit selection scanned the source folders.");
+
+        var unavailable = Path.Combine(source, "vanished", "missing.jpg");
+        var review = engine.BeginReview(settings with { IncludedPaths = [selected, unavailable, selected] }, profile, null, default);
+        await review.Plan;
+        var runProgress = new ProgressRecorder();
+        var report = await engine.RunAsync(review, true, runProgress, default);
+        Check(review.SelectedFileCount == 2 && runProgress.Updates.All(update => update.Total == 2) &&
+            runProgress.Updates.Last() is { Done: 2, Skipped: 2 } &&
+            report.Rows.Any(result => result.Path == unavailable && result.Outcome == "Skipped"),
+            "Each unique selected path must be counted, including a file no longer reachable during review.");
     }
 
     private static async Task VerifyStreamingReviewAsync(string root, BatchEngine engine, ProcessingProfile profile, bool move = false)
@@ -502,6 +512,12 @@ internal static class Integration
         Check(!runProgress.Updates.Any(update => update.Stage is "Discovering" or "Inspecting") &&
             runProgress.Updates.Last() is { ScanInProgress: false } final && final.TotalInputBytes == plan.TotalInputBytes,
             "Running conversion showed discovery or lost the final input size.");
+        Check(runProgress.Updates.First().Total == inputs.Length &&
+            runProgress.Updates.Any(update => update.ScanInProgress && update.Done < inputs.Length) &&
+            runProgress.Updates.All(update => update.Total == inputs.Length && update.Done <= update.Total) &&
+            runProgress.Updates.Last().Done == inputs.Length &&
+            runProgress.Updates.Last().Skipped == report.Rows.Count(row => row.Outcome == "Skipped"),
+            "Conversion progress must use the full checked selection throughout a streamed scan and include skipped files.");
         Check(protectedCollisions == (hardLinked ? 1 : 0) && (!hardLinked || File.ReadAllBytes(alias).SequenceEqual(Jpeg)),
             "The protected destination changed during streamed conversion.");
         Console.WriteLine($"Early {settings.Mode} approval alternated inspection and conversion in bounded batches.");

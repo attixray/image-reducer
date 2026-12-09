@@ -20,8 +20,8 @@ Both distributions include the .NET runtime. Public downloads and in-app updates
 1. Under **Sources**, use **Add files** or **Add folders** and choose whether to **Include subfolders**. Filter by filename and format. Use **Select all** or **Deselect all** under **Listed** for the matches or under **Not listed** for the remaining files.
 2. Pick a profile under **Processing rules**. Select **Copy** and a destination folder to keep the originals while you try the app.
 3. Double-click a photo in **Sources** or select it and choose **Compare output quality**. The preview uses the current profile and shows the measured sizes and dimensions for both files. The output pane labels verified lossless conversions and shows the reason when the current rules rule out all outputs. Choose **Fit** for the full images, use **1:1** for pixel inspection, or scroll to zoom and drag to pan. Hold the comparison button beneath the output to see a full-resolution encode when one is available.
-4. Choose **Review and convert…** to open **Review changes** while the selected files are scanned. Review the possible effects and choose **Accept and start conversion** at any time. Approval covers the full checked selection. Already checked files enter conversion first. The remaining files are checked just before conversion in batches of up to 64, keeping related files together.
-5. During the run, you can pause and resume. At the end, open the output folder with **Reveal results in File Explorer** or export a CSV of per-file outcomes, sizes, and reasons.
+4. Choose **Review and convert…** to open **Review changes** while the selected files are scanned. Image Reducer explains an empty selection or a plan with no changes to make. Otherwise, review the possible effects and choose **Accept and start conversion** to approve the full checked selection. Already checked files enter conversion first. The rest are checked just before conversion in batches of up to 64, keeping related files together.
+5. **Running conversion** shows how many of the selected files have been processed and how many were skipped. You can pause, resume, collapse **File activity**, or change **Full output verification** for files that are about to start. At the end, use **Reveal results in File Explorer** or export a CSV of per-file outcomes, sizes, and reasons.
 
 ### Compare the output
 
@@ -29,7 +29,7 @@ Both distributions include the .NET runtime. Public downloads and in-app updates
 
 ### Review the batch
 
-![Review changes showing the destination, the original-file policy, potential consequences, and the planned operations before conversion](docs/images/review-changes.png)
+![Review changes showing the checked files, the destination, the planned operations, and the conditions for approval](docs/images/review-changes.png)
 
 ## Choose a profile
 
